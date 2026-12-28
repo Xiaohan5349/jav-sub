@@ -25,7 +25,7 @@ from filelock import FileLock, Timeout
 
 from core.errors import AppError, JobCancelledError
 from core.gpu import terminate_process_tree
-from core.media import SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS, find_media_tool
+from core.media import AUDIO_EXTENSIONS, SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS, find_media_tool
 from core.paths import (
     WorkspacePaths,
     default_paths,
@@ -225,6 +225,8 @@ def validate_mux_inputs(
     vp = Path(video_path).expanduser().resolve()
     if str(job_kind or "").strip().lower() == "srt" or vp.suffix.lower() in SUBTITLE_EXTENSIONS:
         raise AppError("MUX_UNSUPPORTED_SOURCE", "纯字幕翻译任务没有源视频，无法封装 MKV。")
+    if vp.suffix.lower() in AUDIO_EXTENSIONS:
+        raise AppError("MUX_UNSUPPORTED_SOURCE", "纯音频任务没有源视频，无法封装 MKV。")
     if vp.suffix.lower() not in VIDEO_EXTENSIONS:
         raise AppError("MUX_UNSUPPORTED_SOURCE", f"不支持的源视频格式：{vp.name}")
     if not vp.is_file():

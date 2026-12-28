@@ -53,19 +53,19 @@
 1. `doctor --json`：检查 FFmpeg、独立显卡与配置是否就绪。
 2. `config schema --json`：枚举全部可用配置键、类型、取值范围与默认值（无需硬编码配置表）。
 3. `models status --json` / `models prepare --json`：检查并按需预下载运行库、语音识别模型与本地翻译模型。
-4. `run <视频或目录> --dry-run --json`：预演目录展开、输出路径、冲突策略与单次覆盖参数，确认无误后去掉 `--dry-run` 正式执行。
+4. `run <视频/音频或目录> --dry-run --json`：预演目录展开、输出路径、冲突策略与单次覆盖参数，确认无误后去掉 `--dry-run` 正式执行。
 5. `jobs subtitles <job_id> --json`：读取已完成任务经 SHA-256 校验的结构化双语字幕（与 `GET /api/jobs/{job_id}/subtitles` 返回完全一致的 `schema_version: 1` 格式）。
 6. `jobs reexport` / `jobs mux` / `jobs retranslate`：基于内部归档零显卡重新排版导出 SRT、无损封装 MKV 软字幕，或跳过识别按新参数重译。
 
-### `run`：批处理视频、目录与 SRT
+### `run`：批处理音视频、目录与 SRT
 
 ```powershell
-# 生成字幕（支持单个/多个视频、目录自动展开或已有 .srt）
+# 生成字幕（支持单个/多个视频或音频、目录自动展开或已有 .srt）
 # --mode: zh | bilingual | ja_only（默认 zh）
 # --on-exists: overwrite | skip | rename（默认 overwrite）
 .\jav-sub-cli.cmd run sample-a.mp4 --mode bilingual --on-exists skip --json
 
-# 递归扫描目录中全部视频，预演执行计划后再正式运行
+# 递归扫描目录中全部音视频，预演执行计划后再正式运行
 .\jav-sub-cli.cmd run D:\media\batch --recursive --output-dir D:\subs --dry-run --json
 .\jav-sub-cli.cmd run D:\media\batch --recursive --output-dir D:\subs --on-exists skip --json
 
@@ -87,7 +87,7 @@
 
 | 参数 | 作用 |
 | --- | --- |
-| `--recursive` / `-r` | 输入路径为目录时递归扫描子目录中的视频文件（自动忽略 `.srt`） |
+| `--recursive` / `-r` | 输入路径为目录时递归扫描子目录中的视频与音频文件（自动忽略 `.srt`） |
 | `--output <路径>` | 单文件模式下的精确目标 `.srt` 路径（必须以 `.srt` 结尾，不可与 `--output-dir` 同用，禁止覆盖源文件或写入 `outputs/` 内部归档目录） |
 | `--output-dir <目录>` | 批量输出目录（默认保存到源文件同目录，禁止指向 `outputs/` 内部归档目录） |
 | `--dry-run` | 仅输出展开后的输入、目标路径、冲突检查与脱敏后的生效参数，不执行推理 |
@@ -188,7 +188,7 @@
 | `GET /api/settings` | 读取当前翻译、词表与代理设置（API Key 仅返回脱敏预览） |
 | `POST /api/settings` | 更新界面可写设置（未知字段返回 `422`，非法值返回 `400`） |
 | `POST /api/jobs/preflight` | 预检目标路径是否与已有字幕、本批次或队列冲突 |
-| `POST /api/jobs` | 提交视频或 `.srt` 任务（支持 `on_exists=overwrite\|skip\|rename`，冲突返回 `409`） |
+| `POST /api/jobs` | 提交视频、音频或 `.srt` 任务（支持 `on_exists=overwrite\|skip\|rename`，冲突返回 `409`） |
 | `GET /api/jobs` | 获取任务列表、全局暂停状态、`epoch` 与 `revision` |
 | `GET /api/jobs/{job_id}` | 查询单个任务详情（已删除返回 `410`，不存在返回 `404`） |
 | `GET /api/jobs/{job_id}/subtitles` | 读取已完成任务经 SHA-256 校验的结构化双语字幕（详见下文） |

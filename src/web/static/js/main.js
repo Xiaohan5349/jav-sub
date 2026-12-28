@@ -30,8 +30,15 @@ let latestModelUpdateStatus = null;
 let appVersionText = '--';
 let jobViewHandlers = {};
 
+const AUDIO_EXTENSIONS = ['.mp3', '.wav', '.flac', '.m4a', '.aac', '.ogg', '.wma'];
+
 function isSrtPath(p) {
   return String(p || '').trim().toLowerCase().endsWith('.srt');
+}
+
+function isAudioPath(p) {
+  const low = String(p || '').trim().toLowerCase();
+  return AUDIO_EXTENSIONS.some((ext) => low.endsWith(ext));
 }
 
 function renderPendingQueue() {
@@ -55,8 +62,8 @@ function renderPendingQueue() {
     pendingListExpanded = false;
   }
   box.hidden = false;
-  const hasSrt = pendingVideoPaths.some(isSrtPath);
-  countEl.textContent = hasSrt
+  const hasNonVideo = pendingVideoPaths.some((p) => isSrtPath(p) || isAudioPath(p));
+  countEl.textContent = hasNonVideo
     ? `待提交 ${pendingVideoPaths.length} 项`
     : `待提交 ${pendingVideoPaths.length} 个视频`;
   listEl.textContent = '';
@@ -86,6 +93,11 @@ function renderPendingQueue() {
       srtTag.className = 'pending-ext-tag';
       srtTag.textContent = 'SRT';
       textWrap.appendChild(srtTag);
+    } else if (isAudioPath(p)) {
+      const audioTag = document.createElement('span');
+      audioTag.className = 'pending-ext-tag';
+      audioTag.textContent = '音频';
+      textWrap.appendChild(audioTag);
     }
     if (parent) {
       const parentEl = document.createElement('span');
@@ -136,7 +148,7 @@ function addVideoPaths(paths, { truncated = false, limit = MAX_PENDING_VIDEO_PAT
   const effLimit = Math.max(1, Number(limit || MAX_PENDING_VIDEO_PATHS));
   const existing = new Set(pendingVideoPaths.map((p) => p.toLowerCase()));
   let added = 0;
-  let addedSrt = 0;
+  let addedNonVideo = 0;
   let hitCap = Boolean(truncated);
   for (const raw of paths) {
     const cleaned = String(raw || '').trim();
@@ -150,17 +162,17 @@ function addVideoPaths(paths, { truncated = false, limit = MAX_PENDING_VIDEO_PAT
     existing.add(key);
     pendingVideoPaths.push(cleaned);
     added += 1;
-    if (isSrtPath(cleaned)) addedSrt += 1;
+    if (isSrtPath(cleaned) || isAudioPath(cleaned)) addedNonVideo += 1;
   }
   renderPendingQueue();
   if (hitCap) {
     showToast(
-      `桌面端单次最多添加 ${effLimit} 个文件（已保留前 ${pendingVideoPaths.length} 个）；更大视频库建议使用命令行 --recursive --on-exists skip`,
+      `桌面端单次最多添加 ${effLimit} 个文件（已保留前 ${pendingVideoPaths.length} 个）；更大媒体库建议使用命令行 --recursive --on-exists skip`,
       'warn',
       6500
     );
   } else if (added > 0) {
-    showToast(addedSrt > 0 ? `已添加 ${added} 个文件` : `已添加 ${added} 个视频文件`, 'ok');
+    showToast(addedNonVideo > 0 ? `已添加 ${added} 个文件` : `已添加 ${added} 个视频文件`, 'ok');
   }
 }
 
@@ -650,7 +662,7 @@ function initFilePickerAndSubmit(settingsCtrl, conflictModal) {
         body: { paths: rawPaths },
       });
       if (!(data.paths || []).length) {
-        showToast('拖入的内容中没有支持的视频或 SRT 文件', 'info');
+        showToast('拖入的内容中没有支持的视频、音频或 SRT 文件', 'info');
       } else {
         addVideoPaths(data.paths, {
           truncated: Boolean(data.truncated),
@@ -729,7 +741,7 @@ function initFilePickerAndSubmit(settingsCtrl, conflictModal) {
     try {
       const { data } = await requestJson('/api/pick-folder', { method: 'POST' });
       if (!(data.paths || []).length) {
-        showToast('未在所选文件夹中找到支持的视频文件', 'info');
+        showToast('未在所选文件夹中找到支持的视频或音频文件', 'info');
       } else {
         addVideoPaths(data.paths, {
           truncated: Boolean(data.truncated),

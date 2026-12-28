@@ -13,7 +13,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from core.media import INPUT_EXTENSIONS, VIDEO_EXTENSIONS
+from core.media import AUDIO_EXTENSIONS, INPUT_EXTENSIONS, MEDIA_EXTENSIONS, VIDEO_EXTENSIONS
 
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
@@ -129,7 +129,7 @@ def _discover_windows_associated_player(ext: str) -> str | None:
 def open_video_with_subtitle(video_path: Path, subtitle_path: Path | None) -> None:
     vpath = Path(video_path).resolve()
     if not vpath.is_file():
-        raise FileNotFoundError(f"视频文件不存在：{vpath}")
+        raise FileNotFoundError(f"源文件不存在：{vpath}")
     spath = Path(subtitle_path).resolve() if subtitle_path and Path(subtitle_path).is_file() else None
 
     if os.name == "nt":
@@ -252,6 +252,11 @@ def scan_video_folder_with_status(
             entries = sorted(curr.iterdir(), key=lambda p: p.name.lower())
         except OSError:
             return
+        video_stems = {
+            e.stem.lower()
+            for e in entries
+            if not e.name.startswith(".") and e.is_file() and e.suffix.lower() in VIDEO_EXTENSIONS
+        }
         for entry in entries:
             if truncated:
                 return
@@ -261,7 +266,9 @@ def scan_video_folder_with_status(
                 if entry.name.upper() in {"BACKUP", "CLIPINF", "PLAYLIST", "META", "AUXDATA"}:
                     continue
                 _walk(entry, depth + 1)
-            elif entry.is_file() and entry.suffix.lower() in VIDEO_EXTENSIONS:
+            elif entry.is_file() and entry.suffix.lower() in MEDIA_EXTENSIONS:
+                if entry.suffix.lower() in AUDIO_EXTENSIONS and entry.stem.lower() in video_stems:
+                    continue
                 if len(found) >= eff_limit:
                     truncated = True
                     return
@@ -285,14 +292,15 @@ def pick_native_videos() -> list[str]:
     if os.name != "nt":
         return []
     video_exts = ";".join(f"*{e}" for e in sorted(VIDEO_EXTENSIONS))
+    audio_exts = ";".join(f"*{e}" for e in sorted(AUDIO_EXTENSIONS))
     all_exts = ";".join(f"*{e}" for e in sorted(INPUT_EXTENSIONS))
     script = (
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
         "Add-Type -AssemblyName System.Windows.Forms; "
         "$dlg = New-Object System.Windows.Forms.OpenFileDialog; "
         "$dlg.Multiselect = $true; "
-        "$dlg.Title = '选择视频或日文 SRT 文件'; "
-        f"$dlg.Filter = '视频与字幕 ({all_exts})|{all_exts}|视频文件 ({video_exts})|{video_exts}|日文字幕 (*.srt)|*.srt|所有文件 (*.*)|*.*'; "
+        "$dlg.Title = '选择视频、音频或日文 SRT 文件'; "
+        f"$dlg.Filter = '音视频与字幕 ({all_exts})|{all_exts}|视频文件 ({video_exts})|{video_exts}|音频文件 ({audio_exts})|{audio_exts}|日文字幕 (*.srt)|*.srt|所有文件 (*.*)|*.*'; "
         "if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { "
         "  ConvertTo-Json -Compress @($dlg.FileNames) "
         "} else { '[]' }"
@@ -343,7 +351,7 @@ def pick_native_folder_with_status(
     max_depth: int = MAX_FOLDER_SCAN_DEPTH,
     limit: int = MAX_BATCH_VIDEO_PATHS,
 ) -> tuple[list[str], bool]:
-    selected = pick_native_directory("选择包含视频文件的文件夹")
+    selected = pick_native_directory("选择包含视频或音频文件的文件夹")
     if not selected:
         return ([], False)
     return scan_video_folder_with_status(Path(selected), max_depth=max_depth, limit=limit)

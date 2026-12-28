@@ -1442,6 +1442,61 @@ def test_large_batch_folder_scan_offloop_submit_and_coalesced_sse(
             assert drop_data["truncated"] is False
             assert drop_data["limit"] == 2000
 
+            # Direct audio inputs (mp3/wav/flac/m4a/aac/ogg/wma) are accepted by folder scan, drop, preflight, and submit.
+            audio_dir = tmp_path / "audio_drop"
+            audio_dir.mkdir()
+            audio_exts = [".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".wma"]
+            audio_paths = []
+            for ext in audio_exts:
+                ap = audio_dir / f"sample-a{ext}"
+                ap.write_bytes(b"audio")
+                audio_paths.append(str(ap))
+            (audio_dir / "sample-a.srt").write_text("1\n00:00:00,500 --> 00:00:01,500\nテスト\n", encoding="utf-8")
+
+            scanned_audio, _ = sec_mod.scan_video_folder_with_status(audio_dir)
+            assert {Path(p).suffix.lower() for p in scanned_audio} == set(audio_exts)
+
+            r_drop_audio = await client.post("/api/resolve-dropped", json={"paths": [str(audio_dir)]})
+            assert r_drop_audio.status_code == 200
+            assert {Path(p).suffix.lower() for p in r_drop_audio.json()["paths"]} == set(audio_exts)
+
+            r_drop_single_audio = await client.post("/api/resolve-dropped", json={"paths": [audio_paths[0]]})
+            assert r_drop_single_audio.status_code == 200
+            assert r_drop_single_audio.json()["paths"] == [str(Path(audio_paths[0]).resolve())]
+
+            # Same-directory same-stem audio+video: folder scan prefers video, explicit drop preserves both.
+            same_stem_dir = tmp_path / "same_stem_web"
+            same_stem_dir.mkdir()
+            ss_mp3 = same_stem_dir / "sample-a.mp3"
+            ss_mp4 = same_stem_dir / "sample-a.mp4"
+            ss_only_mp3 = same_stem_dir / "sample-b.mp3"
+            ss_mp3.write_bytes(b"a")
+            ss_mp4.write_bytes(b"v")
+            ss_only_mp3.write_bytes(b"b")
+            ss_scanned, _ = sec_mod.scan_video_folder_with_status(same_stem_dir)
+            assert [Path(p).name for p in ss_scanned] == ["sample-a.mp4", "sample-b.mp3"]
+            r_drop_explicit = await client.post(
+                "/api/resolve-dropped",
+                json={"paths": [str(ss_mp3), str(ss_mp4)]},
+            )
+            assert r_drop_explicit.status_code == 200
+            assert [Path(p).name for p in r_drop_explicit.json()["paths"]] == ["sample-a.mp3", "sample-a.mp4"]
+
+            r_pre_audio = await client.post(
+                "/api/jobs/preflight",
+                json={"video_paths": [audio_paths[0]], "mode": "ja_only"},
+            )
+            assert r_pre_audio.status_code == 200
+            assert r_pre_audio.json()["total"] == 1
+            assert r_pre_audio.json()["has_srt"] is False
+
+            r_sub_audio = await client.post(
+                "/api/jobs",
+                json={"video_paths": [audio_paths[0]], "mode": "ja_only", "on_exists": "overwrite"},
+            )
+            assert r_sub_audio.status_code == 200
+            assert len(r_sub_audio.json()["ids"]) == 1
+
         assert is_file_tids and all(tid != loop_tid for tid in is_file_tids)
 
     try:

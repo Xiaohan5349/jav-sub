@@ -26,7 +26,7 @@ from core.hub import (
     runtime_spec_for_backend,
     select_runtime_spec,
 )
-from core.media import SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS, find_media_tool
+from core.media import AUDIO_EXTENSIONS, MEDIA_EXTENSIONS, SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS, find_media_tool
 from core.mux import (
     VALID_MUX_MODES,
     acquire_mux_slot,
@@ -361,16 +361,29 @@ def _expand_run_inputs(raw_inputs: list[str], *, recursive: bool) -> list[Path]:
         p = Path(raw).expanduser().resolve()
         if p.is_dir():
             it = p.rglob("*") if recursive else p.iterdir()
+            raw_files = [
+                child.resolve()
+                for child in it
+                if child.is_file() and child.suffix.lower() in MEDIA_EXTENSIONS
+            ]
+            video_keys = {
+                (str(f.parent).lower(), f.stem.lower())
+                for f in raw_files
+                if f.suffix.lower() in VIDEO_EXTENSIONS
+            }
             found = sorted(
                 (
-                    child.resolve()
-                    for child in it
-                    if child.is_file() and child.suffix.lower() in VIDEO_EXTENSIONS
+                    f
+                    for f in raw_files
+                    if not (
+                        f.suffix.lower() in AUDIO_EXTENSIONS
+                        and (str(f.parent).lower(), f.stem.lower()) in video_keys
+                    )
                 ),
                 key=lambda item: (len(item.parts), str(item).lower()),
             )
             if not found:
-                raise _CliUsageError("NO_INPUT_VIDEOS", f"目录中未找到支持的视频文件：{p}")
+                raise _CliUsageError("NO_INPUT_VIDEOS", f"目录中未找到支持的视频或音频文件：{p}")
             for item in found:
                 _add(item)
         elif p.is_file():
@@ -442,9 +455,9 @@ def _build_parser() -> _JsonFriendlyArgumentParser:
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
     # --- run ---
-    p_run = sub.add_parser("run", help="无头处理一个或多个视频、目录或日文 SRT 并导出字幕")
-    p_run.add_argument("videos", nargs="+", help="输入视频文件、目录或日文 .srt 文件路径")
-    p_run.add_argument("--recursive", "-r", action="store_true", help="输入为目录时递归扫描子目录中的视频")
+    p_run = sub.add_parser("run", help="无头处理一个或多个视频/音频、目录或日文 SRT 并导出字幕")
+    p_run.add_argument("videos", nargs="+", help="输入视频/音频文件、目录或日文 .srt 文件路径")
+    p_run.add_argument("--recursive", "-r", action="store_true", help="输入为目录时递归扫描子目录中的视频与音频")
     p_run.add_argument("--mode", choices=VALID_SUBTITLE_MODES, default="zh", help="字幕输出模式")
     p_run.add_argument("--output", default="", help="单文件模式下的精确目标 .srt 路径（不可与 --output-dir 同用）")
     p_run.add_argument("--output-dir", default="", help="输出目录（默认保存到源文件所在目录）")

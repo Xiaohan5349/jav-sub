@@ -25,7 +25,7 @@
         <!-- 1. Video & Subtitle Output -->
         <section class="group-card" id="section-source">
           <div class="group-header">
-            <span class="group-title">视频与字幕</span>
+            <span class="group-title">音视频与字幕</span>
             <button class="pill-action" id="btn-add-folder" type="button">
               <svg class="icon-xs" viewBox="0 0 24 24" aria-hidden="true">
                 <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
@@ -34,7 +34,7 @@
             </button>
           </div>
 
-          <div class="drop-zone" id="drop-zone" role="button" tabindex="0" aria-label="选择或拖拽视频或日文 SRT 文件">
+          <div class="drop-zone" id="drop-zone" role="button" tabindex="0" aria-label="选择或拖拽视频、音频或日文 SRT 文件">
             <div class="drop-icon-ring">
               <svg class="drop-svg" viewBox="0 0 24 24" aria-hidden="true">
                 <path d="M12 16V4"></path>
@@ -42,8 +42,8 @@
                 <path d="M20 16v2a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-2"></path>
               </svg>
             </div>
-            <div class="drop-title">选择视频或日文 SRT，或拖入此处</div>
-            <div class="drop-meta">支持多选 · mp4/mkv/avi/mov/ts/m2ts/wmv · srt</div>
+            <div class="drop-title">选择视频、音频或日文 SRT，或拖入此处</div>
+            <div class="drop-meta">支持多选 · mp4/mkv/avi/mov/ts/wmv · mp3/wav/flac/m4a/aac/ogg/wma · srt</div>
           </div>
 
           <div class="pending-box" id="pending-files-box" hidden>
@@ -257,7 +257,7 @@
                 <label class="field-label" for="api-style-preset">翻译风格</label>
                 <div class="style-picker-row">
                   <select id="api-style-preset">
-                    <option value="default" selected>默认（忠实口语）</option>
+                    <option value="default" selected>默认</option>
                     <option value="spicy">色气</option>
                     <option value="custom">自定义</option>
                   </select>
@@ -300,13 +300,13 @@
                       <input type="text" id="api-term-female" maxlength="16" placeholder="自译" aria-label="女性默认部位译词">
                     </label>
                   </div>
-                  <span class="hint-text">自动覆盖常见假名变体；留空由模型按原文自译。</span>
+                  <span class="hint-text">自动覆盖 ちんこ/ちんぽ/まんこ 等常见假名；留空自译。</span>
                 </div>
 
                 <label class="field" id="translation-glossary-field">
                   <span class="field-label">自定义术语表（每行：日文-译文）</span>
-                  <textarea id="api-glossary" rows="3" placeholder="例：田中-Tanaka&#10;支持合并：词1/词2-译文"></textarea>
-                  <span class="hint-text">优先级高于默认部位译词。</span>
+                  <textarea id="api-glossary" rows="3" placeholder="例：田中-Tanaka&#10;先輩/せんぱい-前辈（同义词合并）"></textarea>
+                  <span class="hint-text" id="glossary-status-hint">优先级高于默认部位译词。</span>
                 </label>
               </div>
 

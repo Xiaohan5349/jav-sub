@@ -15,8 +15,21 @@ LOCAL_PROMPT_VERSION = "hymt3-native-v1"
 LOCAL_BATCH_DELIMITER = "###"
 LOCAL_SCENE_GAP_S = 15.0
 
-AUTO_MALE_TERM_ROOTS: tuple[str, ...] = ("ちんぽ", "チンポ", "ちんちん", "チンチン")
+AUTO_MALE_TERM_ROOTS: tuple[str, ...] = ("ちんこ", "チンコ", "ちんぽ", "チンポ", "ちんちん", "チンチン")
 AUTO_FEMALE_TERM_ROOTS: tuple[str, ...] = ("まんこ", "マンコ")
+# Prevent auto body-term substring roots from colliding with common non-sexual words
+# such as パチンコ / ぱちんこ (pachinko) or ガチンコ / がちんこ (serious match).
+_AUTO_TERM_MATCH_RES: dict[str, re.Pattern[str]] = {
+    "ちんこ": re.compile(r"(?<![ぱパがガ])ちんこ"),
+    "チンコ": re.compile(r"(?<![ぱパがガ])チンコ"),
+}
+
+
+def _auto_glossary_entry_matches(masked_text: str, entry: GlossaryEntry) -> bool:
+    pat = _AUTO_TERM_MATCH_RES.get(entry.source)
+    if pat is not None:
+        return pat.search(masked_text) is not None
+    return entry.source in masked_text
 
 # Fullwidth Hiragana (excluding ・ U+30FB and ー U+30FC), Fullwidth Katakana, Halfwidth Katakana.
 _KANA_CLASS = r"\u3041-\u3096\u309D-\u309F\u30A1-\u30FA\u30FD-\u30FF\uFF66-\uFF9F"
@@ -433,7 +446,7 @@ def _filter_glossary_for_text(
             matched.append(entry)
             masked = masked.replace(entry.source, " ")
     for entry in auto:
-        if entry.source in masked:
+        if _auto_glossary_entry_matches(masked, entry):
             matched.append(entry)
     return matched
 
@@ -834,7 +847,7 @@ def check_cue_issues(
             if entry.source in masked_ja:
                 masked_ja = masked_ja.replace(entry.source, " ")
         for entry in auto_entries:
-            if entry.source in masked_ja and entry.target not in tr_text:
+            if _auto_glossary_entry_matches(masked_ja, entry) and entry.target not in tr_text:
                 missing_glossary = True
                 break
     if missing_glossary:

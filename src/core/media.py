@@ -29,8 +29,12 @@ logger = logging.getLogger(__name__)
 VIDEO_EXTENSIONS: frozenset[str] = frozenset(
     {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm", ".ts", ".m2ts", ".m4v", ".mpg", ".mpeg"}
 )
+AUDIO_EXTENSIONS: frozenset[str] = frozenset(
+    {".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".wma"}
+)
+MEDIA_EXTENSIONS: frozenset[str] = VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
 SUBTITLE_EXTENSIONS: frozenset[str] = frozenset({".srt"})
-INPUT_EXTENSIONS: frozenset[str] = VIDEO_EXTENSIONS | SUBTITLE_EXTENSIONS
+INPUT_EXTENSIONS: frozenset[str] = MEDIA_EXTENSIONS | SUBTITLE_EXTENSIONS
 _JAPANESE_LANG_TAGS: frozenset[str] = frozenset({"jpn", "ja", "jap", "japanese"})
 _COMMENTARY_KEYWORDS: tuple[str, ...] = (
     "commentary",
@@ -504,7 +508,7 @@ def probe_media_info(
     )
     if res.returncode != 0:
         detail = res.stderr.strip()[-240:]
-        raise AppError("MEDIA_PROBE_FAILED", f"无法读取视频时长或文件已损坏：{detail}")
+        raise AppError("MEDIA_PROBE_FAILED", f"无法读取媒体时长或文件已损坏：{detail}")
     try:
         payload = json.loads(res.stdout or "{}")
     except ValueError as exc:
@@ -513,12 +517,6 @@ def probe_media_info(
     fmt = payload.get("format") if isinstance(payload.get("format"), dict) else {}
     raw_dur = fmt.get("duration")
     format_name = str(fmt.get("format_name") or "").strip().lower()
-    try:
-        duration = float(raw_dur)
-    except (TypeError, ValueError) as exc:
-        raise AppError("MEDIA_PROBE_FAILED", f"ffprobe 返回了无效的视频时长：{raw_dur!r}") from exc
-    if duration <= 0.0:
-        raise AppError("MEDIA_EMPTY", "视频时长为 0 秒，无法提取音轨。")
 
     streams: list[AudioStreamInfo] = []
     has_video_stream = False
@@ -563,6 +561,22 @@ def probe_media_info(
 
     stream_tuple = tuple(streams)
     selected = select_preferred_audio_stream(stream_tuple, preferred_lang=preferred_lang)
+
+    duration: float | None = None
+    if raw_dur is not None:
+        try:
+            parsed_fmt_dur = float(raw_dur)
+            if math.isfinite(parsed_fmt_dur):
+                duration = parsed_fmt_dur
+        except (TypeError, ValueError):
+            duration = None
+    if (duration is None or duration <= 0.0) and selected is not None and selected.duration_s is not None:
+        duration = selected.duration_s
+    if duration is None:
+        raise AppError("MEDIA_PROBE_FAILED", f"ffprobe 返回了无效的媒体时长：{raw_dur!r}")
+    if duration <= 0.0:
+        raise AppError("MEDIA_EMPTY", "媒体时长为 0 秒，无法提取音轨。")
+
     return MediaProbeInfo(
         duration_s=duration,
         audio_streams=stream_tuple,

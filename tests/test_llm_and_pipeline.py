@@ -120,6 +120,32 @@ def test_prompt_style_dynamic_terms_slash_glossary_and_cache_key() -> None:
         term_female="小穴",
     )
     assert any(e.source == "マンコ" and e.target == "小穴" and e.is_auto for e in zh_entries)
+    assert any(e.source == "ちんこ" and e.target == "肉棒" and e.is_auto for e in zh_entries)
+    assert any(e.source == "チンコ" and e.target == "肉棒" and e.is_auto for e in zh_entries)
+    assert check_cue_issues(
+        "俺のちんこすごい", "我的那里好厉害", target_lang="简体中文", glossary_entries=zh_entries
+    ) == ["glossary"]
+    assert check_cue_issues(
+        "俺のちんこすごい", "我的肉棒好厉害", target_lang="简体中文", glossary_entries=zh_entries
+    ) == []
+    # Common non-sexual words containing ちんこ/チンコ must not false-match auto body terms.
+    from llm.prompt import _filter_glossary_for_text
+
+    for normal_ja, normal_zh in (
+        ("パチンコ店に行く", "去弹珠店"),
+        ("ガチンコ勝負", "认真较量"),
+        ("ぱちんこ", "弹珠机"),
+        ("がちんこ", "来真的"),
+    ):
+        assert _filter_glossary_for_text(normal_ja, zh_entries) == []
+        assert check_cue_issues(normal_ja, normal_zh, target_lang="简体中文", glossary_entries=zh_entries) == []
+    assert check_cue_issues(
+        "パチンコ帰りにチンコ出す", "从弹珠店回来掏出那里", target_lang="简体中文", glossary_entries=zh_entries
+    ) == ["glossary"]
+    custom_pachinko = resolve_glossary_entries("パチンコ-弹珠机", target_lang="简体中文", term_male="肉棒")
+    assert check_cue_issues(
+        "パチンコ店に行く", "去游戏厅", target_lang="简体中文", glossary_entries=custom_pachinko
+    ) == ["glossary"]
     assert check_cue_issues(
         "おちんちんが気持ちいい", "小鸡鸡好舒服", target_lang="简体中文", glossary_entries=zh_entries
     ) == []

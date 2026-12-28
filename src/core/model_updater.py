@@ -924,15 +924,21 @@ class AsrModelUpdateManager:
         ]
         if not changed:
             rev = active.revision or target.revision
-            label = "推荐版本" if matches_bundled else "HF 最新版本"
+            if matches_bundled:
+                msg = "当前已是推荐版本"
+                summary = "当前：推荐版本"
+            else:
+                rev_short = rev[:7] if rev else "已安装"
+                msg = f"当前已是 HF 最新版本 ({rev_short})"
+                summary = f"当前：HF 最新版本 ({rev_short})"
             return _make_state(
                 active=active,
                 target=target,
                 state="up_to_date",
                 active_revision=rev,
                 active_matches_bundled=matches_bundled,
-                message=f"当前已是{label} ({rev[:7]})",
-                active_summary=f"当前：{label} ({rev[:7]})",
+                message=msg,
+                active_summary=summary,
             )
 
         dl_bytes = (target.model_bytes if "model" in changed else 0) + (target.mmproj_bytes if "mmproj" in changed else 0)

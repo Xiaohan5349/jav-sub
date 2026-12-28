@@ -204,8 +204,6 @@ export function hasUnfinishedJobs(state) {
   return false;
 }
 
-let lastSyncedNativeTitle = '';
-
 function formatDuration(sec) {
   if (sec === null || sec === undefined || Number.isNaN(Number(sec)) || Number(sec) < 0) {
     return '--';
@@ -221,8 +219,15 @@ function formatDuration(sec) {
   return `${hrs}h ${String(remMin).padStart(2, '0')}m`;
 }
 
+const AUDIO_SOURCE_EXTENSIONS = ['.mp3', '.wav', '.flac', '.m4a', '.aac', '.ogg', '.wma'];
+
 function isSrtSourceJob(job) {
   return job.job_kind === 'srt' || String(job.video_path || '').toLowerCase().endsWith('.srt');
+}
+
+function isAudioSourceJob(job) {
+  const low = String(job.video_path || '').trim().toLowerCase();
+  return AUDIO_SOURCE_EXTENSIONS.some((ext) => low.endsWith(ext));
 }
 
 function formatJobMetaLabel(job) {
@@ -388,7 +393,7 @@ function openJobMoreMenu(anchorBtn, job, handlers = {}) {
         }
       },
     });
-    if (!isSrtSourceJob(job)) {
+    if (!isSrtSourceJob(job) && !isAudioSourceJob(job)) {
       addItem({
         label: '封装软字幕 (MKV)…',
         meta: '.mkv',
@@ -433,7 +438,7 @@ function openJobMoreMenu(anchorBtn, job, handlers = {}) {
         }
       },
     });
-    if (!isSrtSourceJob(job)) {
+    if (!isSrtSourceJob(job) && !isAudioSourceJob(job)) {
       addItem({
         label: '封装软字幕 (MKV)…',
         meta: '.mkv',
@@ -643,28 +648,11 @@ export function renderJobsView(state, onRefreshNeeded, handlers = {}) {
     blockedHint.hidden = summary.unfinished === 0;
   }
 
-  // Reflect active progress in window title (and native pywebview window title when available).
+  // Reflect active progress in browser tab title.
   if (typeof document !== 'undefined') {
     const nextTitle = summary.windowTitle;
     if (document.title !== nextTitle) {
       document.title = nextTitle;
-    }
-    if (
-      lastSyncedNativeTitle !== nextTitle &&
-      typeof window !== 'undefined' &&
-      window.pywebview?.api?.set_title
-    ) {
-      try {
-        const res = window.pywebview.api.set_title(nextTitle);
-        lastSyncedNativeTitle = nextTitle;
-        if (res && typeof res.catch === 'function') {
-          res.catch(() => {
-            if (lastSyncedNativeTitle === nextTitle) lastSyncedNativeTitle = '';
-          });
-        }
-      } catch {
-        // Non-blocking native title sync
-      }
     }
   }
 
@@ -726,7 +714,8 @@ export function renderJobsView(state, onRefreshNeeded, handlers = {}) {
 
     const isFirstPending = job.id === firstPendingId;
     const srtSrc = isSrtSourceJob(job);
-    const actionKey = `${job.status}:${isFirstPending ? '1' : '0'}:${job.mode || ''}:${job.target_lang || ''}:${job.archive_available ? '1' : '0'}:${job.archive_has_translation ? '1' : '0'}:${srtSrc ? '1' : '0'}`;
+    const audioSrc = isAudioSourceJob(job);
+    const actionKey = `${job.status}:${isFirstPending ? '1' : '0'}:${job.mode || ''}:${job.target_lang || ''}:${job.archive_available ? '1' : '0'}:${job.archive_has_translation ? '1' : '0'}:${srtSrc ? '1' : '0'}:${audioSrc ? '1' : '0'}`;
     const renderKey = `${titlePath}\u0000${titleText}\u0000${metaLabel}\u0000${job.status}\u0000${pct}\u0000${isIndeterminate ? '1' : '0'}\u0000${barTone}\u0000${isError ? '1' : '0'}\u0000${detailText}\u0000${actionKey}`;
 
     if (card.dataset.renderKey !== renderKey) {

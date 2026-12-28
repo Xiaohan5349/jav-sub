@@ -652,14 +652,15 @@ def test_vocalisation_classifier_allowlist_and_exclusions() -> None:
 
     # Explicit moan core (single, elongated, wave-dash, glottal, reduplicated, compound, exclamatory)
     for txt in (
-        "あ", "あー", "あぁ～", "あぁっ!", "うぅ", "んっ",
+        "あ", "あー", "あぁ～", "あぁっ!", "アァッ", "うぅ", "んっ",
         "は", "はぁ", "は〜", "は～", "はっ", "ふ", "ふぅ", "ふっ", "ひぃっ",
-        "あん", "あーん", "あ〜ん", "あっあー", "はぁはぁ", "ふぅふぅ", "おほっ",
+        "あん", "あーん", "あ〜ん", "あ~ん", "アーン", "あっあー", "はぁはぁ", "ふぅふぅ", "おほっ",
     ):
         label, count = classify_vocalisation_text(txt)
         assert label == "moan_core" and count == 1, f"{txt!r} -> {(label, count)}"
 
     assert classify_vocalisation_text("あー、あー、あー。") == ("moan_core", 3)
+    assert classify_vocalisation_text("あ.あ.あ") == ("moan_core", 3)
     assert classify_vocalisation_text("あ、うん") == ("moan_core", 2)
 
     # Run-only soft exclamations / gasps (`お`, `や`, single bare `い`)
@@ -694,8 +695,11 @@ def test_vocalisation_classifier_allowlist_and_exclusions() -> None:
         "ヤア",
         "う〜ん",
         "う～ん",
+        "う~ん",
+        "ウ~ン",
         "おーん",
         "お〜ん",
+        "お~ん",
         "いや",
         "やだ",
         "やめて",
@@ -777,9 +781,13 @@ def test_plan_source_cues_vocalisation_filter_default_off_and_runs_dense_rules()
     ]
     assert plan_source_cues(pure_e_4_same, filter_vocalisations=True) == []
 
-    # Single-cue >=3 repeated tokens and 2-cue >=4 tokens drop; isolated 2-token stays.
+    # Single-cue >=3 repeated tokens (including ASCII-dot separated) and 2-cue >=4 tokens drop; isolated 2-token stays.
     assert plan_source_cues(
         [{"start": 1.0, "end": 2.5, "speaker": "S01", "text": "あー、あー、あー。"}],
+        filter_vocalisations=True,
+    ) == []
+    assert plan_source_cues(
+        [{"start": 1.0, "end": 2.5, "speaker": "S01", "text": "あ.あ.あ"}],
         filter_vocalisations=True,
     ) == []
     assert plan_source_cues(
@@ -834,20 +842,23 @@ def test_plan_source_cues_vocalisation_filter_default_off_and_runs_dense_rules()
 
     sparse_new_tokens = [
         {"start": 0.0, "end": 1.0, "speaker": "S01", "text": "どうぞ"},
-        {"start": 1.4, "end": 1.8, "speaker": "S02", "text": "あーん"},
+        {"start": 1.4, "end": 1.8, "speaker": "S02", "text": "ア〜ン"},
         {"start": 20.0, "end": 20.5, "speaker": "S01", "text": "やあ"},
         {"start": 40.0, "end": 40.4, "speaker": "S02", "text": "は"},
         {"start": 60.0, "end": 60.4, "speaker": "S01", "text": "ひょっ"},
         {"start": 61.0, "end": 61.4, "speaker": "S01", "text": "ううん"},
+        {"start": 61.6, "end": 61.9, "speaker": "S01", "text": "う~ん"},
         {"start": 62.0, "end": 62.6, "speaker": "S01", "text": "ひょっとして"},
     ]
+    # Normalization is matching-only: surviving cues retain their original Japanese text verbatim.
     assert [c["text"] for c in plan_source_cues(sparse_new_tokens, filter_vocalisations=True)] == [
         "どうぞ",
-        "あーん",
+        "ア〜ン",
         "やあ",
         "は",
         "ひょっ",
         "ううん",
+        "う~ん",
         "ひょっとして",
     ]
 

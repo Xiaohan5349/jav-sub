@@ -8,7 +8,7 @@ const UI_MEMORY_KEY = 'jav_sub.ui_prefs.v2';
 export const DEFAULT_TERM_MALE = '肉棒';
 export const DEFAULT_TERM_FEMALE = '小穴';
 export const SPICY_STYLE_PROMPT =
-  '亲密对白直白撩人、色气且有情欲张力，多用地道成人字幕口语与自然语气词；日常剧情对话保持自然通顺。';
+  '按场景切换口吻：挑逗亲密时直白骚气（如“好爽”“再深点”这类成人字幕口语），不委婉不书面；羞耻、抗拒或被迫时保留真切的排斥、委屈与无助（如“别碰我”“快停下”），不硬译成迎合；高潮失神时短促急迫；日常剧情与访谈保持自然通顺，按人物关系拿捏亲疏。';
 
 export function normalizeStyleText(raw) {
   const text = String(raw || '').replace(/\r\n?/g, '\n').trim();
@@ -41,6 +41,35 @@ export function formatGlossaryForTextarea(raw) {
     .map((s) => s.trim())
     .filter(Boolean)
     .join('\n');
+}
+
+export function inspectGlossaryText(raw) {
+  const normalized = String(raw || '').replace(/\r\n?/g, '\n');
+  if (!normalized.trim()) return { count: 0, invalidLines: [] };
+  const isMulti = normalized.includes('\n');
+  const chunks = isMulti
+    ? normalized.split('\n').map((s, idx) => ({ item: s.trim(), line: idx + 1 }))
+    : normalized.trim().split(/[,，;；]+/).map((s) => ({ item: s.trim(), line: 1 }));
+  const seen = new Set();
+  const invalidLines = [];
+  const sepRe = /\s*(?:->|=>|=|→|:|：|-)\s*/;
+  for (const { item, line } of chunks) {
+    if (!item || item.startsWith('#')) continue;
+    const m = sepRe.exec(item);
+    if (!m) {
+      if (!invalidLines.includes(line)) invalidLines.push(line);
+      continue;
+    }
+    const srcGroup = item.slice(0, m.index).trim();
+    const dst = item.slice(m.index + m[0].length).trim();
+    const sources = srcGroup.split(/\s*[/／]\s*/).map((s) => s.trim()).filter(Boolean);
+    if (!dst || !sources.length) {
+      if (!invalidLines.includes(line)) invalidLines.push(line);
+      continue;
+    }
+    for (const src of sources) seen.add(src);
+  }
+  return { count: seen.size, invalidLines };
 }
 
 export function syncSegmentedModeUi(modeValue) {
@@ -211,6 +240,7 @@ export function initSettingsController() {
   const termMaleInput = byId('api-term-male');
   const termFemaleInput = byId('api-term-female');
   const glossaryInput = byId('api-glossary');
+  const glossaryHint = byId('glossary-status-hint');
   const btnSave = byId('btn-save-translation');
   const translationSummaryTag = byId('translation-summary-tag');
   const modeSel = byId('r-mode');
@@ -316,6 +346,22 @@ export function initSettingsController() {
     const styleCustomized = resolveStylePreset(normStyle) === 'custom';
     btnResetStyle.hidden = !(normStyle !== '' || termsCustomized);
     styleTuneDot.hidden = !(styleCustomized || termsCustomized || hasGlossary);
+    if (glossaryHint) {
+      const info = inspectGlossaryText(glossaryInput.value);
+      if (info.invalidLines.length > 0) {
+        const preview = info.invalidLines.slice(0, 3).join('、') + (info.invalidLines.length > 3 ? '…' : '');
+        glossaryHint.textContent = info.count > 0
+          ? `已识别 ${info.count} 条映射 · 第 ${preview} 行格式无效（请用 日文-译文）`
+          : `第 ${preview} 行格式无效（请用 日文-译文）`;
+        glossaryHint.classList.add('is-warn');
+      } else if (info.count > 0) {
+        glossaryHint.textContent = `已识别 ${info.count} 条映射（优先级高于默认部位译词）`;
+        glossaryHint.classList.remove('is-warn');
+      } else {
+        glossaryHint.textContent = '优先级高于默认部位译词。';
+        glossaryHint.classList.remove('is-warn');
+      }
+    }
   }
 
   const translationBindings = [

@@ -556,7 +556,10 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                         "})()"
                     )
                     assert await _eval("document.getElementById('btn-save-translation').classList.contains('btn-save-dirty')") is True
-                    assert await _eval("document.getElementById('api-translation-style').value.includes('色气')") is True
+                    assert await _eval(
+                        "document.getElementById('api-translation-style').value.includes('挑逗亲密')"
+                        " && document.getElementById('api-translation-style').value.includes('快停下')"
+                    ) is True
                     # Selecting 'custom' while collapsed auto-expands the tune panel; switching back auto-collapses it
                     # even after style textarea blurs without typing (e.g. clicking back into the preset <select>).
                     await _eval(
@@ -611,9 +614,19 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                         "  const m = document.getElementById('api-term-male');"
                         "  m.value = ''; m.dispatchEvent(new Event('input', {bubbles:true}));"
                         "  const g = document.getElementById('api-glossary');"
+                        "  g.value = '无效行无分隔符'; g.dispatchEvent(new Event('input', {bubbles:true}));"
+                        "})()"
+                    )
+                    assert await _eval("document.getElementById('glossary-status-hint').classList.contains('is-warn')") is True
+                    assert "第 1 行格式无效" in str(await _eval("document.getElementById('glossary-status-hint').textContent"))
+                    await _eval(
+                        "(() => {"
+                        "  const g = document.getElementById('api-glossary');"
                         "  g.value = '田中-Tanaka'; g.dispatchEvent(new Event('input', {bubbles:true}));"
                         "})()"
                     )
+                    assert await _eval("document.getElementById('glossary-status-hint').classList.contains('is-warn')") is False
+                    assert "已识别 1 条映射" in str(await _eval("document.getElementById('glossary-status-hint').textContent"))
                     assert await _eval("document.getElementById('style-tune-dot').hidden") is False
                     # Reset restores style and default body terms without clearing custom glossary.
                     await _eval("document.getElementById('btn-reset-style').click()")

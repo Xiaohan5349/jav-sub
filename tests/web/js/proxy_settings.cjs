@@ -49,6 +49,11 @@ assert.ok(!source.includes('alert('), 'settings.js must not call blocking alert(
   assert.equal(mod.isChineseTargetLang('简体中文'), true);
   assert.equal(mod.isChineseTargetLang('繁體中文'), true);
   assert.equal(mod.isChineseTargetLang('English'), false);
+  assert.deepEqual(mod.inspectGlossaryText(''), { count: 0, invalidLines: [] });
+  assert.deepEqual(mod.inspectGlossaryText('# 注释\n先輩/せんぱい-前辈\n田中:Tanaka'), { count: 3, invalidLines: [] });
+  assert.deepEqual(mod.inspectGlossaryText('まんこ 小穴\n先輩-前辈\nちんこ-'), { count: 1, invalidLines: [1, 3] });
+  assert.deepEqual(mod.inspectGlossaryText('\n\n先輩-前辈\n无效行'), { count: 1, invalidLines: [4] });
+  assert.deepEqual(mod.inspectGlossaryText('ちんぽ-肉棒, チンポ-肉棒'), { count: 2, invalidLines: [] });
   console.log('ok - settings.js contract verified');
 })().catch((err) => {
   console.error(err);

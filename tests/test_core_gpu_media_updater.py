@@ -3098,3 +3098,171 @@ def test_cn_mirror_hf_endpoint_precedence_range_resume_modelscope_and_bootstrap(
     with pytest.raises(PermissionError, match="simulated lock init denied"):
         hub_mod.ensure_llama_runtime(ws_lock_err, snap_lock_err)
     assert hub_mod._RUNTIME_INSTALLING is False
+
+
+def test_direct_audio_input_extensions_probe_fallback_mux_guard_and_ffmpeg(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    import cli as cli_mod
+    import core.media as media_mod
+    from core.errors import AppError
+    from core.mux import validate_mux_inputs
+
+    expected_audio = {".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".wma"}
+    assert expected_audio <= media_mod.AUDIO_EXTENSIONS
+    assert media_mod.AUDIO_EXTENSIONS <= media_mod.MEDIA_EXTENSIONS
+    assert media_mod.VIDEO_EXTENSIONS <= media_mod.MEDIA_EXTENSIONS
+    assert media_mod.MEDIA_EXTENSIONS <= media_mod.INPUT_EXTENSIONS
+    assert media_mod.AUDIO_EXTENSIONS.isdisjoint(media_mod.VIDEO_EXTENSIONS)
+
+    # CLI folder expansion picks up all 7 audio formats alongside video while skipping `.srt`.
+    audio_dir = tmp_path / "audio_lib"
+    audio_dir.mkdir()
+    for ext in sorted(expected_audio):
+        (audio_dir / f"sample-a{ext}").write_bytes(b"audio")
+    (audio_dir / "sample-a.srt").write_text("1\n00:00:00,500 --> 00:00:01,500\nテスト\n", encoding="utf-8")
+    expanded = cli_mod._expand_run_inputs([str(audio_dir)], recursive=True)
+    assert {p.suffix.lower() for p in expanded} == expected_audio
+
+    # Same-directory same-stem audio is shadowed by video during folder auto-scan,
+    # while standalone audio survives and explicit file selection keeps user order.
+    mix_dir = tmp_path / "mix_same_stem"
+    mix_dir.mkdir()
+    mix_mp3 = mix_dir / "sample-a.mp3"
+    mix_mp4 = mix_dir / "sample-a.mp4"
+    mix_only_mp3 = mix_dir / "sample-b.mp3"
+    mix_mp3.write_bytes(b"a")
+    mix_mp4.write_bytes(b"v")
+    mix_only_mp3.write_bytes(b"b")
+    expanded_mix = cli_mod._expand_run_inputs([str(mix_dir)], recursive=True)
+    assert [p.name for p in expanded_mix] == ["sample-a.mp4", "sample-b.mp3"]
+    explicit_mix = cli_mod._expand_run_inputs([str(mix_mp3), str(mix_mp4)], recursive=False)
+    assert [p.name for p in explicit_mix] == ["sample-a.mp3", "sample-a.mp4"]
+
+    # Model updater displays unified `推荐版本` without doc-commit hash divergence when weights match bundled SHA-256.
+    import core.model_updater as mu_mod
+    from core.events import EventBus
+    from core.settings import SettingsManager
+
+    bundled = mu_mod.get_bundled_asr_spec()
+    doc_rev = "058cbde3a6b8bf8d1490d09fab1c21fb26559a58"
+    active_doc = mu_mod.AsrModelPairInfo(
+        repo=bundled.repo,
+        model_file=bundled.model_file,
+        mmproj_file=bundled.mmproj_file,
+        model_path=tmp_path / bundled.model_file,
+        mmproj_path=tmp_path / bundled.mmproj_file,
+        model_sha256=bundled.model_sha256,
+        mmproj_sha256=bundled.mmproj_sha256,
+        revision=doc_rev,
+        installed_via="hf_manual",
+    )
+    doc_target = mu_mod.AsrModelTargetSpec(
+        repo=bundled.repo,
+        revision=doc_rev,
+        model_file=bundled.model_file,
+        mmproj_file=bundled.mmproj_file,
+        model_sha256=bundled.model_sha256,
+        mmproj_sha256=bundled.mmproj_sha256,
+        model_bytes=bundled.model_bytes,
+        mmproj_bytes=bundled.mmproj_bytes,
+        source="hf_latest",
+    )
+    ws_mu = WorkspacePaths(tmp_path / "mu_summary_ws")
+    ws_mu.ensure_runtime_dirs()
+    mgr_mu = mu_mod.AsrModelUpdateManager(
+        ws_mu,
+        SettingsManager(ws_mu),
+        GpuCoordinator(),
+        EventBus(),
+    )
+    st_bundled = mgr_mu._evaluate_against_target(active_doc, doc_target, set(), explicit_remote=True)
+    assert st_bundled["state"] == "up_to_date"
+    assert st_bundled["active_matches_bundled"] is True
+    assert st_bundled["active_summary"] == "当前：推荐版本"
+    assert st_bundled["message"] == "当前已是推荐版本"
+    assert st_bundled["active_revision"] == doc_rev
+
+    # MKV mux validation rejects pure audio sources cleanly.
+    mp3_path = audio_dir / "sample-a.mp3"
+    with pytest.raises(AppError) as mux_err:
+        validate_mux_inputs(mp3_path, tmp_path / "out.mkv")
+    assert mux_err.value.code == "MUX_UNSUPPORTED_SOURCE"
+    assert "纯音频" in mux_err.value.user_message
+
+    # `probe_media_info` falls back to selected audio stream duration when container `format.duration` is N/A.
+    fake_probe = json.dumps(
+        {
+            "format": {"duration": "N/A", "format_name": "aac"},
+            "streams": [
+                {"index": 0, "codec_type": "audio", "codec_name": "aac", "channels": 2, "duration": "12.5"}
+            ],
+        }
+    )
+
+    class _FakeProc:
+        returncode = 0
+        stdout = fake_probe
+        stderr = ""
+
+    monkeypatch.setattr(media_mod, "find_media_tool", lambda *_a, **_kw: Path("ffprobe.exe"))
+    monkeypatch.setattr(media_mod, "run_cancellable_command", lambda *_a, **_kw: _FakeProc())
+    probed = media_mod.probe_media_info(audio_dir / "sample-a.aac")
+    assert probed.duration_s == pytest.approx(12.5)
+    assert probed.has_video_stream is False
+    assert media_mod.should_use_sequential_audio_read(probed) is False
+
+    # Restore real tools and smoke-verify FFmpeg probe + 16 kHz WAV extraction on all 7 audio formats when available.
+    monkeypatch.undo()
+    try:
+        ffmpeg_exe = str(media_mod.find_media_tool("ffmpeg"))
+    except AppError:
+        return
+    real_dir = tmp_path / "real_audio"
+    real_dir.mkdir()
+    codec_specs = [
+        ("sample-a.mp3", ["-c:a", "libmp3lame", "-b:a", "96k"]),
+        ("sample-a.wav", ["-c:a", "pcm_s16le"]),
+        ("sample-a.flac", ["-c:a", "flac"]),
+        ("sample-a.m4a", ["-c:a", "aac", "-b:a", "96k"]),
+        ("sample-a.aac", ["-c:a", "aac", "-b:a", "96k", "-f", "adts"]),
+        ("sample-a.ogg", ["-c:a", "libvorbis"]),
+        ("sample-a.wma", ["-c:a", "wmav2", "-b:a", "96k"]),
+    ]
+    for fname, args in codec_specs:
+        src_audio = real_dir / fname
+        enc = subprocess.run(
+            [
+                ffmpeg_exe,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1.2",
+                *args,
+                str(src_audio),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert enc.returncode == 0, f"failed encoding {fname}: {enc.stderr}"
+        info = media_mod.probe_media_info(src_audio)
+        assert info.duration_s > 0.5
+        assert info.has_video_stream is False
+        assert media_mod.should_use_sequential_audio_read(info) is False
+        out_wav = real_dir / f"{fname}.16k.wav"
+        media_mod.extract_audio_16k_wav(
+            src_audio,
+            out_wav,
+            sequential_video_read=False,
+            duration_s=info.duration_s,
+            audio_duration_s=info.selected_audio.duration_s if info.selected_audio else None,
+        )
+        assert media_mod.is_valid_16k_wav(out_wav)
+        assert media_mod.get_wav_duration(out_wav) == pytest.approx(1.2, abs=0.25)
