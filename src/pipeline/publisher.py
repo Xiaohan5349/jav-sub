@@ -598,6 +598,11 @@ def publish_job_outputs(
             srt_filename: _sha256_file(staged_srt),
             bilingual_filename: _sha256_file(staged_bilingual),
         }
+        if (metadata or {}).get("review_ranges"):
+            from asr.review import review_text
+            review_path = stage_dir / "review.txt"
+            write_bytes_atomic(review_path, review_text(metadata["review_ranges"]).encode("utf-8-sig"))
+            file_hashes["review.txt"] = _sha256_file(review_path)
         if run_log_path is not None and run_log_path.is_file():
             staged_log = stage_dir / log_filename
             write_bytes_atomic(staged_log, run_log_path.read_bytes())

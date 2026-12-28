@@ -82,6 +82,9 @@ def test_scan_video_folder_skips_bdmv_metadata_dirs(tmp_path: Path) -> None:
 @pytest.mark.e2e
 def test_web_api_settings_readiness_and_job_routes_over_asgi(tmp_path: Path) -> None:
     ws = WorkspacePaths(tmp_path / "web_ws")
+    ws.ensure_runtime_dirs()
+    # Saving settings would otherwise download the real llama.cpp runtime (850 MB).
+    ws.config_file.write_text(json.dumps({"LLAMACPP_AUTO_DOWNLOAD": "0"}), encoding="utf-8")
     app = create_app(paths=ws, start_background_probes=False)
 
     # Prevent real background worker execution so we can test queue/cancel/410 deterministically.
@@ -109,6 +112,28 @@ def test_web_api_settings_readiness_and_job_routes_over_asgi(tmp_path: Path) -> 
             assert r_req.status_code == 200
             req_ids = [it["id"] for it in r_req.json()["items"]]
             assert req_ids == ["llama_cpp_runtime", "moss_asr", "hymt3_llm"]
+
+            local = ws.models_dir / "local"
+            local.mkdir(exist_ok=True)
+            (local / "Hy-MT3-test.gguf").write_bytes(b"1")
+            key = "LOCAL_TRANSLATION_GGUF_PATH"
+            name = "models/local/Hy-MT3-test.gguf"
+            import struct
+
+            anime = "models/local/sakura-test.gguf"
+            header = struct.pack("<4sIQQ", b"GGUF", 3, 0, 2)
+            for k, v in [(b"general.name", b"Sakura-14B-Qwen3"), (b"general.version", b"v2.0beta1")]:
+                header += struct.pack("<Q", len(k)) + k + struct.pack("<IQ", 8, len(v)) + v
+            (ws.root / anime).write_bytes(header)
+            settings = (await client.get("/api/settings")).json()
+            assert settings["local_models"] == [name, anime]
+            assert settings["sakura_models"] == [anime]
+            assert "Q4" in settings["default_model_file"]
+            assert (await client.post("/api/settings", json={key: "../other.gguf"})).status_code == 400
+            for value in (name, anime, ""):
+                saved = await client.post("/api/settings", json={key: value})
+                assert saved.json()["local_gguf"] == value
+                assert (await client.get("/api/settings")).json()["local_gguf"] == value
 
             # Switch to OpenAI backend and save settings.
             r_save = await client.post(

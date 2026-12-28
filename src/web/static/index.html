@@ -189,13 +189,32 @@
               <label class="field">
                 <span class="field-label">翻译引擎</span>
                 <select id="translation-backend">
-                  <option value="llamacpp" selected>本地模型（Hy-MT3-7B · 自动部署）</option>
+                  <option value="llamacpp" selected>本地模型（Hy-MT3 / Sakura）</option>
                   <option value="openai">API 服务（OpenAI 兼容）</option>
                 </select>
               </label>
 
-              <div id="llamacpp-backend-fields">
-                <p class="hint-text">离线免费运行，首次使用自动准备本地推理运行库与模型权重，并根据显存自适应并发。</p>
+              <div id="llamacpp-backend-fields" class="stack-fields">
+                <div class="field">
+                  <span class="field-label">本地翻译模式</span>
+                  <div class="local-presets" role="group" aria-label="本地翻译模式">
+                    <button type="button" class="btn btn-secondary" id="preset-jav" disabled aria-pressed="false">JAV</button>
+                    <button type="button" class="btn btn-secondary" id="preset-anime" disabled aria-pressed="false">日漫</button>
+                  </div>
+                  <span class="saved-meta" id="preset-note"></span>
+                </div>
+                <label class="field">
+                  <span class="field-label">本地翻译模型</span>
+                  <select id="local-gguf"></select>
+                </label>
+                <div class="field" id="work-field" hidden>
+                  <label class="field-label" for="anime-work">当前作品词表</label>
+                  <div class="style-picker-row">
+                    <select id="anime-work"></select>
+                    <button class="btn btn-secondary btn-sm style-tune-btn" id="btn-manage-works" type="button">管理词表</button>
+                  </div>
+                  <span class="hint-text" id="work-note" aria-live="polite"></span>
+                </div>
               </div>
 
               <div class="stack-fields" id="openai-backend-fields" hidden>
@@ -251,6 +270,7 @@
                 <div class="style-picker-row">
                   <select id="api-style-preset">
                     <option value="default" selected>默认（忠实口语）</option>
+                    <option value="natural">自然情境</option>
                     <option value="spicy">色气</option>
                     <option value="custom">自定义</option>
                   </select>
@@ -267,6 +287,24 @@
                 </div>
               </div>
 
+              <div id="local-guards" class="stack-fields" hidden>
+                <label class="switch-row">
+                  <span>精简制止语保护</span>
+                  <span class="switch">
+                    <input type="checkbox" id="stop-phrase-guard" checked>
+                    <span class="switch-track"></span>
+                  </span>
+                </label>
+                <span class="saved-meta">仅对独立的「やめて」等短句提示译法，优先使用你的术语表。</span>
+                <label class="switch-row">
+                  <span>色气模式回退到忠实口语</span>
+                  <span class="switch">
+                    <input type="checkbox" id="spicy-fallback" checked>
+                    <span class="switch-track"></span>
+                  </span>
+                </label>
+                <span class="saved-meta">仅在色气风格批译失败转单句或返修时生效，正常翻译保留原风格。</span>
+              </div>
               <div class="tune-panel" id="translation-tune-panel" hidden>
                 <div class="field">
                   <div class="field-label-row">
@@ -296,11 +334,14 @@
                   <span class="hint-text">自动覆盖常见假名变体；留空由模型按原文自译。</span>
                 </div>
 
-                <label class="field" id="translation-glossary-field">
-                  <span class="field-label">自定义术语表（每行：日文-译文）</span>
+                <div class="field" id="translation-glossary-field">
+                  <div class="field-label-row">
+                    <label class="field-label" for="api-glossary">自定义术语表（每行：日文-译文）</label>
+                    <button class="link-reset-btn" id="btn-jav-candidates" type="button" hidden>从候选追加</button>
+                  </div>
                   <textarea id="api-glossary" rows="3" placeholder="例：田中-Tanaka&#10;支持合并：词1/词2-译文"></textarea>
                   <span class="hint-text">优先级高于默认部位译词。</span>
-                </label>
+                </div>
               </div>
 
               <button class="btn btn-secondary btn-block" id="btn-save-translation" type="button">保存翻译设置</button>
@@ -660,6 +701,117 @@
         <button class="btn btn-ghost btn-sm" id="btn-mux-cancel" type="button">取消</button>
         <span class="flex-spacer"></span>
         <button class="btn btn-primary btn-sm" id="btn-mux-confirm" type="button">开始封装</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Per-Work Anime Glossary Editor -->
+  <div class="modal-backdrop" id="work-modal" hidden>
+    <div class="modal-dialog modal-dialog-work" role="dialog" aria-modal="true" aria-labelledby="work-modal-title">
+      <div class="modal-header">
+        <span class="modal-title" id="work-modal-title">作品词表（日漫 / Sakura）</span>
+        <button class="icon-btn modal-close-btn" id="btn-work-close" type="button" aria-label="关闭">
+          <svg class="icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body" id="work-modal-body">
+        <div class="field">
+          <label class="field-label" for="work-select">编辑哪部作品</label>
+          <div class="style-picker-row">
+            <select id="work-select"></select>
+            <button class="btn btn-secondary btn-sm" id="btn-work-new" type="button">新建</button>
+            <button class="btn btn-secondary btn-sm" id="btn-work-copy" type="button">复制</button>
+          </div>
+        </div>
+        <label class="field">
+          <span class="field-label">作品名</span>
+          <input type="text" id="work-name" maxlength="60" placeholder="例：葬送的芙莉莲（同一部的各集共用）" autocomplete="off">
+        </label>
+        <div class="field">
+          <div class="field-label-row">
+            <label class="field-label" for="work-terms">术语（每行：原文->译文 #说明）</label>
+            <span class="work-state" id="work-state" aria-live="polite"></span>
+          </div>
+          <textarea id="work-terms" rows="10" spellcheck="false" placeholder="ヒンメル->辛美尔 #人名&#10;シードラット->食籽鼠&#10;可以留空"></textarea>
+          <span class="hint-text">只把每批台词里出现的术语告诉 Sakura，由它结合上下文使用，不会强行替换字幕。一词多义的普通词不要写进来。</span>
+        </div>
+        <div class="work-actions">
+          <button class="btn btn-secondary btn-sm" id="btn-work-extract" type="button" aria-expanded="false" aria-controls="work-extract">从字幕提取</button>
+          <button class="btn btn-secondary btn-sm" id="btn-work-import" type="button">导入文本</button>
+          <button class="btn btn-secondary btn-sm" id="btn-work-export" type="button" title="先保存，再导出">导出文本</button>
+          <input type="file" id="work-import-file" accept=".txt" aria-label="选择词表文本" hidden>
+          <input type="file" id="work-srt-file" accept=".srt" aria-label="选择日文 SRT" hidden>
+        </div>
+        <div class="tune-panel" id="work-extract" hidden>
+          <div class="field">
+            <label class="field-label" for="work-extract-job">已完成的任务</label>
+            <div class="style-picker-row">
+              <select id="work-extract-job"></select>
+              <button class="btn btn-secondary btn-sm" id="btn-work-extract-job" type="button">提取</button>
+            </div>
+          </div>
+          <div class="work-actions">
+            <span class="field-label">或者</span>
+            <button class="btn btn-secondary btn-sm" id="btn-work-extract-file" type="button">选择日文 SRT</button>
+          </div>
+          <span class="hint-text">在本机按规则找反复出现的人名、地名和专有名词，不联网。结果先给你核对，确认前不写入词表。</span>
+        </div>
+        <div class="inline-error" id="work-error" role="alert" hidden></div>
+        <div class="inline-confirm" id="work-confirm" role="alertdialog" aria-labelledby="work-confirm-text" hidden>
+          <span id="work-confirm-text"></span>
+          <button class="btn btn-secondary btn-sm" id="btn-work-confirm-no" type="button">取消</button>
+          <button class="btn btn-danger btn-sm" id="btn-work-confirm-yes" type="button"></button>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-danger-ghost btn-sm" id="btn-work-delete" type="button">删除作品</button>
+        <span class="work-notice" id="work-notice" role="status"></span>
+        <button class="btn btn-ghost btn-sm" id="btn-work-cancel" type="button">关闭</button>
+        <button class="btn btn-primary btn-sm" id="btn-work-save" type="button">保存词表</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Tick-To-Confirm Table: glossary import, subtitle extraction and JAV candidates -->
+  <div class="modal-backdrop" id="review-modal" hidden>
+    <div class="modal-dialog modal-dialog-review" role="dialog" aria-modal="true" aria-labelledby="review-modal-title">
+      <div class="modal-header">
+        <span class="modal-title" id="review-modal-title"></span>
+        <button class="icon-btn modal-close-btn" id="btn-review-close" type="button" aria-label="关闭">
+          <svg class="icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="hint-text" id="review-note"></div>
+        <div class="review-scroll">
+          <table class="review-table" id="review-table">
+            <thead>
+              <tr>
+                <th><span class="sr-only">选用</span></th>
+                <th>原文</th>
+                <th>译名</th>
+                <th class="review-note-col">说明</th>
+                <th>依据</th>
+              </tr>
+            </thead>
+            <tbody id="review-rows"></tbody>
+          </table>
+        </div>
+        <div class="inline-error" id="review-error" role="alert" hidden></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary btn-sm" id="btn-review-suggested" type="button"></button>
+        <button class="btn btn-secondary btn-sm" id="btn-review-draft" type="button">用本地模型补译名</button>
+        <span class="flex-spacer"></span>
+        <span class="work-state" id="review-count" aria-live="polite"></span>
+        <button class="btn btn-ghost btn-sm" id="btn-review-cancel" type="button">取消</button>
+        <button class="btn btn-primary btn-sm" id="btn-review-confirm" type="button"></button>
       </div>
     </div>
   </div>

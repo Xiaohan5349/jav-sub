@@ -185,7 +185,10 @@ SETTINGS_SPECS: tuple[SettingSpec, ...] = (
     SettingSpec("LLAMACPP_AUTO_DOWNLOAD", "bool", "1"),
     SettingSpec("LOCAL_TRANSLATION_MODEL_REPO", "text", "tencent/Hy-MT3-7B-GGUF"),
     SettingSpec("LOCAL_TRANSLATION_MODEL_FILE", "text", "Hy-MT3-7B-Q4_K_M.gguf"),
-    SettingSpec("LOCAL_TRANSLATION_GGUF_PATH", "text", ""),
+    SettingSpec("LOCAL_STOP_PHRASE_GUARD", "bool", "1", ui_writable=True),
+    SettingSpec("LOCAL_SPICY_FALLBACK", "bool", "1", ui_writable=True),
+    SettingSpec("LOCAL_TRANSLATION_GGUF_PATH", "text", "", ui_writable=True),
+    SettingSpec("SAKURA_WORK_ID", "text", "", ui_writable=True),
     SettingSpec("LOCAL_TRANSLATION_BATCH_SIZE", "int", "12", minimum=1, maximum=128),
     SettingSpec("LOCAL_TRANSLATION_BATCH_MAX_SOURCE_CHARS", "int", "1200", minimum=200, maximum=12000),
     SettingSpec("LOCAL_TRANSLATION_CTX_SIZE", "auto_or_int", "auto", minimum=512, maximum=131072),
@@ -566,6 +569,11 @@ class SettingsManager:
 
             merged = dict(DEFAULT_SETTINGS)
             merged.update(file_values)
+            # The built-in local model is the JAV preset. Respect explicit overrides.
+            if (merged["TRANSLATION_BACKEND"] == "llamacpp"
+                    and not merged["LOCAL_TRANSLATION_GGUF_PATH"]
+                    and "SUBTITLE_FILTER_VOCALISATIONS" not in file_values):
+                merged["SUBTITLE_FILTER_VOCALISATIONS"] = "1"
             for key in self._process_env_keys:
                 if key in os.environ:
                     merged[key] = os.environ[key]

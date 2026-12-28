@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from core.settings import is_default_japanese_source
+from core.works import WorkTerm, match_work_terms
 from subtitles.zh_style import is_chinese_target
 
 PROMPT_VERSION = "v4.1"
@@ -17,6 +19,41 @@ LOCAL_SCENE_GAP_S = 15.0
 
 AUTO_MALE_TERM_ROOTS: tuple[str, ...] = ("ちんぽ", "チンポ", "ちんちん", "チンチン")
 AUTO_FEMALE_TERM_ROOTS: tuple[str, ...] = ("まんこ", "マンコ")
+
+# Optional entries taken from recorded Hy-MT3 mistranslations. They do nothing until the user appends
+# them to the custom glossary, so single-meaning wording matters more than coverage here.
+JAV_TERM_CANDIDATES: tuple[dict[str, str], ...] = (
+    {
+        "source": "舐めさせてください",
+        "target": "请让我舔",
+        "reason": "敬语请求的语气丢失，4 次都译成「就是让我舔嘛」",
+        "risk": "按片段匹配，后面接「だろ」时也会用上，但那种纠正对方说法的意思仍译不全；译文没有「请让我舔」时会多复译一次",
+    },
+    {
+        "source": "すごい匂い",
+        "target": "味道好重",
+        "reason": "4 次里有 3 次译成「味道好怪」，把浓烈说成了奇怪",
+        "risk": "低；形容香味时偏直白",
+    },
+    {
+        "source": "SNS",
+        "target": "社交平台",
+        "reason": "每次都原样留下英文缩写 SNS",
+        "risk": "低；习惯写「社交网络」的可以改译名",
+    },
+    {
+        "source": "レセプションパーティー",
+        "target": "招待会",
+        "reason": "4 次里有 3 次留下英文 Reception",
+        "risk": "低；很少出现",
+    },
+    {
+        "source": "社内恋愛",
+        "target": "办公室恋情",
+        "reason": "译成「公司恋情」，意思对但不自然",
+        "risk": "低；只改善说法",
+    },
+)
 
 # Fullwidth Hiragana (excluding ・ U+30FB and ー U+30FC), Fullwidth Katakana, Halfwidth Katakana.
 _KANA_CLASS = r"\u3041-\u3096\u309D-\u309F\u30A1-\u30FA\u30FD-\u30FF\uFF66-\uFF9F"
@@ -33,6 +70,8 @@ _LEADING_ROLE_LABEL_RE = re.compile(
     r"S\d{1,3}|SPEAKER_?\d{1,3}|[A-Za-z][A-Za-z ._-]{0,16})\s*[：:]\s*",
     re.I,
 )
+_SPEAKER_DASHES = ("—", "―", "–", "‐", "－", "-")
+_SPEAKER_STRIP = "".join(_SPEAKER_DASHES) + " \u3000"
 _COMPARE_STRIP_RE = re.compile(r"[\s\W_—―…・。、！？!?,.\-「」『』（）()“”‘’]+")
 
 _WRAP_QUOTE_PAIRS: tuple[tuple[str, str], ...] = (
@@ -182,6 +221,22 @@ def resolve_glossary_entries(
                 seen.add(root)
                 entries.append(GlossaryEntry(source=root, target=female, is_auto=True))
     return entries
+
+
+def preview_jav_candidates(glossary: str) -> list[dict[str, str]]:
+    """Pair each candidate with the user's own entries on the same words. Those always win."""
+    custom = parse_glossary(glossary)
+    return [
+        {
+            **row,
+            "current": "；".join(
+                f"{e.source} -> {e.target}"
+                for e in custom
+                if e.source in row["source"] or row["source"] in e.source
+            ),
+        }
+        for row in JAV_TERM_CANDIDATES
+    ]
 
 
 def format_glossary_entries(entries: list[GlossaryEntry]) -> str:
@@ -686,6 +741,49 @@ def build_local_single_messages(
         parts.append(f"[Target Line]\n{src}" if has_bg else src)
 
     return [{"role": "user", "content": "\n\n".join(parts)}]
+
+
+def sakura_cue_lines(text: str) -> list[str]:
+    """One line per speaker for a two-speaker cue. Any other line break is only a wrap."""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if lines and lines[0].startswith(_SPEAKER_DASHES):
+        speakers: list[str] = []
+        for ln in lines:
+            if ln.startswith(_SPEAKER_DASHES):
+                speakers.append(ln.lstrip(_SPEAKER_STRIP))
+            else:
+                speakers[-1] = f"{speakers[-1]} {ln}".strip()
+        if len(speakers) == 2 and all(speakers):
+            return speakers
+    return [" ".join(lines)]
+
+
+def join_sakura_cue(lines: list[str]) -> str:
+    if len(lines) == 1:
+        return lines[0]
+    return "\n".join("— " + (ln.lstrip(_SPEAKER_STRIP) or ln) for ln in lines)
+
+
+def sakura_messages(texts: list[str], terms: Sequence[WorkTerm] = ()) -> list[dict[str, str]]:
+    """Official Sakura v2 prompt. Only terms occurring in these lines are sent along."""
+    body = "\n".join(" ".join(text.splitlines()).strip() for text in texts)
+    hits = match_work_terms(terms, body)
+    if not hits:
+        return [{"role": "user", "content": "将下面的日文文本翻译成中文：\n" + body}]
+    table = "\n".join(term.line for term in hits)
+    return [
+        {
+            "role": "user",
+            "content": f"根据以下术语表（可以为空）：\n{table}\n将下面的日文文本根据对应关系和备注翻译成中文：{body}",
+        }
+    ]
+
+
+def parse_sakura_reply(raw: str, ids: list[int]) -> dict[int, str]:
+    lines = raw.strip().splitlines()
+    if len(lines) != len(ids) or any(not line.strip() for line in lines):
+        raise FormatRetryError("Sakura 返回的字幕行数不匹配或含空行")
+    return {idx: parse_local_single_reply(line) for idx, line in zip(ids, lines, strict=True)}
 
 
 def parse_local_single_reply(raw_output: str) -> str:

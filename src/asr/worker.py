@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from asr.recovery import recover_short_ranges
 from asr.cache import AsrChunkCache, compute_asr_signature
 from asr.chunking import AudioChunkSpec, plan_seam_window_spec, slice_seam_window_wav
 from asr.moss_ggml_engine import (
@@ -860,6 +861,19 @@ class AsrWorkerManager:
 
             def _handle_chunk_result(ch: AudioChunkSpec, resp: dict[str, Any]) -> None:
                 nonlocal done_count, degraded_empty_duration_s
+                if resp.get("degraded_ranges") and all(c.wav_path == ch.wav_path for c in chunks):
+                    def decode_window(start: float, end: float):
+                        tokens = compute_moss_max_new_tokens(
+                            end - start, explicit_cap=explicit_cap, tokens_per_second=tok_per_s,
+                        )
+                        result, _ = _transcribe_with_restart(
+                            ch.wav_path, end - start, tokens, cmd_timeout_s=timeout_s,
+                            attempts=1, label=f"ASR short retry {start:.1f}s",
+                            start_frame=round(start * 16000), end_frame=round(end * 16000),
+                        )
+                        return result
+
+                    recover_short_ranges(ch, resp, chunks[-1].end_s, decode_window, _emit_warning)
                 segs = list(resp.get("segments") or [])
                 trunc_flag = bool(resp.get("truncated_at_cap"))
                 loop_flag = bool(resp.get("loop_detected"))
@@ -991,11 +1005,17 @@ class AsrWorkerManager:
                             item_entry["end_frame"] = int(ch.end_frame)
                         batch_items_payload.append(item_entry)
 
+                    # A nested IPC request cannot run while the batch is still streaming.
+                    deferred = []
+
                     def _on_batch_chunk(msg: dict[str, Any]) -> None:
                         item_id = int(msg["item_id"])
                         ch_done = remaining_by_id.pop(item_id, None)
                         if ch_done is not None:
-                            _handle_chunk_result(ch_done, msg)
+                            if msg.get("degraded_ranges"):
+                                deferred.append((ch_done, msg))
+                            else:
+                                _handle_chunk_result(ch_done, msg)
 
                     batch_resp = self._send_batch_command(
                         proc,
@@ -1025,6 +1045,8 @@ class AsrWorkerManager:
                         )
                         self._ensure_worker_stopped()
                         proc = None
+                    for pending_chunk, pending_msg in deferred:
+                        _handle_chunk_result(pending_chunk, pending_msg)
                     serial_queue = [ch for ch in uncached if ch.index in remaining_by_id]
 
                 for ch in serial_queue:

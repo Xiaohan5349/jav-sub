@@ -311,15 +311,16 @@ def call_llamacpp_chat(
     max_tokens: int,
     temperature: float = 0.7,
     repeat_penalty: float = 1.05,
+    sakura: bool = False,
     cancel_event: threading.Event | None = None,
     on_cancelled: Any = None,
 ) -> str:
     payload: dict[str, Any] = {
-        "model": "hy-mt3-7b",
+        "model": "sakura" if sakura else "hy-mt3-7b",
         "messages": messages,
         "temperature": float(temperature),
-        "top_p": 0.6,
-        "top_k": 20,
+        "top_p": 0.3 if sakura else 0.6,
+        "top_k": 40 if sakura else 20,
         "repeat_penalty": float(repeat_penalty),
         "max_tokens": max(64, int(max_tokens)),
     }

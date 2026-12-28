@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -13,7 +14,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
-from core.errors import AppError, OutputConflictError
+from core.errors import AppError, JobCancelledError, OutputConflictError
 from core.mux import VALID_MUX_MODES
 from core.hub import build_sync_http_client, start_llama_runtime_prefetch
 from core.media import SUBTITLE_EXTENSIONS
@@ -31,7 +32,12 @@ from core.settings import (
     validate_proxy_host,
     validate_proxy_port,
 )
+from core.works import MAX_TERM_CHARS, export_work, merge_work_terms, parse_work_terms
+from llm.prompt import preview_jav_candidates
 from llm.transport import fetch_available_models, redact_url_credentials
+from llm.vram import inspect_gguf_geometry
+from subtitles.srt import parse_srt_bytes
+from subtitles.term_candidates import extract_term_candidates
 from web.runtime import WebRuntime
 from web.security import (
     LocalOriginSecurityMiddleware,
@@ -77,10 +83,49 @@ class RetranslateJobBody(BaseModel):
     mode: str = ""
 
 
+class RetryJobBody(BaseModel):
+    use_current_settings: bool = False
+
+
+class WorkBody(BaseModel):
+    name: str = Field(..., max_length=200)
+    terms: str = Field(default="", max_length=400_000)
+
+
+class WorkUpdateBody(WorkBody):
+    revision: int
+
+
+class MergeTermsBody(BaseModel):
+    current: str = Field(default="", max_length=400_000)
+    incoming: str = Field(default="", max_length=400_000)
+    replace: list[str] = Field(default_factory=list, max_length=2000)
+
+
+class TermCandidatesBody(BaseModel):
+    """One source: a finished job, or the content of a subtitle file picked in the page. Never a path."""
+
+    job_id: str = ""
+    srt_base64: str = Field(default="", max_length=12_000_000)
+    glossary: str = Field(default="", max_length=400_000)
+
+
+class DraftNamesBody(BaseModel):
+    sources: list[str] = Field(..., min_length=1, max_length=60)
+
+
+class JavCandidatesBody(BaseModel):
+    glossary: str = Field(default="", max_length=400_000)
+
+
 class SettingsUpdateBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     TRANSLATION_BACKEND: str | None = None
+    LOCAL_TRANSLATION_GGUF_PATH: str | None = None
+    SAKURA_WORK_ID: str | None = None
+    LOCAL_STOP_PHRASE_GUARD: bool | None = None
+    LOCAL_SPICY_FALLBACK: bool | None = None
     API_KEY: str | None = None
     OPENAI_COMPATIBILITY_BASE_URL: str | None = None
     LLM_MODEL_NAME: str | None = None
@@ -206,6 +251,13 @@ def create_app(
             "INSUFFICIENT_DISK_SPACE": 400,
             "INVALID_OUTPUT_PATH": 400,
             "OUTPUT_CONFLICT": 409,
+            "WORK_INVALID": 400,
+            "WORK_NOT_FOUND": 404,
+            "WORK_NAME_EXISTS": 409,
+            "WORK_STALE": 409,
+            "WORKS_BUSY": 409,
+            "SAKURA_UNAVAILABLE": 400,
+            "LOCAL_MODEL_BUSY": 409,
         }
         return JSONResponse(
             {"detail": exc.user_message, "code": exc.code},
@@ -230,6 +282,12 @@ def create_app(
             "recent_logs": r.event_bus.recent_logs(),
         }
 
+    def local_models(root: Path) -> list[str]:
+        return sorted(
+            f"models/local/{p.name}" for p in (root / "models/local").glob("*.gguf")
+            if p.name.lower().startswith(("sakura", "hy-mt3")) and p.is_file() and p.stat().st_size
+        )
+
     @app.get("/api/settings")
     async def get_settings() -> dict[str, Any]:
         r = rt()
@@ -237,8 +295,23 @@ def create_app(
         host = snap.raw("PROXY_HOST").strip()
         port = snap.raw("PROXY_PORT").strip()
         api_key = snap.raw("API_KEY").strip()
+        models = local_models(r.paths.root)
+        works, works_error = [], ""
+        try:
+            works = [{k: w[k] for k in ("id", "name", "count")} for w in r.works.list_all()]
+        except AppError as exc:
+            works_error = exc.user_message
         return {
+            "works": works,
+            "works_error": works_error,
+            "work_id": snap.raw("SAKURA_WORK_ID"),
             "translation_backend": snap.translation_backend,
+            "local_models": models,
+            "sakura_models": [m for m in models if inspect_gguf_geometry(r.paths.root / m).sakura],
+            "default_model_file": snap.get("LOCAL_TRANSLATION_MODEL_FILE"),
+            "local_gguf": snap.raw("LOCAL_TRANSLATION_GGUF_PATH"),
+            "stop_phrase_guard": snap.get("LOCAL_STOP_PHRASE_GUARD"),
+            "spicy_fallback": snap.get("LOCAL_SPICY_FALLBACK"),
             "has_api_key": bool(api_key),
             "api_key_preview": mask_secret(api_key),
             "base_url": snap.raw("OPENAI_COMPATIBILITY_BASE_URL") or "https://openrouter.ai/api/v1",
@@ -264,6 +337,17 @@ def create_app(
         prev_snap = r.settings.current()
         updates: dict[str, Any] = {}
 
+        if body.LOCAL_TRANSLATION_GGUF_PATH is not None:
+            path = body.LOCAL_TRANSLATION_GGUF_PATH.strip()
+            if path != prev_snap.raw("LOCAL_TRANSLATION_GGUF_PATH"):
+                if path and path not in local_models(r.paths.root):
+                    raise HTTPException(400, "请选择 models/local 目录中的 Sakura 或 Hy-MT3 模型")
+                updates["LOCAL_TRANSLATION_GGUF_PATH"] = path
+        if body.SAKURA_WORK_ID is not None:
+            work_id = body.SAKURA_WORK_ID.strip()
+            if work_id and work_id != prev_snap.raw("SAKURA_WORK_ID"):
+                r.works.get(work_id)
+            updates["SAKURA_WORK_ID"] = work_id
         if body.TRANSLATION_BACKEND is not None:
             if body.TRANSLATION_BACKEND not in SPEC_BY_KEY["TRANSLATION_BACKEND"].choices:
                 raise HTTPException(400, f"不支持的翻译后端：{body.TRANSLATION_BACKEND}")
@@ -299,6 +383,10 @@ def create_app(
                 updates[key] = cleaned
         if body.SUBTITLE_FILTER_VOCALISATIONS is not None:
             updates["SUBTITLE_FILTER_VOCALISATIONS"] = "1" if body.SUBTITLE_FILTER_VOCALISATIONS else "0"
+        for key in ("LOCAL_STOP_PHRASE_GUARD", "LOCAL_SPICY_FALLBACK"):
+            value = getattr(body, key)
+            if value is not None:
+                updates[key] = "1" if value else "0"
         if body.SUBTITLE_STRIP_PUNCTUATION is not None:
             updates["SUBTITLE_STRIP_PUNCTUATION"] = "1" if body.SUBTITLE_STRIP_PUNCTUATION else "0"
 
@@ -353,6 +441,70 @@ def create_app(
             emit=True,
         )
         return await get_settings()
+
+    # --- Glossary Routes -----------------------------------------------------
+
+    @app.post("/api/works")
+    async def create_work(body: WorkBody) -> dict[str, Any]:
+        return rt().works.create(body.name, body.terms)
+
+    @app.post("/api/works/merge")
+    async def merge_terms(body: MergeTermsBody) -> dict[str, Any]:
+        return merge_work_terms(body.current, body.incoming, body.replace)
+
+    @app.get("/api/works/{work_id}")
+    async def get_work(work_id: str) -> dict[str, Any]:
+        return rt().works.get(work_id)
+
+    @app.put("/api/works/{work_id}")
+    async def update_work(work_id: str, body: WorkUpdateBody) -> dict[str, Any]:
+        return rt().works.update(work_id, name=body.name, terms=body.terms, revision=body.revision)
+
+    @app.delete("/api/works/{work_id}")
+    async def delete_work(work_id: str, revision: int = Query(...)) -> dict[str, Any]:
+        r = rt()
+        r.works.delete(work_id, revision=revision)
+        if r.settings.current().raw("SAKURA_WORK_ID") == work_id:
+            r.settings.save({"SAKURA_WORK_ID": ""})
+        return {"ok": True}
+
+    @app.post("/api/works/{work_id}/export")
+    async def export_work_file(work_id: str) -> dict[str, Any]:
+        work = rt().works.get(work_id)
+        folder = await asyncio.to_thread(pick_native_directory, "选择词表保存位置")
+        return {"path": str(await asyncio.to_thread(export_work, work, Path(folder))) if folder else ""}
+
+    @app.post("/api/term-candidates")
+    async def term_candidates(body: TermCandidatesBody) -> dict[str, Any]:
+        if body.job_id:
+            payload, _, _, _ = await asyncio.to_thread(rt().get_job_subtitles, body.job_id)
+            if payload is None:
+                raise HTTPException(404, "找不到该任务")
+            cues = [{"text": c["ja"], "translation": c["translation"]} for c in payload["cues"]]
+        else:
+            try:
+                raw = base64.b64decode(body.srt_base64, validate=True)
+            except ValueError as exc:
+                raise HTTPException(400, "字幕文件内容不完整，请重新选择。") from exc
+            cues = await asyncio.to_thread(parse_srt_bytes, raw, "所选文件")
+        known = {term.source: term.wording for term in parse_work_terms(body.glossary)[0]}
+        rows = await asyncio.to_thread(extract_term_candidates, cues)
+        return {
+            "rows": [{**row, "current": known.get(row["source"], "")} for row in rows],
+            "cue_count": len(cues),
+        }
+
+    @app.post("/api/term-candidates/draft-names")
+    async def draft_term_names(body: DraftNamesBody) -> dict[str, Any]:
+        sources = [" ".join(s.split())[:MAX_TERM_CHARS] for s in body.sources]
+        try:
+            return {"names": await asyncio.to_thread(rt().draft_term_names, sources)}
+        except JobCancelledError as exc:
+            raise HTTPException(409, "已停止生成译名") from exc
+
+    @app.post("/api/jav-candidates")
+    async def jav_candidates(body: JavCandidatesBody) -> dict[str, Any]:
+        return {"rows": preview_jav_candidates(body.glossary)}
 
     @app.post("/api/proxy/test")
     async def test_proxy(body: ProxyTestBody) -> dict[str, Any]:
@@ -554,10 +706,10 @@ def create_app(
         return updated
 
     @app.post("/api/jobs/{job_id}/retry")
-    async def retry_job(job_id: str, response: Response) -> dict[str, Any]:
+    async def retry_job(job_id: str, response: Response, body: RetryJobBody | None = None) -> dict[str, Any]:
         r = rt()
         try:
-            updated = r.retry_job(job_id)
+            updated = r.retry_job(job_id, use_current_settings=body is not None and body.use_current_settings)
         except KeyError as exc:
             raise HTTPException(404, "找不到该任务") from exc
         except ValueError as exc:

@@ -1475,6 +1475,18 @@ async function bootstrapApp() {
         showToast(err.message, 'error');
       }
     },
+    async onRetryWithCurrent(job) {
+      try {
+        await settingsCtrl.flushIfDirty();
+        await requestJson(`/api/jobs/${encodeURIComponent(job.id)}/retry`, {
+          method: 'POST',
+          body: { use_current_settings: true },
+        });
+        await fetchFullJobsSnapshot();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
   };
   initFilePickerAndSubmit(settingsCtrl, conflictModal);
 

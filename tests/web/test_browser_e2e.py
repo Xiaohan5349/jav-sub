@@ -222,10 +222,19 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
     )
 
     ws = WorkspacePaths(tmp_path / "e2e_install")
+    local = ws.models_dir / "local"
+    local.mkdir(parents=True)
+    import struct
+
+    header = struct.pack("<4sIQQ", b"GGUF", 3, 0, 2)
+    for k, v in [(b"general.name", b"Sakura-14B-Qwen3"), (b"general.version", b"v2.0beta1")]:
+        header += struct.pack("<Q", len(k)) + k + struct.pack("<IQ", 8, len(v)) + v
+    (local / "sakura-test.gguf").write_bytes(header)
     ws.ensure_runtime_dirs()
     (ws.root / "pyproject.toml").write_text('[project]\nname = "jav-sub"\nversion = "1.1.0"\n', encoding="utf-8")
     (ws.config_file).write_text(
-        json.dumps({"HF_ENDPOINT": f"http://127.0.0.1:{hf_port}"}),
+        # Saving settings in the page would otherwise download the real llama.cpp runtime (850 MB).
+        json.dumps({"HF_ENDPOINT": f"http://127.0.0.1:{hf_port}", "LLAMACPP_AUTO_DOWNLOAD": "0"}),
         encoding="utf-8",
     )
     legacy_dir = ws.models_dir / repo_dir_slug(DEFAULT_ASR_MODEL_REPO)
@@ -412,29 +421,50 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                     assert zh_label == "繁體中文"
                     seg_zh_label = await _eval("document.querySelector('#mode-segmented [data-mode=\"zh\"]').textContent")
                     assert seg_zh_label == "繁體中文"
-                    assert await _eval("document.getElementById('translation-summary-tag').textContent") == "本地 · 繁中"
+                    assert await _eval("document.getElementById('translation-summary-tag').textContent") == "JAV · 繁中 · 过滤"
+
+                    await _eval("document.getElementById('preset-anime').click()")
+                    assert await _eval("document.getElementById('local-gguf').value") == "models/local/sakura-test.gguf"
+                    assert await _eval("document.getElementById('translation-summary-tag').textContent") == "日漫 · 繁中"
+                    assert await _eval("document.getElementById('translation-style-field').hidden") is True
+                    assert await _eval("document.getElementById('local-guards').hidden") is True
+                    assert await _eval("document.getElementById('filter-vocalisations').checked") is False
+                    await _eval("document.getElementById('btn-save-translation').click()")
+                    await asyncio.sleep(0.3)
+                    assert await _eval("(async () => (await (await fetch('/api/settings')).json()).filter_vocalisations)()") is False
+                    await _eval("document.getElementById('preset-jav').click()")
+                    assert await _eval("document.getElementById('local-gguf').value") == ""
+                    assert await _eval("document.getElementById('translation-style-field').hidden") is False
+                    assert await _eval("document.getElementById('local-guards').hidden") is False
+                    for key in ("stop-phrase-guard", "spicy-fallback"):
+                        assert await _eval(f"document.getElementById('{key}').checked") is True
+                    await _eval("document.getElementById('stop-phrase-guard').click()")
+                    await _eval("document.getElementById('btn-save-translation').click()")
+                    await asyncio.sleep(0.3)
+
+                    saved = await _eval("(async () => (await fetch('/api/settings')).json())()")
+                    assert saved["stop_phrase_guard"] is False and saved["spicy_fallback"] is True
+                    await _eval("document.getElementById('spicy-fallback').click()")
+                    await _eval("document.getElementById('stop-phrase-guard').click()")
+                    await _eval("document.getElementById('btn-save-translation').click()")
+                    await asyncio.sleep(0.3)
+                    saved = await _eval("(async () => (await fetch('/api/settings')).json())()")
+                    assert saved["stop_phrase_guard"] is True and saved["spicy_fallback"] is False
 
                     # Verify Apple 3-way segmented control, theme toggle, 4-item context menu, and collapsible log drawer.
                     await _eval("document.querySelector('#mode-segmented [data-mode=\"ja_only\"]').click()")
-                    assert await _eval("document.getElementById('translation-summary-tag').textContent") == "仅日文 · 已跳过"
+                    assert await _eval("document.getElementById('translation-summary-tag').textContent") == "仅日文 · 过滤"
                     await _eval("document.querySelector('#mode-segmented [data-mode=\"bilingual\"]').click()")
                     assert await _eval("document.getElementById('r-mode').value") == "bilingual"
                     await _eval("document.querySelector('#mode-segmented [data-mode=\"zh\"]').click()")
                     assert await _eval("document.getElementById('r-mode').value") == "zh"
 
-                    # Verify vocalisation filter switch is first in #panel-translation, defaults OFF,
+                    # Verify vocalisation filter switch is first in #panel-translation, defaults ON,
                     # persists immediately, and updates #translation-summary-tag in zh and ja_only modes.
                     assert await _eval("Boolean(document.querySelector('#panel-translation .collapsible-body > :first-child #filter-vocalisations'))") is True
-                    assert await _eval("document.getElementById('filter-vocalisations').checked") is False
-                    assert await _eval("document.getElementById('translation-summary-tag').textContent") == "本地 · 繁中"
-                    await _eval("document.getElementById('filter-vocalisations').click()")
-                    for _ in range(40):
-                        if await _eval("(async () => (await (await fetch('/api/settings')).json()).filter_vocalisations)()") is True:
-                            break
-                        await asyncio.sleep(0.05)
                     assert await _eval("(async () => (await (await fetch('/api/settings')).json()).filter_vocalisations)()") is True
                     assert await _eval("document.getElementById('filter-vocalisations').checked") is True
-                    assert await _eval("document.getElementById('translation-summary-tag').textContent") == "本地 · 繁中 · 过滤"
+                    assert await _eval("document.getElementById('translation-summary-tag').textContent") == "JAV · 繁中 · 过滤"
                     await _eval("document.querySelector('#mode-segmented [data-mode=\"ja_only\"]').click()")
                     assert await _eval("document.getElementById('translation-summary-tag').textContent") == "仅日文 · 过滤"
                     assert await _eval("document.getElementById('translation-summary-tag').dataset.on") == "on"
@@ -446,7 +476,7 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                         await asyncio.sleep(0.05)
                     assert await _eval("(async () => (await (await fetch('/api/settings')).json()).filter_vocalisations)()") is False
                     assert await _eval("document.getElementById('filter-vocalisations').checked") is False
-                    assert await _eval("document.getElementById('translation-summary-tag').textContent") == "本地 · 繁中"
+                    assert await _eval("document.getElementById('translation-summary-tag').textContent") == "JAV · 繁中"
 
                     # Verify strip-punctuation switch defaults OFF, persists immediately, and updates summary tag.
                     assert await _eval("document.getElementById('strip-punctuation').checked") is False
@@ -456,14 +486,14 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                             break
                         await asyncio.sleep(0.05)
                     assert await _eval("(async () => (await (await fetch('/api/settings')).json()).strip_punctuation)()") is True
-                    assert await _eval("document.getElementById('translation-summary-tag').textContent") == "本地 · 繁中 · 去标点"
+                    assert await _eval("document.getElementById('translation-summary-tag').textContent") == "JAV · 繁中 · 去标点"
                     await _eval("document.getElementById('strip-punctuation').click()")
                     for _ in range(40):
                         if await _eval("(async () => (await (await fetch('/api/settings')).json()).strip_punctuation)()") is False:
                             break
                         await asyncio.sleep(0.05)
                     assert await _eval("(async () => (await (await fetch('/api/settings')).json()).strip_punctuation)()") is False
-                    assert await _eval("document.getElementById('translation-summary-tag').textContent") == "本地 · 繁中"
+                    assert await _eval("document.getElementById('translation-summary-tag').textContent") == "JAV · 繁中"
 
                     t0 = await _eval("document.documentElement.dataset.theme || 'light'")
                     await _eval("document.getElementById('btn-theme-toggle').click()")
@@ -523,6 +553,18 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                     # Verify collapsible translation style preset, tune panel, Chinese term visibility, and reset.
                     assert await _eval("document.getElementById('translation-tune-panel').hidden") is True
                     assert await _eval("document.getElementById('api-style-preset').value") == "default"
+                    await _eval(
+                        "(() => { const s = document.getElementById('api-style-preset');"
+                        "s.value = 'natural'; s.dispatchEvent(new Event('change', {bubbles:true}));"
+                        "document.getElementById('btn-save-translation').click(); })()"
+                    )
+                    for _ in range(40):
+                        if await _eval("!document.getElementById('btn-save-translation').disabled"):
+                            break
+                        await asyncio.sleep(0.05)
+                    saved_style = await _eval("(async () => (await (await fetch('/api/settings')).json()).translation_style)()")
+                    assert "不弱化拒绝" in saved_style
+                    assert await _eval("document.getElementById('api-style-preset').value") == "natural"
                     await _eval(
                         "(() => {"
                         "  const s = document.getElementById('api-style-preset');"

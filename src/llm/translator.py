@@ -6,6 +6,7 @@ import concurrent.futures
 import hashlib
 import logging
 import threading
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit
@@ -15,8 +16,10 @@ from core.gpu import GpuCoordinator
 from core.hub import check_gguf_ready
 from core.paths import WorkspacePaths
 from core.settings import ConfigSnapshot, is_default_japanese_source, normalize_base_url
+from core.works import WorkTerm, match_work_terms, parse_work_terms
 from llm.cache import FilmTranslationCache, build_film_cache_key
 from llm.local_server import LlamaServerManager
+from llm.vram import inspect_gguf_geometry
 from llm.prompt import (
     API_MAX_RETRY_TOKEN_BUDGET,
     LOCAL_BATCH_DELIMITER,
@@ -34,9 +37,14 @@ from llm.prompt import (
     estimate_local_single_budget,
     estimate_response_token_budget,
     is_source_echo,
+    join_sakura_cue,
     map_hymt_target_lang,
+    normalize_style_text,
     parse_local_delimiter_reply,
     parse_local_single_reply,
+    parse_sakura_reply,
+    sakura_cue_lines,
+    sakura_messages,
     parse_translation_json,
     resolve_glossary_entries,
 )
@@ -49,6 +57,34 @@ from llm.transport import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+_SAKURA_PROFILE = "sakura-v2-lines-v2:"
+SPICY_STYLE_PROMPT = "亲密对白直白撩人、色气且有情欲张力，多用地道成人字幕口语与自然语气词；日常剧情对话保持自然通顺。"
+_STOP_PHRASES = {"やめて": "住手", "やめてよ": "住手", "やめろ": "住手", "やめてください": "请住手", "やだ": "不要"}
+
+
+def _local_guards(snapshot: ConfigSnapshot) -> tuple[bool, bool]:
+    if not is_default_japanese_source(snapshot.asr_source_lang) or not is_chinese_target(snapshot.target_lang):
+        return False, False
+    return (
+        bool(snapshot.get("LOCAL_STOP_PHRASE_GUARD")),
+        bool(snapshot.get("LOCAL_SPICY_FALLBACK")) and normalize_style_text(snapshot.translation_style) == SPICY_STYLE_PROMPT,
+    )
+
+
+def _stop_hints(texts: list[str], entries: list[GlossaryEntry]) -> list[GlossaryEntry]:
+    # Prompt-only hints. Never require these exact words in the output or repair pass.
+    lines = {text.strip().strip("！!。 ") for text in texts}
+    hints = []
+    for key, target in _STOP_PHRASES.items():
+        if key not in lines or any(e.source in key for e in entries):
+            continue
+        # A batch glossary applies to every line, including longer phrases.
+        if any(key in line and line not in _STOP_PHRASES for line in lines):
+            continue
+        hints.append(GlossaryEntry(key, target))
+    return [*entries, *hints]
 
 
 def _cache_model_identity(
@@ -73,7 +109,10 @@ def _cache_model_identity(
                 st = resolved.stat()
                 with resolved.open("rb") as fh:
                     head_sig = hashlib.sha256(fh.read(65536)).hexdigest()[:16]
-                return f"local:{resolved}:{st.st_size}:{st.st_mtime_ns}:{head_sig}"
+                profile = _SAKURA_PROFILE if inspect_gguf_geometry(resolved).sakura else ""
+                if not profile and resolved.name.lower().startswith("sakura"):
+                    raise AppError("TRANSLATION_FAILED", "无法确认 Sakura 模型版本，请选择 Sakura-14B-Qwen3 v2 GGUF")
+                return f"{profile}local:{resolved}:{st.st_size}:{st.st_mtime_ns}:{head_sig}"
             except OSError:
                 return f"local:{target}"
         return f"local:{explicit}" if explicit else f"{repo}/{model_file}"
@@ -156,6 +195,7 @@ class SubtitleTranslator:
         snapshot: ConfigSnapshot,
         *,
         max_workers_override: int | None = None,
+        work_terms: str = "",
         cancel_event: threading.Event | None = None,
         on_stage: Callable[[str, int, int], None] | None = None,
         on_status: Callable[[str], None] | None = None,
@@ -179,17 +219,38 @@ class SubtitleTranslator:
             source_lang=source_lang,
         )
 
+        film_terms: list[WorkTerm] = []
+
         def _open_cache(mid: str) -> tuple[FilmTranslationCache, dict[int, str], list[int]]:
+            nonlocal glossary_entries, film_terms
+            jav_settings = {
+                "glossary": glossary_raw,
+                "style": style_raw,
+                "term_male": term_male_raw,
+                "term_female": term_female_raw,
+            }
+            if mid.startswith(_SAKURA_PROFILE):
+                if not is_default_japanese_source(source_lang) or not is_chinese_target(target_lang):
+                    raise AppError("TRANSLATION_FAILED", "Sakura 仅支持日语翻译为中文")
+                # Sakura never sees the JAV settings; its cache depends on the work terms this film contains.
+                glossary_entries = []
+                jav_settings = dict.fromkeys(jav_settings, "")
+                film_terms = match_work_terms(
+                    parse_work_terms(work_terms)[0],
+                    "\n".join(ln for cue in cues for ln in sakura_cue_lines(str(cue.get("text", "")))),
+                )
+                mid = "\n".join([mid, *(term.line for term in film_terms)])
+            elif backend == "llamacpp":
+                guard, fallback = _local_guards(snapshot)
+                if guard or fallback:
+                    mid = f"guards-v1-{int(guard)}{int(fallback)}:{mid}"
             fkey = build_film_cache_key(
                 cues,
                 backend=backend,
                 model_id=mid,
                 target_lang=target_lang,
-                glossary=glossary_raw,
-                style=style_raw,
-                term_male=term_male_raw,
-                term_female=term_female_raw,
                 source_lang=source_lang,
+                **jav_settings,
             )
             store = FilmTranslationCache(self.paths.llm_cache_dir, fkey)
             cached = store.get_all()
@@ -233,6 +294,8 @@ class SubtitleTranslator:
                         if on_stage is not None:
                             on_stage("translating", total, total)
                         return [translations.get(i, "") for i in range(total)]
+                    if film_terms and on_status is not None:
+                        on_status(f"作品词表在本片命中 {len(film_terms)} 条，只随出现该词的字幕发送给模型。")
                     self._execute_local_native_translation_and_repair(
                         cues=cues,
                         pending_ids=pending_ids,
@@ -241,6 +304,8 @@ class SubtitleTranslator:
                         snapshot=snapshot,
                         glossary_entries=glossary_entries,
                         local_base_url=endpoint.base_url,
+                        sakura=actual_model_id.startswith(_SAKURA_PROFILE),
+                        work_terms=film_terms,
                         workers=max(1, endpoint.plan.parallel),
                         batch_size=int(snapshot.get("LOCAL_TRANSLATION_BATCH_SIZE", 12)),
                         max_source_chars=int(snapshot.get("LOCAL_TRANSLATION_BATCH_MAX_SOURCE_CHARS", 1200)),
@@ -275,6 +340,101 @@ class SubtitleTranslator:
             )
 
         return [translations.get(i, "") for i in range(total)]
+
+    def suggest_names(
+        self,
+        sources: list[str],
+        snapshot: ConfigSnapshot,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> list[str]:
+        """Draft Chinese names with the selected local Sakura model. Never downloads anything."""
+        if not _cache_model_identity(self.paths, "llamacpp", snapshot).startswith(_SAKURA_PROFILE):
+            raise AppError("SAKURA_UNAVAILABLE", "请先在翻译设置里选用本机的 Sakura 模型并保存。")
+        with self.gpu.lease("llm", cancel_event=cancel_event, timeout_s=5.0):
+            try:
+                endpoint = self.local_server.ensure_running(
+                    snapshot.with_overrides(LLAMACPP_AUTO_DOWNLOAD="0"), cancel_event=cancel_event
+                )
+                names: list[str] = []
+                for at in range(0, len(sources), 12):
+                    names += self._translate_sakura_lines(
+                        endpoint.base_url,
+                        list(enumerate(sources))[at : at + 12],
+                        terms=(),
+                        ctx_per_slot=endpoint.plan.ctx_per_slot,
+                        cancel_event=cancel_event,
+                    )
+                return names
+            except AppError as exc:
+                if exc.code != "RUNTIME_MISSING":
+                    raise
+                raise AppError(
+                    "SAKURA_UNAVAILABLE", "本机还没有本地翻译的运行库，这里不会自动下载。先完成一次日漫翻译任务，再来补译名。"
+                ) from exc
+            finally:
+                self.local_server.shutdown()
+
+    def _translate_sakura_lines(
+        self,
+        base_url: str,
+        rows: list[tuple[int, str]],
+        *,
+        terms: Sequence[WorkTerm],
+        ctx_per_slot: int,
+        cancel_event: threading.Event | None,
+        forbid_kana: bool = False,
+    ) -> list[str]:
+        """Translate `(cue index, line)` rows one to one, halving the request when the reply does not align."""
+        lines = [line for _, line in rows]
+        single = len(rows) == 1
+        budget = (
+            estimate_local_single_budget(lines[0])
+            if single
+            else estimate_local_delimiter_budget([{"text": ln} for ln in lines], list(range(len(lines))))
+        )
+        last_err: Exception | None = None
+        for temperature in (0.1, 0.2, 0.3) if single else (0.1,):
+            if cancel_event is not None and cancel_event.is_set():
+                raise JobCancelledError("任务已取消")
+            if ctx_per_slot > 0:
+                budget = min(budget, max(64 if single else 256, ctx_per_slot - 256))
+            try:
+                raw = call_llamacpp_chat(
+                    base_url,
+                    sakura_messages(lines, terms),
+                    grammar=NO_KANA_PLAIN_GBNF if forbid_kana else "",
+                    max_tokens=budget,
+                    sakura=True,
+                    temperature=temperature,
+                    repeat_penalty=1.0,
+                    cancel_event=cancel_event,
+                    on_cancelled=self.local_server.mark_retiring_after_cancel,
+                )
+                return list(parse_sakura_reply(raw, list(range(len(rows)))).values())
+            except (ResponseTruncatedError, FormatRetryError) as exc:
+                last_err = exc
+                if isinstance(exc, ResponseTruncatedError):
+                    budget = int(budget * 1.5)
+        if single:
+            raise AppError(
+                "TRANSLATION_FAILED",
+                f"第 {rows[0][0] + 1} 条字幕多次重试后仍无法得到合法译文：{last_err}",
+            )
+        logger.info("Sakura reply did not align, splitting %d lines", len(rows))
+        mid = len(rows) // 2
+        return [
+            out
+            for half in (rows[:mid], rows[mid:])
+            for out in self._translate_sakura_lines(
+                base_url,
+                half,
+                terms=terms,
+                ctx_per_slot=ctx_per_slot,
+                cancel_event=cancel_event,
+                forbid_kana=forbid_kana,
+            )
+        ]
 
     def _execute_api_translation_and_repair(
         self,
@@ -557,6 +717,8 @@ class SubtitleTranslator:
         snapshot: ConfigSnapshot,
         glossary_entries: list[GlossaryEntry],
         local_base_url: str,
+        sakura: bool = False,
+        work_terms: Sequence[WorkTerm] = (),
         workers: int,
         batch_size: int,
         max_source_chars: int,
@@ -569,6 +731,7 @@ class SubtitleTranslator:
         ja_source = is_default_japanese_source(source_lang)
         target_lang = snapshot.target_lang
         style_raw = snapshot.translation_style
+        guard, fallback = (False, False) if sakura else _local_guards(snapshot)
         _official_lang, use_zh = map_hymt_target_lang(target_lang)
         allow_no_kana_grammar = ja_source and (
             is_chinese_target(target_lang)
@@ -587,12 +750,33 @@ class SubtitleTranslator:
         if on_stage is not None:
             on_stage("translating", done_cues, total)
 
+        def _translate_sakura(ids: list[int], *, forbid_kana: bool = False) -> dict[int, str]:
+            rows = [(i, line) for i in ids for line in sakura_cue_lines(str(cues[i].get("text", "")))]
+            grouped: dict[int, list[str]] = {}
+            for (i, _), out in zip(
+                rows,
+                self._translate_sakura_lines(
+                    local_base_url,
+                    rows,
+                    terms=work_terms,
+                    ctx_per_slot=ctx_per_slot,
+                    cancel_event=cancel_event,
+                    forbid_kana=forbid_kana,
+                ),
+                strict=True,
+            ):
+                grouped.setdefault(i, []).append(out)
+            return {i: join_sakura_cue(lines) for i, lines in grouped.items()}
+
         def _translate_single(
             cue_idx: int,
             *,
+            batch_failed: bool = False,
             forbid_kana: bool = False,
             repair_hint: str = "",
         ) -> str:
+            if sakura:
+                return _translate_sakura([cue_idx], forbid_kana=forbid_kana)[cue_idx]
             ja = str(cues[cue_idx].get("text", "")).strip()
             base_budget = estimate_local_single_budget(ja)
             last_err: Exception | None = None
@@ -617,8 +801,8 @@ class SubtitleTranslator:
                     cues,
                     cue_idx,
                     target_lang=target_lang,
-                    glossary_entries=glossary_entries,
-                    style=style_raw,
+                    glossary_entries=_stop_hints([ja], glossary_entries) if guard else glossary_entries,
+                    style="" if fallback and (batch_failed or repair_hint) else style_raw,
                     repair_hint=repair_hint,
                     include_context=include_ctx,
                     radius=radius,
@@ -649,15 +833,20 @@ class SubtitleTranslator:
         def _translate_batch(batch_ids: list[int]) -> dict[int, str]:
             if cancel_event is not None and cancel_event.is_set():
                 raise JobCancelledError("任务已取消")
+            if sakura:
+                return _translate_sakura(batch_ids)
             can_use_delim = len(batch_ids) > 1 and not any(
                 LOCAL_BATCH_DELIMITER in str(cues[i].get("text", "")) for i in batch_ids
             )
             if can_use_delim:
+                batch_terms = glossary_entries
+                if guard:
+                    batch_terms = _stop_hints([str(cues[i]["text"]) for i in batch_ids], glossary_entries)
                 messages = build_local_delimiter_messages(
                     cues,
                     batch_ids,
                     target_lang=target_lang,
-                    glossary_entries=glossary_entries,
+                    glossary_entries=batch_terms,
                     style=style_raw,
                 )
                 budget = estimate_local_delimiter_budget(cues, batch_ids)
@@ -683,7 +872,7 @@ class SubtitleTranslator:
                         exc,
                     )
 
-            return {idx: _translate_single(idx) for idx in batch_ids}
+            return {idx: _translate_single(idx, batch_failed=can_use_delim) for idx in batch_ids}
 
         def _run_batch(batch_ids: list[int]) -> None:
             nonlocal done_cues

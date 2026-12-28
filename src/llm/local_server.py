@@ -222,8 +222,7 @@ class LlamaServerManager:
             str(port),
             "-m",
             str(model_path),
-            "-ngl",
-            str(ngl),
+            *([] if plan.auto_fit else ["-ngl", str(ngl)]),
             "-c",
             str(plan.total_ctx),
             "-np",
@@ -243,7 +242,9 @@ class LlamaServerManager:
             cmd.extend(["-dev", f"CUDA{plan.gpu_index}"])
 
         env = dict(os.environ)
-        env["LLAMA_ARG_FIT"] = "off"
+        env["LLAMA_ARG_FIT"] = "on" if plan.auto_fit else "off"
+        if plan.auto_fit and on_status:
+            on_status("Sakura 可用显存有限，自动调整 GPU 层数，部分权重可能使用系统内存。")
         env["PATH"] = str(server_exe.parent) + os.pathsep + env.get("PATH", "")
         if not is_vulkan and plan.gpu_index > 0:
             env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"

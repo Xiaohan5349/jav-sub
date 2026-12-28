@@ -99,9 +99,12 @@ def parse_srt_text(content: str) -> list[dict[str, Any]]:
 
 def load_srt_file(path: Path) -> list[dict[str, Any]]:
     """Read and parse a local `.srt` file (BOM-aware UTF-8/UTF-16 with CP932 fallback)."""
-    raw_bytes = Path(path).read_bytes()
+    return parse_srt_bytes(Path(path).read_bytes(), Path(path).name)
+
+
+def parse_srt_bytes(raw_bytes: bytes, name: str) -> list[dict[str, Any]]:
     if not raw_bytes.strip():
-        raise AppError("INVALID_SRT", f"字幕文件为空：{Path(path).name}")
+        raise AppError("INVALID_SRT", f"字幕文件为空：{name}")
 
     encodings: list[str]
     if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
@@ -126,7 +129,7 @@ def load_srt_file(path: Path) -> list[dict[str, Any]]:
     if text is None:
         raise AppError(
             "INVALID_SRT",
-            f"无法解码字幕文件 {Path(path).name}，请将其另存为 UTF-8 编码后重试。",
+            f"无法解码字幕文件 {name}，请将其另存为 UTF-8 编码后重试。",
         )
     return parse_srt_text(text)
 

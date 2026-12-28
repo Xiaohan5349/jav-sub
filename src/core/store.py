@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
+import json
 import sqlite3
 import threading
 import time
@@ -273,6 +275,19 @@ class NewJobRequest:
     source_generation_dir: str = ""
     explicit_output_srt: str = ""
     on_exists: str = "overwrite"  # overwrite | skip | rename
+    options: dict[str, Any] | None = None  # result-affecting settings frozen with the job
+
+
+@functools.lru_cache(maxsize=256)
+def _options_summary(options_json: str) -> tuple[str, str, str, int]:
+    options = json.loads(options_json)
+    work = options.get("work") or {}
+    return (
+        str(options.get("profile") or ""),
+        str(options.get("model") or ""),
+        str(work.get("name") or ""),
+        int(work.get("count") or 0),
+    )
 
 
 class JobStore:
@@ -351,6 +366,7 @@ class JobStore:
                     source_generation_dir TEXT NOT NULL DEFAULT '',
                     explicit_output_srt TEXT NOT NULL DEFAULT '',
                     on_exists TEXT NOT NULL DEFAULT 'overwrite',
+                    options_json TEXT NOT NULL DEFAULT '',
                     queue_order INTEGER NOT NULL DEFAULT 0,
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL,
@@ -378,6 +394,8 @@ class JobStore:
                     self._conn.execute("ALTER TABLE jobs ADD COLUMN explicit_output_srt TEXT NOT NULL DEFAULT ''")
                 if "on_exists" not in cols:
                     self._conn.execute("ALTER TABLE jobs ADD COLUMN on_exists TEXT NOT NULL DEFAULT 'overwrite'")
+                if "options_json" not in cols:
+                    self._conn.execute("ALTER TABLE jobs ADD COLUMN options_json TEXT NOT NULL DEFAULT ''")
                 if "queue_order" not in cols:
                     self._conn.execute("ALTER TABLE jobs ADD COLUMN queue_order INTEGER NOT NULL DEFAULT 0")
                     existing = self._conn.execute(
@@ -507,7 +525,7 @@ class JobStore:
             reusable: dict[str, str] = {}
             for req, vpath, srt_path, srt_norm in planned:
                 active = self._conn.execute(
-                    "SELECT job_id, video_path, mode, target_lang, job_kind, source_generation_dir, status FROM jobs "
+                    "SELECT job_id, video_path, mode, target_lang, job_kind, source_generation_dir, status, options_json FROM jobs "
                     f"WHERE output_srt_norm = ? AND status IN {_ACTIVE_SQL} LIMIT 1",
                     (srt_norm,),
                 ).fetchone()
@@ -519,6 +537,11 @@ class JobStore:
                         and str(active["job_kind"] or "video") == str(req.job_kind or "video")
                         and str(active["source_generation_dir"] or "") == str(req.source_generation_dir or "")
                         and active["status"] != "cancelling"
+                        # Handing back a job frozen with other settings would silently ignore the new choice.
+                        and (
+                            not (active["options_json"] and req.options)
+                            or json.loads(active["options_json"]) == req.options
+                        )
                     )
                     if not same_spec:
                         raise OutputConflictError(str(srt_path), existing_job_id=str(active["job_id"]))
@@ -544,8 +567,8 @@ class JobStore:
                     "job_id, run_id, status, video_path, video_name, output_dir, output_srt_path, output_srt_norm, "
                     "mode, target_lang, backend, max_workers, stage, stage_label, progress_pct, done_units, total_units, "
                     "subtitle_cue_count, error_code, error_message, generation_dir, job_kind, source_generation_dir, explicit_output_srt, on_exists, "
-                    "queue_order, created_at, updated_at, revision"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, 0, 0, NULL, '', '', '', ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "queue_order, created_at, updated_at, revision, options_json"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, 0, 0, NULL, '', '', '', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         jid,
                         uuid.uuid4().hex[:12],
@@ -569,6 +592,7 @@ class JobStore:
                         now,
                         now,
                         rev,
+                        self._dump_options(req.options),
                     ),
                 )
                 next_order += 1
@@ -599,6 +623,23 @@ class JobStore:
                 "SELECT 1 FROM tombstones WHERE job_id = ?", (job_id,)
             ).fetchone()
             return (None, tomb is not None, self._epoch, rev)
+
+    @staticmethod
+    def _dump_options(options: dict[str, Any] | None) -> str:
+        return json.dumps(options, ensure_ascii=False, sort_keys=True) if options else ""
+
+    def get_job_options(self, job_id: str) -> dict[str, Any]:
+        """Settings frozen with this job. Empty for jobs queued by an older version."""
+        with self._lock:
+            row = self._conn.execute("SELECT options_json FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+        return json.loads(row["options_json"]) if row is not None and row["options_json"] else {}
+
+    def active_job_options(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT DISTINCT options_json FROM jobs WHERE status IN {_ACTIVE_SQL} AND options_json != ''"
+            ).fetchall()
+        return [json.loads(r["options_json"]) for r in rows]
 
     def has_active_jobs(self) -> bool:
         with self._lock:
@@ -740,8 +781,8 @@ class JobStore:
                 "job_id, run_id, status, video_path, video_name, output_dir, output_srt_path, output_srt_norm, "
                 "mode, target_lang, backend, max_workers, stage, stage_label, progress_pct, done_units, total_units, "
                 "subtitle_cue_count, error_code, error_message, generation_dir, job_kind, source_generation_dir, explicit_output_srt, on_exists, "
-                "queue_order, created_at, updated_at, revision"
-                ") VALUES (?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'probing', '读取媒体信息', 1.0, 0, 0, NULL, '', '', '', ?, ?, ?, ?, ?, ?, ?, ?)",
+                "queue_order, created_at, updated_at, revision, options_json"
+                ") VALUES (?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'probing', '读取媒体信息', 1.0, 0, 0, NULL, '', '', '', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     jid,
                     uuid.uuid4().hex[:12],
@@ -762,6 +803,7 @@ class JobStore:
                     now,
                     now,
                     rev,
+                    self._dump_options(req.options),
                 ),
             )
             row = self._fetch_job_dict(jid)
@@ -1004,7 +1046,9 @@ class JobStore:
         target_lang: str,
         max_workers: int,
         paused: bool | None = False,
+        options: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
+        """Requeue a finished job. Without `options` it keeps the settings frozen when it was submitted."""
         with self._tx():
             row = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
             if row is None:
@@ -1046,7 +1090,7 @@ class JobStore:
                 "progress_pct = ?, done_units = 0, total_units = 0, duration_s = NULL, "
                 "backend = ?, target_lang = ?, max_workers = ?, generation_dir = ?, queue_order = ?, "
                 "output_srt_path = ?, output_srt_norm = ?, error_code = '', error_message = '', "
-                "updated_at = ?, revision = ? WHERE job_id = ?",
+                "options_json = ?, updated_at = ?, revision = ? WHERE job_id = ?",
                 (
                     uuid.uuid4().hex[:12],
                     init_status,
@@ -1060,6 +1104,7 @@ class JobStore:
                     next_order,
                     str(new_srt),
                     new_srt_norm,
+                    self._dump_options(options) if options and not is_export_retry else str(row["options_json"]),
                     time.time(),
                     rev,
                     job_id,
@@ -1099,6 +1144,10 @@ class JobStore:
             archive_available, archive_has_translation = peek_generation_archive(gen_dir)
         else:
             archive_available, archive_has_translation = (False, False)
+        options = None
+        if row["options_json"]:
+            profile, model, work_name, work_terms = _options_summary(str(row["options_json"]))
+            options = {"profile": profile, "model": model, "work_name": work_name, "work_terms": work_terms}
         return {
             "id": str(row["job_id"]),
             "job_id": str(row["job_id"]),
@@ -1128,6 +1177,7 @@ class JobStore:
             "job_kind": str(row["job_kind"] or "video"),
             "source_generation_dir": str(row["source_generation_dir"] or ""),
             "on_exists": str(row["on_exists"] or "overwrite"),
+            "options": options,
             "queue_order": int(row["queue_order"]),
             "created_at": float(row["created_at"]),
             "updated_at": float(row["updated_at"]),

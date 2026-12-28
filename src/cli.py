@@ -8,6 +8,7 @@ import shutil
 import signal
 import sys
 import threading
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -61,6 +62,7 @@ from core.store import (
     compute_unique_output_srt_path,
     plan_batch_outputs,
 )
+from pipeline.job_options import freeze_job_options, pinned_model_files
 from pipeline.publisher import (
     build_job_subtitles_payload,
     reexport_from_generation,
@@ -719,7 +721,7 @@ def _build_models_status(ws: WorkspacePaths, snap: ConfigSnapshot) -> dict[str, 
         "local_llm": {
             "ready": llm_ready,
             "repo": str(snap.get("LOCAL_TRANSLATION_MODEL_REPO")),
-            "model_file": str(snap.get("LOCAL_TRANSLATION_MODEL_FILE")),
+            "model_file": Path(snap.raw("LOCAL_TRANSLATION_GGUF_PATH") or snap.get("LOCAL_TRANSLATION_MODEL_FILE")).name,
             "paths": [str(p) for p in llm_paths],
         },
     }
@@ -758,7 +760,7 @@ def _handle_doctor(ws: WorkspacePaths, settings: SettingsManager, args: argparse
         rt_label = f"{rt_name} 推理运行库".ljust(12)
         print(f"  {rt_label}: {'已就绪' if m['llama_cpp_runtime_ready'] else '首次使用时自动下载'}")
         print(f"  MOSS 识别模型    : {'已就绪' if m['asr_gguf_ready'] else '首次转录时自动下载'}")
-        print(f"  Hy-MT3 翻译模型  : {'已就绪' if m['local_llm_gguf_ready'] else '首次本地翻译时自动下载'}")
+        print(f"  本地翻译模型     : {'已就绪' if m['local_llm_gguf_ready'] else '首次本地翻译时自动下载'}")
         if report["config"]["file_error"]:
             print(f"  配置文件错误     : {report['config']['file_error']}")
         for iss in report["config"]["issues"]:
@@ -1627,6 +1629,7 @@ def _handle_storage(ws: WorkspacePaths, settings: SettingsManager, args: argpars
                 protected_tmp_ids=store.protected_tmp_job_ids(),
                 failed_tmp_ids=store.failed_tmp_job_ids(),
                 protected_output_dirs=store.protected_output_dir_names(ws.outputs_dir),
+                extra_protected_model_files=pinned_model_files(ws, snap, store.active_job_options()),
             )
             summary = scan_storage(ws, snap, protection)
         finally:
@@ -1686,6 +1689,7 @@ def _handle_storage(ws: WorkspacePaths, settings: SettingsManager, args: argpars
                     protected_tmp_ids=store.protected_tmp_job_ids(),
                     failed_tmp_ids=store.failed_tmp_job_ids(),
                     protected_output_dirs=store.protected_output_dir_names(ws.outputs_dir),
+                    extra_protected_model_files=pinned_model_files(ws, fresh_snap, store.active_job_options()),
                 )
                 result = clean_storage(
                     ws,
@@ -1754,11 +1758,18 @@ def _run_cli_session(
             if cancel_ev.is_set():
                 exit_code = 130
                 break
+            snap = settings.current().with_overrides(
+                **{**snapshot_overrides, "TRANSLATION_BACKEND": req.backend, "TARGET_LANG": req.target_lang}
+            )
             try:
-                claimed = store.submit_and_start(req)
+                options = freeze_job_options(ws, snap, mode=req.mode)
+            except AppError as exc:
+                return _emit_error(exc.user_message, code=exc.code, json_output=json_output, stream=True)
+            try:
+                claimed = store.submit_and_start(replace(req, options=options))
             except OutputConflictError as exc:
                 msg = (
-                    f"[{req.video_path.name}] 与队列中未结束任务输出路径冲突：{exc.output_srt_path}。"
+                    f"[{req.video_path.name}] 与队列中未结束任务输出路径冲突：{exc.output_path}。"
                     "请先等待/取消对应任务，或改用 --on-exists rename / skip。"
                 )
                 return _emit_error(msg, code="OUTPUT_CONFLICT", json_output=json_output, stream=True)

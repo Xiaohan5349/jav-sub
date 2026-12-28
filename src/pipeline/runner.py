@@ -36,12 +36,14 @@ from core.settings import ConfigSnapshot, SettingsManager
 from core.store import JobStore
 from llm.local_server import LlamaServerManager
 from llm.translator import SubtitleTranslator
+from pipeline.job_options import check_api_endpoint, freeze_job_options
 from pipeline.publisher import (
     export_verified_generation,
     extract_source_cues_from_archive,
     publish_job_outputs,
     verify_generation_dir,
 )
+from asr.review import review_ranges, review_text
 from subtitles.planner import plan_source_cues
 from subtitles.srt import load_srt_file
 
@@ -133,7 +135,9 @@ class PipelineRunner:
                 protected.add(str(video_path.expanduser().resolve()).lower())
             return protected
 
-        merged_overrides: dict[str, Any] = dict(snapshot_overrides or {})
+        # Settings frozen at submission win over today's settings; CLI flags win over both.
+        options = self.store.get_job_options(job_id)
+        merged_overrides: dict[str, Any] = {**options.get("settings", {}), **(snapshot_overrides or {})}
         merged_overrides.update(
             TRANSLATION_BACKEND=job["backend"],
             TARGET_LANG=job["target_lang"],
@@ -273,6 +277,12 @@ class PipelineRunner:
                         duration_s=elapsed,
                     )
 
+            if not options:
+                # Queued by an older version: follow the current settings, as that version did.
+                options = freeze_job_options(self.paths, snapshot, mode=mode)
+            check_api_endpoint(options, snapshot)
+            work = options.get("work")
+
             publish_meta: dict[str, Any] = {
                 "job_kind": job_kind,
                 "backend": "none" if skip_translation else snapshot.translation_backend,
@@ -282,7 +292,7 @@ class PipelineRunner:
             elif snapshot.translation_backend == "openai":
                 model_note = f"，模型={snapshot.raw('LLM_MODEL_NAME').strip() or '未设置'}"
             else:
-                model_note = f"，模型={snapshot.get('LOCAL_TRANSLATION_MODEL_FILE')}"
+                model_note = f"，模型={Path(snapshot.raw('LOCAL_TRANSLATION_GGUF_PATH') or snapshot.get('LOCAL_TRANSLATION_MODEL_FILE')).name}"
 
             if job_kind == "retranslate":
                 if skip_translation:
@@ -302,8 +312,10 @@ class PipelineRunner:
                 )
                 if not explicit_source_override:
                     snapshot = snapshot.with_overrides(ASR_SOURCE_LANG=orig_source_lang)
+                if orig_meta.get("review_ranges"):
+                    publish_meta["review_ranges"] = orig_meta["review_ranges"]
                 publish_meta["source_generation_dir"] = source_gen_str
-                _log(f"已从历史归档读取 {len(cues)} 条原文，准备按当前设置重新翻译")
+                _log(f"已从历史归档读取 {len(cues)} 条原文，准备按提交时的设置重新翻译")
             elif job_kind == "srt":
                 if skip_translation:
                     raise AppError("INVALID_MODE", "导入日文 SRT 仅支持翻译输出（译文或双语模式）。")
@@ -404,6 +416,22 @@ class PipelineRunner:
                 if asr_degraded_ranges:
                     publish_meta["asr_degraded_ranges"] = asr_degraded_ranges
 
+                try:
+                    marks = review_ranges(raw_segments, wav_dur, wav_path, self.paths.models_dir, cancel_event)
+                except JobCancelledError:
+                    raise
+                except Exception:
+                    logger.exception("Unable to check subtitle review ranges")
+                    _log("字幕复核扫描失败，已保留识别结果。", level="warn")
+                    marks = []
+                if not (self.paths.models_dir / "silero_vad_16k_op15.onnx").is_file():
+                    _log("未安装 Silero VAD，跳过长空档人声检测。")
+                marks.extend(dict(start=r["start"], end=r["end"], reason="解码异常或移位重试")
+                             for r in asr_degraded_ranges)
+                if marks:
+                    publish_meta["review_ranges"] = sorted(marks, key=lambda r: r["start"])
+                    _log(f"字幕有 {len(marks)} 处建议复核，前五处如下\n" + review_text(publish_meta["review_ranges"][:5]), level="warn")
+
                 _report_stage(StageId.PLANNING_CUES.value, 0, 1)
                 filter_vocalisations = snapshot.filter_vocalisations
                 cues = plan_source_cues(
@@ -419,10 +447,13 @@ class PipelineRunner:
 
             translations: list[str] | None = None
             if not skip_translation and cues:
+                if work:
+                    _log(f"使用作品词表「{work['name']}」（{work['count']} 条，提交任务时的版本）")
                 translations = self.translator.translate_cues(
                     cues,
                     snapshot,
                     max_workers_override=int(job["max_workers"]),
+                    **({"work_terms": work["terms"]} if work else {}),
                     cancel_event=cancel_event,
                     on_stage=_report_stage,
                     on_status=_log,
@@ -457,6 +488,8 @@ class PipelineRunner:
             )
 
             elapsed = round(time.perf_counter() - started_t, 2)
+            if publish_meta.get("review_ranges"):
+                _log(f"字幕复核清单已保存到 {published.generation_dir / 'review.txt'}")
             if published.export_error:
                 _log(published.export_error, level="warn")
                 rec = self.store.finish_run(

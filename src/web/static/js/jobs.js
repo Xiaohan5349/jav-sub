@@ -225,6 +225,8 @@ function isSrtSourceJob(job) {
   return job.job_kind === 'srt' || String(job.video_path || '').toLowerCase().endsWith('.srt');
 }
 
+const PROFILE_LABELS = { jav: '本地 JAV', anime: '本地日漫', local: '本地', api: 'API' };
+
 function formatJobMetaLabel(job) {
   const kindPrefix =
     job.job_kind === 'srt'
@@ -234,8 +236,15 @@ function formatJobMetaLabel(job) {
         : '';
   if (job.mode === 'ja_only') return `${kindPrefix}仅日文`;
   const modeLabel = job.mode === 'bilingual' ? '双语' : (job.target_lang || '译文');
-  const backendLabel = job.backend === 'openai' ? 'API' : '本地';
-  return `${kindPrefix}${modeLabel} · ${backendLabel}`;
+  const backendLabel = PROFILE_LABELS[job.options?.profile] || (job.backend === 'openai' ? 'API' : '本地');
+  const work = job.options?.work_name ? ` · ${job.options.work_name}` : '';
+  return `${kindPrefix}${modeLabel} · ${backendLabel}${work}`;
+}
+
+function describeJobOptions(job) {
+  if (!job.options) return '旧版本留下的任务，按处理时的设置执行';
+  const { model, work_name: work, work_terms: terms } = job.options;
+  return ['按入队时的设置执行', model && `模型 ${model}`, work && `词表「${work}」${terms} 条`].filter(Boolean).join('；');
 }
 
 let activeJobMenuEl = null;
@@ -516,7 +525,7 @@ function populateJobActions(
   actionsEl,
   job,
   onRefreshNeeded,
-  { isFirstPending = false, onOpenSaveAs = null, onOpenMux = null, onRetranslate = null } = {}
+  { isFirstPending = false, onOpenSaveAs = null, onOpenMux = null, onRetranslate = null, onRetryWithCurrent = null } = {}
 ) {
   actionsEl.textContent = '';
 
@@ -559,7 +568,13 @@ function populateJobActions(
         showToast(err.message, 'error');
       }
     });
+    btnRetry.title = job.status === 'export_failed' ? '' : describeJobOptions(job);
     actionsEl.appendChild(btnRetry);
+    if (job.status !== 'export_failed' && job.options) {
+      const btnRetryCurrent = makeBtn('按当前设置重试', 'btn-secondary', () => onRetryWithCurrent(job));
+      btnRetryCurrent.title = '改用现在保存的模型、作品词表和过滤设置';
+      actionsEl.appendChild(btnRetryCurrent);
+    }
   }
 
   if (PENDING_STATUSES.has(job.status) && !isFirstPending) {
@@ -700,6 +715,7 @@ export function renderJobsView(state, onRefreshNeeded, handlers = {}) {
     title.title = job.video_path || job.video_name || '';
     title.textContent = job.video_name || job.id;
     metaTag.textContent = formatJobMetaLabel(job);
+    metaTag.title = describeJobOptions(job);
 
     pill.className = `status-pill ${job.status}`;
     pill.textContent = STATUS_TEXT[job.status] || job.status;
@@ -738,6 +754,7 @@ export function renderJobsView(state, onRefreshNeeded, handlers = {}) {
         onOpenSaveAs: handlers.onOpenSaveAs,
         onOpenMux: handlers.onOpenMux,
         onRetranslate: handlers.onRetranslate,
+        onRetryWithCurrent: handlers.onRetryWithCurrent,
       });
       card.dataset.renderedStatus = actionKey;
     }

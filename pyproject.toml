@@ -12,6 +12,7 @@ dependencies = [
     "psutil",
     "pywebview",
     "uvicorn",
+    "onnxruntime>=1.24",
 ]
 
 [dependency-groups]

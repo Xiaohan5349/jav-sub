@@ -37,6 +37,7 @@ class GgufGeometry:
     n_head_kv: int
     head_dim_k: int
     head_dim_v: int
+    sakura: bool = False
 
 
 DEFAULT_HYMT3_GEOMETRY = GgufGeometry(
@@ -55,6 +56,7 @@ class LlamaVramPlan:
     total_ctx: int
     estimated_vram_mib: float
     gpu_index: int = 0
+    auto_fit: bool = False
 
 
 _SCALAR_SIZES: dict[int, str] = {
@@ -102,13 +104,16 @@ def inspect_gguf_geometry(gguf_path: Path) -> GgufGeometry:
                 ".attention.value_length",
                 ".embedding_length",
             )
+            identity = {}
             found: dict[str, int] = {}
             for _ in range(min(n_kv, 4096)):
                 klen = struct.unpack("<Q", fh.read(8))[0]
                 key = fh.read(klen).decode("utf-8", errors="replace")
                 vtype = struct.unpack("<I", fh.read(4))[0]
-                keep = key.endswith(wanted_suffixes)
+                keep = key.endswith(wanted_suffixes) or key in ("general.name", "general.version")
                 val = _skip_or_read(fh, vtype, keep)
+                if keep and isinstance(val, str):
+                    identity[key] = val.lower()
                 if keep and isinstance(val, int):
                     for suf in wanted_suffixes:
                         if key.endswith(suf):
@@ -126,6 +131,8 @@ def inspect_gguf_geometry(gguf_path: Path) -> GgufGeometry:
                 n_head_kv=n_head_kv,
                 head_dim_k=hd_k,
                 head_dim_v=hd_v,
+                sakura=identity.get("general.name") == "sakura-14b-qwen3"
+                and identity.get("general.version", "").lstrip("v").startswith("2."),
             )
     except Exception:
         return DEFAULT_HYMT3_GEOMETRY
@@ -183,6 +190,8 @@ def plan_llama_vram(
     geom = inspect_gguf_geometry(gguf_path)
     cfg_ctx = snapshot.get("LOCAL_TRANSLATION_CTX_SIZE", "auto")
     cfg_par = snapshot.get("LOCAL_TRANSLATION_PARALLEL", "auto")
+    if geom.sakura and cfg_par == "auto":
+        cfg_par = 1
     batch_size = int(snapshot.get("LOCAL_TRANSLATION_BATCH_SIZE", 12))
 
     if device is not None:
@@ -240,9 +249,16 @@ def plan_llama_vram(
         par = max(1, min(_MAX_AUTO_PARALLEL, raw_par))
 
     needed = estimate_vram_mib(geom, par, ctx_s)
-    if admissible_free < needed - 128.0:
+    auto_fit = (
+        geom.sakura and not is_vulkan and par == 1
+        and snapshot.get("LOCAL_TRANSLATION_PARALLEL", "auto") == "auto"
+        and int(snapshot.get("LOCAL_TRANSLATION_N_GPU_LAYERS", 999)) == 999
+        and effective_budget < needed <= gpu.total_mb
+        and admissible_free >= 0.8 * needed
+    )
+    if not auto_fit and admissible_free < needed - 128.0:
         raise FatalCudaError(
-            f"显卡当前可用显存不足以运行本地 Hy-MT3-7B 模型（可用 {gpu.free_mb} MiB，最低需约 {needed:.0f} MiB），"
+            f"显卡当前可用显存不足以运行本地模型 {gguf_path.name}（可用 {gpu.free_mb} MiB，最低需约 {needed:.0f} MiB），"
             "请关闭其他占用显存的程序，或改用 API 翻译 / 仅日文模式。"
         )
 
@@ -251,5 +267,6 @@ def plan_llama_vram(
         parallel=par,
         total_ctx=par * ctx_s,
         estimated_vram_mib=needed,
+        auto_fit=auto_fit,
         gpu_index=int(gpu.index),
     )

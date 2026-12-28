@@ -59,6 +59,8 @@ from core.store import (
     plan_batch_outputs,
 )
 from core.updater import UpdateManager
+from core.works import WorkGlossaryStore
+from pipeline.job_options import freeze_job_options, pinned_model_files
 from pipeline.publisher import (
     build_job_subtitles_payload,
     reexport_from_generation,
@@ -80,6 +82,7 @@ class WebRuntime:
         self.paths = paths or default_paths()
         self.paths.ensure_runtime_dirs()
         self.settings = settings or SettingsManager(self.paths)
+        self.works = WorkGlossaryStore(self.paths)
         self.instance_lock = instance_lock
         self.event_bus = EventBus()
         self.gpu = GpuCoordinator(
@@ -107,6 +110,7 @@ class WebRuntime:
         self._active_job_id: str | None = None
         self._resume_after_pause = False
         self._storage_cleaning = False
+        self._name_draft_cancel: threading.Event | None = None
         self._archive_reads_inflight = 0
         self._storage_seq = 0
         self._storage_last_result: dict[str, Any] | None = None
@@ -188,6 +192,8 @@ class WebRuntime:
             self._closed = True
             for ev in self._cancel_events.values():
                 ev.set()
+            if self._name_draft_cancel is not None:
+                self._name_draft_cancel.set()
             self._queue_cv.notify_all()
         with self._mux_lock:
             mux_ev = self._mux_cancel_event
@@ -224,6 +230,8 @@ class WebRuntime:
     def _can_start_update(self) -> tuple[bool, str]:
         if self._storage_cleaning:
             return (False, "正在清理存储空间，请等待完成后再更新。")
+        if self._name_draft_cancel is not None:
+            return (False, "本地模型正在生成译名，请等待完成后再更新。")
         if self.is_mux_running():
             return (False, "正在封装 MKV 软字幕，请等待完成或取消后再更新。")
         if self.store.has_active_jobs():
@@ -249,7 +257,7 @@ class WebRuntime:
             with self._queue_cv:
                 if self._closed:
                     return
-                if self._pausing_job_ids or self._storage_cleaning:
+                if self._pausing_job_ids or self._storage_cleaning or self._name_draft_cancel is not None:
                     self._queue_cv.wait(timeout=0.5)
                     continue
                 try:
@@ -409,6 +417,7 @@ class WebRuntime:
         )
         reqs: list[NewJobRequest] = []
         skipped_paths: list[str] = []
+        options = freeze_job_options(self.paths, snap, mode=mode)
 
         for item in plans:
             if item.skipped or item.resolved_srt is None:
@@ -430,6 +439,7 @@ class WebRuntime:
                     job_kind=item.job_kind,
                     explicit_output_srt=explicit_out,
                     on_exists=strategy,
+                    options=options,
                 )
             )
 
@@ -478,6 +488,23 @@ class WebRuntime:
             gen_dir = Path(gen_str)
             payload = build_job_subtitles_payload(job, gen_dir)
             return (payload, False, epoch, rev)
+
+    def draft_term_names(self, sources: list[str]) -> list[str]:
+        """Draft Chinese names on the local model, only while no job is using or waiting for the GPU."""
+        with self._queue_cv:
+            if self._name_draft_cancel is not None:
+                raise AppError("LOCAL_MODEL_BUSY", "本地模型正在生成译名，请稍候。")
+            if self._active_job_id is not None or self._pausing_job_ids or self.store.has_inflight_jobs():
+                raise AppError("LOCAL_MODEL_BUSY", "队列里还有运行中或排队的任务，为避免争用显卡已停止。请等任务完成，或先点「全部暂停」。")
+            if self._storage_cleaning or self.updater.is_updating() or self.model_updater.is_updating():
+                raise AppError("LOCAL_MODEL_BUSY", "正在清理存储空间或更新，请等待完成后再生成译名。")
+            cancel = self._name_draft_cancel = threading.Event()
+        try:
+            return self.runner.translator.suggest_names(sources, self.settings.current(), cancel_event=cancel)
+        finally:
+            with self._queue_cv:
+                self._name_draft_cancel = None
+                self._queue_cv.notify_all()
 
     def reexport_job(
         self,
@@ -895,6 +922,7 @@ class WebRuntime:
             source_generation_dir=gen_str,
             explicit_output_srt=explicit_out,
             on_exists=on_exists_policy,
+            options=freeze_job_options(self.paths, snap, mode=eff_mode),
         )
         ids, rev = self.submit_jobs([req])
         new_id = ids[0]
@@ -906,8 +934,16 @@ class WebRuntime:
             "revision": rev,
         }
 
-    def retry_job(self, job_id: str) -> dict[str, Any]:
+    def retry_job(self, job_id: str, *, use_current_settings: bool = False) -> dict[str, Any]:
+        """Requeue a finished job with its own settings, or with today's when asked to (or when it has none)."""
         snap = self.settings.current()
+        job, _, _, _ = self.store.get_job(job_id)
+        if job is None:
+            raise KeyError(job_id)
+        backend, target_lang, options = str(job["backend"]), str(job["target_lang"]), None
+        if (use_current_settings or job["options"] is None) and job["status"] != "export_failed":
+            backend, target_lang = snap.translation_backend, snap.target_lang
+            options = freeze_job_options(self.paths, snap, mode=str(job["mode"]))
         with self._queue_cv:
             if self._storage_cleaning:
                 raise AppError("STORAGE_CLEANUP_IN_PROGRESS", "正在清理存储空间，请等待完成后再重试任务。")
@@ -918,10 +954,11 @@ class WebRuntime:
             force_paused: bool | None = True if (self._pausing_job_ids and not self._resume_after_pause) else None
             updated = self.store.prepare_retry(
                 job_id,
-                backend=snap.translation_backend,
-                target_lang=snap.target_lang,
+                backend=backend,
+                target_lang=target_lang,
                 max_workers=int(snap.get("TRANSLATION_MAX_WORKERS", 4)),
                 paused=force_paused,
+                options=options,
             )
             if updated is None:
                 raise KeyError(job_id)
@@ -1065,6 +1102,8 @@ class WebRuntime:
             return (False, "正在清理存储空间，请等待当前清理完成。")
         if self._archive_reads_inflight > 0:
             return (False, "正在读取或导出任务归档，请稍后再清理。")
+        if self._name_draft_cancel is not None:
+            return (False, "本地模型正在生成译名，请等待完成后再清理。")
         if self._active_job_id is not None or self._pausing_job_ids or self.store.has_inflight_jobs():
             return (False, "队列中仍有运行中或排队中的任务，请等待完成或先点击「全部暂停」后再清理。")
         if self.updater.is_updating():
@@ -1086,6 +1125,7 @@ class WebRuntime:
             protected_tmp_ids=self.store.protected_tmp_job_ids(),
             failed_tmp_ids=self.store.failed_tmp_job_ids(),
             protected_output_dirs=self.store.protected_output_dir_names(self.paths.outputs_dir),
+            extra_protected_model_files=pinned_model_files(self.paths, snap, self.store.active_job_options()),
         )
 
     def storage_summary(self) -> dict[str, Any]:
@@ -1212,7 +1252,8 @@ class WebRuntime:
         rt_ready, _ = check_llama_runtime_ready(self.paths, snap, backend=spec.backend)
         model_update_state = self.model_updater.status(refresh=True)
         asr_ready = bool(model_update_state.get("ready"))
-        llm_ready, _ = check_gguf_ready(
+        explicit = snap.raw('LOCAL_TRANSLATION_GGUF_PATH').strip()
+        llm_ready, files = check_gguf_ready(
             self.paths,
             str(snap.get("LOCAL_TRANSLATION_MODEL_REPO")),
             (str(snap.get("LOCAL_TRANSLATION_MODEL_FILE")),),
@@ -1238,8 +1279,10 @@ class WebRuntime:
             items.append(
                 {
                     "id": "hymt3_llm",
-                    "label": "本地翻译模型 (Hy-MT3-7B Q4)",
-                    "size_hint": "~4.8 GB",
+                    "label": f"本地翻译模型 ({Path(explicit).name})" if explicit else "本地翻译模型 (Hy-MT3-7B Q4)",
+                    "size_hint": (f"{files[0].stat().st_size / 2**30:.1f} GiB" if files else "请检查文件路径")
+                    if explicit else "~4.8 GB",
+                    "manual": bool(explicit),
                     "ready": llm_ready,
                 }
             )
