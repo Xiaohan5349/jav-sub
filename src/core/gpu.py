@@ -369,25 +369,6 @@ def _enum_dxgi_hardware_adapters() -> list[dict[str, Any]]:
         return []
 
 
-def probe_amd_gpus() -> list[GpuDeviceInfo]:
-    """Return hardware AMD GPUs discovered via Windows DXGI, sorted by dedicated VRAM descending."""
-    amd_items = [item for item in _enum_dxgi_hardware_adapters() if item.get("vendor") == "amd"]
-    amd_items.sort(key=lambda item: int(item["total_mb"]), reverse=True)
-    return [
-        GpuDeviceInfo(
-            index=idx,
-            name=str(item["name"]),
-            total_mb=int(item["total_mb"]),
-            free_mb=int(item["free_mb"]),
-            used_mb=int(item["used_mb"]),
-            driver_version="",
-            backend="vulkan",
-            vendor="amd",
-        )
-        for idx, item in enumerate(amd_items)
-    ]
-
-
 _INTEL_DISCRETE_MIN_VRAM_MB = 1024
 
 
@@ -633,9 +614,6 @@ def require_cuda_gpu(
     return dev
 
 
-require_gpu = require_cuda_gpu
-
-
 def terminate_process_tree(proc: subprocess.Popen[Any] | None, *, timeout_s: float = 5.0) -> bool:
     if proc is None:
         return True
@@ -748,7 +726,6 @@ class GpuCoordinator:
                 "owner": self._active_kind or "",
                 "active_leases": self._active_leases,
                 "stuck": has_stuck,
-                "cleanup_failed": has_stuck,
                 "stuck_processes": stuck_list,
                 "draining": self._draining_llm,
                 "message": msg,
@@ -804,17 +781,13 @@ class GpuCoordinator:
                         f"上一个 GPU 进程（PID: {pids}）尚未释放显存，请点击页面顶部「重试清理」或关闭残留进程后重试。",
                     )
 
-                # ASR is strictly single-stream; LLM allows concurrent batch leases on same server.
-                can_share = kind == "llm" and self._active_kind == "llm" and not self._draining_llm
-                if self._active_leases == 0 or can_share:
-                    if self._active_leases == 0 and other_kind in self._evict_hooks:
+                # Both ASR and local LLM hold exclusive GPU leases (local server shuts down after each job).
+                if self._active_leases == 0:
+                    if other_kind in self._evict_hooks:
                         evict_hook = self._evict_hooks[other_kind]
-                        # Hold a transitional reservation so nobody else enters while evicting.
-                        self._active_kind = kind
-                        self._active_leases = 1
-                    else:
-                        self._active_kind = kind
-                        self._active_leases += 1
+                    self._active_kind = kind
+                    self._active_leases = 1
+                    if evict_hook is None:
                         break
                 else:
                     remaining = deadline - time.monotonic()

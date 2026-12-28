@@ -160,10 +160,14 @@ def build_srt_and_bilingual_records(
             if translations is not None and idx < len(translations)
             else ""
         )
-        ja_styled = format_ja_cue(
-            ja_raw,
-            strip_punctuation=strip_punctuation,
-            source_lang=source_lang,
+        ja_styled = (
+            format_ja_cue(
+                ja_raw,
+                strip_punctuation=strip_punctuation,
+                source_lang=source_lang,
+            )
+            if mode != "zh"
+            else ""
         )
         tr_styled = (
             format_target_cue(tr_raw, target_lang=target_lang, strip_punctuation=strip_punctuation)

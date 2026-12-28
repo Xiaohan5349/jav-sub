@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from core.settings import is_default_japanese_source
+from core.settings import is_default_japanese_source, is_japanese_language
 from subtitles.zh_style import is_chinese_target
 
 PROMPT_VERSION = "v4.1"
@@ -43,7 +43,8 @@ _LOCAL_HEADER_PREFIX_RE = re.compile(
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.S | re.I)
 _LEADING_ROLE_LABEL_RE = re.compile(
     r"^\s*(?:男|女|男性|女性|男优|女优|スタッフ|撮影者|カメラマン|"
-    r"S\d{1,3}|SPEAKER_?\d{1,3}|[A-Za-z][A-Za-z ._-]{0,16})\s*[：:]\s*",
+    r"S\d{1,3}|SPEAKER_?\d{1,3}|SPK_?\d{1,3}|Speaker\s*\d{0,3}|"
+    r"Man|Woman|Male|Female|Staff|Narrator)\s*[：:]\s*",
     re.I,
 )
 _COMPARE_STRIP_RE = re.compile(r"[\s\W_—―…・。、！？!?,.\-「」『』（）()“”‘’]+")
@@ -75,11 +76,11 @@ _SYSTEM_PROMPT_FULL = (
     "1. 使用自然口语。简洁以不丢信息为前提；16 字是排版的每行目标，不是每条译文的语义上限。"
     "标点、全半角与两行布局由后续排版统一，不要为满足格式删词。\n"
     "2. 保留疑问、请求、命令和陈述的区别；不要凭空补出日语省略的主语或宾语。\n"
-    "3. 真实重复可以用自然中文表达其强调、催促或犹豫，不一律只保留一次；"
+    "3. 真实重复可以用自然口语表达其强调、催促或犹豫，不一律只保留一次；"
     "只在有依据判断为机器循环时概括，不增加原文没有的重复。\n"
     "4. 人名在读音有依据时按日语读音罗马音化，用 Title Case，只保留原文实际称呼的部分；"
     "没有读音依据时保留原名，不虚构姓名读音，不把普通名词认成人名。\n"
-    "5. 相同日文短句在不同语境下可以有不同译法；已有译文是参考，不是必须照抄的词汇表。\n"
+    "5. 相同日文短句在不同语境下可以有不同译法。\n"
     "6. 字幕单元已按日语原文确定，逐条翻译；semantic_units 只用于理解相邻分句的完整语义。"
     "每个 requested id 返回一条，只表达本单元的原文，不把别条内容搬进来，不改时间轴。\n"
     "7. 带 cont_prev / cont_next 的条目是长句在原文阶段按分句切分后的相邻单元："
@@ -103,7 +104,7 @@ _SYSTEM_PROMPT_MULTILINGUAL = (
     "2. 保留疑问、请求、命令和陈述的区别，忠实传达原文说话人语气。\n"
     "3. 真实重复可以用自然口语表达其强调、催促或犹豫；只在有依据判断为机器循环时概括，不增加原文没有的重复。\n"
     "4. 专有名词与人名遵循用户词汇表或常见惯用译法，没有依据时保留原名，不虚构。\n"
-    "5. 相同短句在不同语境下可以有不同译法；已有译文是参考，不是必须照抄的词汇表。\n"
+    "5. 相同短句在不同语境下可以有不同译法。\n"
     "6. 字幕单元已按原文确定，逐条翻译；semantic_units 只用于理解相邻分句的完整语义。"
     "每个 requested id 返回一条，只表达本单元的原文，不把别条内容搬进来，不改时间轴。\n"
     "7. 带 cont_prev / cont_next 的条目是长句在原文阶段按分句切分后的相邻单元："
@@ -150,7 +151,10 @@ def parse_glossary(raw: str) -> list[GlossaryEntry]:
         item = chunk.strip()
         if not item or item.startswith("#"):
             continue
-        sep_match = re.search(r"\s*(?:->|=>|=|→|:|：|-)\s*", item)
+        sep_match = (
+            re.search(r"\s*(?:->|=>|→|=)\s*", item)
+            or re.search(r"\s*(?::|：|-)\s*", item)
+        )
         if sep_match is None:
             continue
         src_group = item[: sep_match.start()].strip()
@@ -421,20 +425,24 @@ def map_hymt_target_lang(target_lang: str) -> tuple[str, bool]:
     raw = (target_lang or "").strip() or "简体中文"
     low = raw.lower()
     if any(t in raw for t in ("繁體", "繁体")) or any(
-        t in low for t in ("traditional", "zh-tw", "zh-hk", "zh-tr")
+        t in low for t in ("traditional", "zh-tw", "zh-hk", "zh-hant", "zh-tr")
     ):
         return ("繁体中文", True)
-    if any(t in raw for t in ("中文", "简体")) or low in ("zh", "zh-cn", "zh-hans", "chinese"):
+    if (
+        any(t in raw for t in ("中文", "简体"))
+        or low in ("zh", "zh-cn", "zh-hans", "chinese", "simplified chinese")
+    ):
         return ("中文", True)
-    if low in ("english", "en", "en-us", "en-gb") or raw == "英语":
+    if low in ("english", "en", "en-us", "en-gb") or raw in ("英语", "英文"):
         return ("English", False)
     return (raw, False)
 
 
-def _filter_glossary_for_text(
+def _match_glossary_entries(
     text: str,
     glossary_entries: list[GlossaryEntry],
 ) -> list[GlossaryEntry]:
+    """Match applicable glossary entries with longest-first masking across custom and auto entries."""
     if not text or not glossary_entries:
         return []
     custom = [e for e in glossary_entries if not e.is_auto]
@@ -449,6 +457,17 @@ def _filter_glossary_for_text(
         if _auto_glossary_entry_matches(masked, entry):
             matched.append(entry)
     return matched
+
+
+_filter_glossary_for_text = _match_glossary_entries
+
+
+def _strip_think_blocks(raw_output: str) -> str:
+    cleaned = _THINK_BLOCK_RE.sub("", raw_output or "")
+    close_idx = cleaned.lower().rfind("</think>")
+    if close_idx != -1:
+        cleaned = cleaned[close_idx + len("</think>") :]
+    return cleaned.strip()
 
 
 def build_local_delimiter_messages(
@@ -511,11 +530,7 @@ def parse_local_delimiter_reply(
     *,
     delimiter: str = LOCAL_BATCH_DELIMITER,
 ) -> dict[int, str]:
-    cleaned = _THINK_BLOCK_RE.sub("", raw_output or "")
-    close_idx = cleaned.lower().rfind("</think>")
-    if close_idx != -1:
-        cleaned = cleaned[close_idx + len("</think>") :]
-    cleaned = cleaned.strip()
+    cleaned = _LOCAL_HEADER_PREFIX_RE.sub("", _strip_think_blocks(raw_output))
     if not cleaned:
         raise FormatRetryError("本地翻译返回了空内容")
     raw_parts = cleaned.split(delimiter)
@@ -661,11 +676,7 @@ def build_local_single_messages(
 
 
 def parse_local_single_reply(raw_output: str) -> str:
-    cleaned = _THINK_BLOCK_RE.sub("", raw_output or "")
-    close_idx = cleaned.lower().rfind("</think>")
-    if close_idx != -1:
-        cleaned = cleaned[close_idx + len("</think>") :]
-    cleaned = _LOCAL_HEADER_PREFIX_RE.sub("", cleaned.strip())
+    cleaned = _LOCAL_HEADER_PREFIX_RE.sub("", _strip_think_blocks(raw_output))
     norm = normalize_translated_line(cleaned)
     if norm is None:
         raise FormatRetryError("本地单句翻译返回了空内容")
@@ -709,7 +720,6 @@ def normalize_translated_line(raw: Any) -> str | None:
     if not cleaned:
         return None
     cleaned = cleaned.replace("\r\n", "\n").replace("\r", "\n")
-    cleaned = re.sub(r"^(?:Translation|Original)>\s*", "", cleaned, flags=re.I)
     cleaned = _strip_outer_quotes(cleaned)
     lines = [ln.strip() for ln in cleaned.split("\n") if ln.strip()]
     if not lines:
@@ -756,11 +766,7 @@ def parse_translation_json(
     raw_output: str,
     requested_ids: list[int],
 ) -> dict[int, str]:
-    cleaned = _THINK_BLOCK_RE.sub("", raw_output or "")
-    close_idx = cleaned.lower().rfind("</think>")
-    if close_idx != -1:
-        cleaned = cleaned[close_idx + len("</think>") :]
-    cleaned = cleaned.strip()
+    cleaned = _strip_think_blocks(raw_output)
     if not cleaned:
         raise FormatRetryError("翻译模型返回了空内容")
 
@@ -779,7 +785,7 @@ def parse_translation_json(
             idx = None
         elif isinstance(raw_id, int):
             idx = raw_id
-        elif isinstance(raw_id, str) and raw_id.isdigit():
+        elif isinstance(raw_id, str) and raw_id.isascii() and raw_id.isdigit():
             idx = int(raw_id)
         else:
             idx = None
@@ -802,8 +808,8 @@ def is_source_echo(ja_text: str, tr_text: str) -> bool:
     if not src or not dst:
         return False
     if src == dst and len(src) >= 2:
-        # Pure shared kanji nouns (e.g. 先生 / 部長 / 大丈夫? No, 大丈夫 differs inzh)
-        # If source contains any kana, identical output is definitely an untranslated echo.
+        # Shared short kanji nouns (e.g. 先生 / 部長) can validly match in Chinese;
+        # any kana or longer identical string indicates an untranslated echo.
         if _KANA_RE.search(src) or len(src) >= 5:
             return True
     return False
@@ -813,7 +819,7 @@ def has_residual_kana(tr_text: str, *, target_lang: str) -> bool:
     if not tr_text:
         return False
     # Target languages other than Japanese should not retain kana characters.
-    if "日本" in target_lang or target_lang.lower().startswith("ja"):
+    if is_japanese_language(target_lang):
         return False
     return bool(_KANA_RE.search(tr_text))
 
@@ -832,24 +838,7 @@ def check_cue_issues(
         issues.append("echo")
     if has_residual_kana(tr_text, target_lang=target_lang):
         issues.append("kana")
-    custom_entries = [e for e in glossary_entries if not e.is_auto]
-    auto_entries = [e for e in glossary_entries if e.is_auto]
-    missing_glossary = False
-    for entry in custom_entries:
-        if entry.source in ja_text and entry.target not in tr_text:
-            missing_glossary = True
-            break
-    if not missing_glossary and auto_entries:
-        # Mask spans covered by explicit user entries so longer overrides
-        # (e.g. `おちんちん -> X`) never collide with shorter auto roots (`ちんちん`).
-        masked_ja = ja_text
-        for entry in sorted(custom_entries, key=lambda e: len(e.source), reverse=True):
-            if entry.source in masked_ja:
-                masked_ja = masked_ja.replace(entry.source, " ")
-        for entry in auto_entries:
-            if _auto_glossary_entry_matches(masked_ja, entry) and entry.target not in tr_text:
-                missing_glossary = True
-                break
-    if missing_glossary:
+    matched = _match_glossary_entries(ja_text, glossary_entries)
+    if any(entry.target not in tr_text for entry in matched):
         issues.append("glossary")
     return issues

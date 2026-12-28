@@ -212,7 +212,7 @@
 | `GET /api/jobs` | 获取任务列表、全局暂停状态、`epoch` 与 `revision` |
 | `GET /api/jobs/{job_id}` | 查询单个任务详情（已删除返回 `410`，不存在返回 `404`） |
 | `GET /api/jobs/{job_id}/subtitles` | 读取已完成任务经 SHA-256 校验的结构化双语字幕（详见下文） |
-| `POST /api/jobs/{job_id}/reexport` | 基于内部归档以指定 `mode` / `output_dir` 重新导出 SRT |
+| `POST /api/jobs/{job_id}/reexport` | 基于内部归档以指定 `mode` / `output_dir` 重新导出 SRT（亦可用于抢救 `export_failed` 任务，成功时返回 `recovered: true` 并将状态转为 `done`） |
 | `POST /api/jobs/{job_id}/mux` | 基于内部归档启动单槽后台 MKV 软字幕封装（音视频零重编码，支持 `zh` / `bilingual` / `ja_only` / `dual`） |
 | `GET /api/mux/status` / `POST /api/mux/cancel` | 查询当前 MKV 封装进度状态或取消进行中的封装 |
 | `POST /api/jobs/{job_id}/retranslate` | 基于内部归档跳过识别，按当前翻译设置新建重译任务 |
@@ -249,7 +249,7 @@
 | `run_id` | string | 当前执行轮次标识；重试时会变化 |
 | `generation_id` | string | **字幕归档版本的不透明标识**；尚未生成归档时为空字符串 `""` |
 | `status` | string | `queued` / `running` / `cancelling` / `paused` / `done` / `failed` / `cancelled` / `export_failed` |
-| `job_kind` | string | `video`（视频识别与翻译）、`srt`（直接翻译已有日文 SRT）、`retranslate`（基于历史归档重译） |
+| `job_kind` | string | `video`（音视频识别与翻译，含直连音频文件）、`srt`（直接翻译已有 SRT）、`retranslate`（基于历史归档重译） |
 | `video_path` | string | 任务输入文件绝对路径（当 `job_kind` 为 `srt` 时仍沿用该字段名指向源 `.srt` 文件） |
 | `output_path` | string | 实际导出或计划导出的目标 `.srt` 路径 |
 | `mode` | string | `zh` / `bilingual` / `ja_only` |
@@ -300,8 +300,8 @@
      }
      ```
    - 任务删除时携带 `"stage": "deleted"` 与 `"deleted": true`。
-   - 队列重排 / 批量提交 / 批量暂停恢复时推送 `stage: "reordered" | "submitted_batch" | "paused_all" | "resumed_all"`（不附带单个 `job`，客户端可按需调用 `GET /api/jobs` 同步）。
-3. **其他事件**：`kind: "log"`（实时日志）、`kind: "gpu"`、`kind: "update"`、`kind: "model_update"`、`kind: "storage"`。
+   - 队列重排 / 批量提交 / 批量暂停恢复 / 清除已结束时推送 `stage: "reordered" | "submitted_batch" | "paused_all" | "resumed_all" | "cleared_finished"`（不附带单个 `job`，客户端可按需调用 `GET /api/jobs` 同步）。
+3. **其他事件**：`kind: "log"`（实时日志）、`kind: "gpu"`、`kind: "mux"`（MKV 无损软字幕封装进度与结果）、`kind: "update"`、`kind: "model_update"`、`kind: "storage"`。
 
 ### 断线恢复与防丢事件做法
 

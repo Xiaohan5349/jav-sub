@@ -954,6 +954,7 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                     assert await _eval(
                         f"document.querySelector('.job-card[data-job-id=\"{ef_jid}\"] .status-pill')?.classList.contains('done')"
                     ) is True
+                    assert await _eval("document.querySelectorAll('.toast-item.error').length") == 0
                     assert (rescue_dir / "sample-export-fail.srt").is_file()
 
                     await _eval("document.getElementById('btn-update-trigger').click()")

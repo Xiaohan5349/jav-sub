@@ -42,7 +42,9 @@ def convert_chinese_variant(text: str, target_lang: str) -> str:
     if not text or not is_chinese_target(target_lang):
         return text
     norm = (target_lang or "").strip().lower()
-    if any(tok in norm for tok in ("繁體", "繁体", "traditional", "zh-tw", "zh-hk", "zh-hant")):
+    if "zh-hk" in norm or "香港" in norm:
+        return _opencc_converter("s2hk").convert(text)
+    if any(tok in norm for tok in ("繁體", "繁体", "traditional", "zh-tw", "zh-hant")):
         return _opencc_converter("s2twp").convert(text)
     return _opencc_converter("t2s").convert(text)
 
@@ -83,14 +85,13 @@ def wrap_zh_subtitle_text(
     text: str,
     *,
     line_max_units: float = 16.0,
-    ascii_alnum_weight: float = ASCII_ALNUM_WEIGHT,
 ) -> str:
     flat = _SPACE_RUN_RE.sub(" ", str(text or "").replace("\\n", "\n").replace("\n", " ")).strip()
     if not flat or line_max_units <= 0:
         return flat
 
     widths = [
-        ascii_alnum_weight if (ch.isascii() and ch.isalnum()) else (ASCII_OTHER_WEIGHT if ch.isascii() else 1.0)
+        ASCII_ALNUM_WEIGHT if (ch.isascii() and ch.isalnum()) else (ASCII_OTHER_WEIGHT if ch.isascii() else 1.0)
         for ch in flat
     ]
     total_units = sum(widths)
@@ -138,7 +139,8 @@ def format_target_cue(
     if not raw:
         return ""
     if not is_chinese_target(target_lang):
-        prepared = strip_subtitle_punctuation(raw) if strip_punctuation else raw
+        cleaned = _MARKUP_TAG_RE.sub("", raw)
+        prepared = strip_subtitle_punctuation(cleaned) if strip_punctuation else cleaned
         lines = [re.sub(r"\s+", " ", ln).strip() for ln in prepared.split("\n") if ln.strip()]
         return "\n".join(lines[:2]) if len(lines) <= 2 else " ".join(lines)
     converted = convert_chinese_variant(raw, target_lang)

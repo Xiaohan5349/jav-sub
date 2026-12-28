@@ -510,7 +510,7 @@ def _build_parser() -> _JsonFriendlyArgumentParser:
         default="show",
     )
     p_cfg.add_argument("pairs", nargs="*", help="KEY=VALUE（用于 set）或 KEY 列表（用于 reset）")
-    p_cfg.add_argument("--protocol", default="", help="代理协议（仅 test-proxy，默认读取配置：http / socks5h）")
+    p_cfg.add_argument("--protocol", default="", help="代理协议（仅 test-proxy，默认读取配置：http / https / socks5）")
     p_cfg.add_argument("--host", default="", help="代理主机地址（仅 test-proxy，默认读取配置）")
     p_cfg.add_argument("--port", default="", help="代理端口（仅 test-proxy，默认读取配置）")
     p_cfg.add_argument("--save", action="store_true", help="代理连通测试成功后写入 config/config.json（仅 test-proxy）")
@@ -1069,6 +1069,82 @@ def _load_job_or_error(
     return (None, rc)
 
 
+def _resolve_archived_target_srt(
+    ws: WorkspacePaths,
+    job: dict[str, Any],
+    *,
+    mode: str,
+    target_lang: str,
+    job_kind_for_path: str,
+    explicit_output: str,
+    output_dir_arg: str,
+    protected_inputs: set[str],
+    json_output: bool,
+    stream: bool,
+) -> tuple[Path | None, str, bool, int]:
+    """Shared target-SRT resolution for archive-based `reexport` and `retranslate` commands."""
+    vp = Path(str(job["video_path"])).expanduser().resolve()
+    orig_mode = str(job.get("mode") or "zh")
+    orig_out_str = str(job.get("output_path") or "").strip()
+    is_srt_src = str(job.get("job_kind") or "") == "srt" or vp.suffix.lower() in SUBTITLE_EXTENSIONS
+    if output_dir_arg:
+        out_dir = output_dir_arg
+    elif str(job.get("output_dir") or "").strip():
+        out_dir = str(job.get("output_dir") or "").strip()
+    elif orig_out_str:
+        out_dir = str(Path(orig_out_str).expanduser().resolve().parent)
+    else:
+        out_dir = ""
+
+    same_slot = mode == orig_mode or (
+        not is_srt_src and mode in ("zh", "bilingual") and orig_mode in ("zh", "bilingual")
+    )
+    if explicit_output:
+        target_opt, out_rc = _validate_explicit_output_srt(
+            explicit_output,
+            protected_inputs=protected_inputs,
+            forbidden_dir=ws.outputs_dir,
+            json_output=json_output,
+            stream=stream,
+        )
+        if out_rc != 0 or target_opt is None:
+            return (None, out_dir, False, out_rc)
+        target_srt = target_opt
+    elif not output_dir_arg and same_slot and orig_out_str:
+        target_srt = Path(orig_out_str).expanduser().resolve()
+    else:
+        target_srt = compute_output_srt_path(
+            vp,
+            out_dir,
+            mode=mode,
+            target_lang=target_lang,
+            job_kind=job_kind_for_path,
+        )
+
+    if not explicit_output and target_srt.is_relative_to(ws.outputs_dir.resolve()):
+        rc = _emit_error(
+            f"目标输出路径不能指向程序内部归档目录：{target_srt}",
+            code="INVALID_OUTPUT_PATH",
+            json_output=json_output,
+            stream=stream,
+        )
+        return (None, out_dir, False, rc)
+    if not explicit_output and str(target_srt).lower() in protected_inputs:
+        rc = _emit_error(
+            f"目标输出路径不能覆盖源文件或受保护的源 SRT 文件：{target_srt}",
+            code="OUTPUT_CONFLICT",
+            json_output=json_output,
+            stream=stream,
+        )
+        return (None, out_dir, False, rc)
+
+    same_target_as_orig = bool(
+        orig_out_str
+        and str(target_srt).lower() == str(Path(orig_out_str).expanduser().resolve()).lower()
+    )
+    return (target_srt, out_dir, same_target_as_orig, 0)
+
+
 def _handle_jobs(ws: WorkspacePaths, settings: SettingsManager, args: argparse.Namespace) -> int:
     action = args.jobs_action
     if action == "retranslate":
@@ -1076,7 +1152,7 @@ def _handle_jobs(ws: WorkspacePaths, settings: SettingsManager, args: argparse.N
     if action == "retry":
         return _handle_jobs_retry(ws, settings, args)
 
-    store = JobStore(ws.web_db_path, recover_interrupted=False)
+    store = JobStore(ws.web_db_path, recover_interrupted=False, advance_epoch=False)
     try:
         if action == "delete":
             target_id = str(args.job_id or "").strip()
@@ -1277,16 +1353,15 @@ def _handle_jobs(ws: WorkspacePaths, settings: SettingsManager, args: argparse.N
                     raise AppError("TARGET_EXISTS", f"目标 MKV 已存在，已跳过写入：{dest_mkv.name}")
                 check_mux_disk_space(dest_mkv.parent, src_size)
 
-                with WorkspaceInstanceLock(ws).gate_lock(timeout_s=1.0):
-                    prepared = prepare_mux_tracks_from_generation(
-                        ws,
-                        Path(gen_dir_str),
-                        mode=mode,
-                        target_lang=orig_lang,
-                        strip_punctuation=strip_punct,
-                    )
-
                 if args.dry_run:
+                    with WorkspaceInstanceLock(ws).gate_lock(timeout_s=1.0):
+                        prepared = prepare_mux_tracks_from_generation(
+                            ws,
+                            Path(gen_dir_str),
+                            mode=mode,
+                            target_lang=orig_lang,
+                            strip_punctuation=strip_punct,
+                        )
                     plan_payload = {
                         "ok": True,
                         "dry_run": True,
@@ -1317,6 +1392,14 @@ def _handle_jobs(ws: WorkspacePaths, settings: SettingsManager, args: argparse.N
                 signal.signal(signal.SIGINT, _on_sigint)
                 try:
                     with acquire_mux_slot(ws, timeout_s=0.2):
+                        with WorkspaceInstanceLock(ws).gate_lock(timeout_s=1.0):
+                            prepared = prepare_mux_tracks_from_generation(
+                                ws,
+                                Path(gen_dir_str),
+                                mode=mode,
+                                target_lang=orig_lang,
+                                strip_punctuation=strip_punct,
+                            )
                         res = run_mkv_mux(
                             src_video,
                             prepared,
@@ -1403,59 +1486,21 @@ def _handle_jobs(ws: WorkspacePaths, settings: SettingsManager, args: argparse.N
             protected.add(str(vp).lower())
         protected_for_explicit = set(protected) | {str(vp).lower()}
 
-        if args.output:
-            target_srt_opt, out_rc = _validate_explicit_output_srt(
-                args.output,
-                protected_inputs=protected_for_explicit,
-                forbidden_dir=ws.outputs_dir,
-                json_output=args.json_output,
-                stream=False,
-            )
-            if out_rc != 0 or target_srt_opt is None:
-                return out_rc
-            target_srt = target_srt_opt
-        else:
-            orig_mode = str(job.get("mode") or "zh")
-            orig_out_str = str(job.get("output_path") or "").strip()
-            same_slot = mode == orig_mode or (
-                not is_srt_src and mode in ("zh", "bilingual") and orig_mode in ("zh", "bilingual")
-            )
-            if not args.output_dir and same_slot and orig_out_str:
-                target_srt = Path(orig_out_str).expanduser().resolve()
-            else:
-                if args.output_dir:
-                    out_dir = args.output_dir
-                elif str(job.get("output_dir") or "").strip():
-                    out_dir = str(job.get("output_dir") or "").strip()
-                elif orig_out_str:
-                    out_dir = str(Path(orig_out_str).expanduser().resolve().parent)
-                else:
-                    out_dir = ""
-                target_srt = compute_output_srt_path(
-                    vp,
-                    out_dir,
-                    mode=mode,
-                    target_lang=str(job.get("target_lang") or "简体中文"),
-                    job_kind=str(job.get("job_kind") or "video"),
-                )
-            if target_srt.is_relative_to(ws.outputs_dir.resolve()):
-                return _emit_error(
-                    f"目标输出路径不能指向程序内部归档目录：{target_srt}",
-                    code="INVALID_OUTPUT_PATH",
-                    json_output=args.json_output,
-                )
-            if str(target_srt).lower() == str(vp).lower():
-                return _emit_error(
-                    f"目标输出路径不能覆盖源文件：{target_srt}",
-                    code="OUTPUT_CONFLICT",
-                    json_output=args.json_output,
-                )
-
-        orig_out_str = str(job.get("output_path") or "").strip()
-        same_target_as_orig = bool(
-            orig_out_str
-            and str(target_srt).lower() == str(Path(orig_out_str).expanduser().resolve()).lower()
+        target_srt_opt, _out_dir, same_target_as_orig, out_rc = _resolve_archived_target_srt(
+            ws,
+            job,
+            mode=mode,
+            target_lang=str(job.get("target_lang") or "简体中文"),
+            job_kind_for_path=str(job.get("job_kind") or "video"),
+            explicit_output=args.output,
+            output_dir_arg=args.output_dir,
+            protected_inputs=protected_for_explicit,
+            json_output=args.json_output,
+            stream=False,
         )
+        if out_rc != 0 or target_srt_opt is None:
+            return out_rc
+        target_srt = target_srt_opt
         if args.on_exists:
             eff_on_exists = args.on_exists
         elif job.get("status") == "export_failed":
@@ -1581,68 +1626,28 @@ def _plan_retranslate_request(
     src_mode = str(src_job.get("mode") or "zh")
     mode = args.mode or (src_mode if src_mode in ("zh", "bilingual") else "zh")
     src_video = Path(str(src_job["video_path"])).expanduser().resolve()
-    orig_out_str = str(src_job.get("output_path") or "").strip()
-    if args.output_dir:
-        out_dir = args.output_dir
-    elif str(src_job.get("output_dir") or "").strip():
-        out_dir = str(src_job.get("output_dir") or "").strip()
-    elif orig_out_str:
-        out_dir = str(Path(orig_out_str).expanduser().resolve().parent)
-    else:
-        out_dir = ""
-
     active_outs = store.active_output_srt_norms()
     is_srt_src = str(src_job.get("job_kind") or "") == "srt" or src_video.suffix.lower() in SUBTITLE_EXTENSIONS
     protected_srts = store.active_input_srt_norms()
     if is_srt_src:
         protected_srts.add(str(src_video).lower())
     protected_inputs = set(protected_srts) | {str(src_video).lower()}
-    same_slot = mode == src_mode or (
-        not is_srt_src and mode in ("zh", "bilingual") and src_mode in ("zh", "bilingual")
-    )
 
-    if args.output:
-        base_srt_opt, out_rc = _validate_explicit_output_srt(
-            args.output,
-            protected_inputs=protected_inputs,
-            forbidden_dir=ws.outputs_dir,
-            json_output=args.json_output,
-            stream=stream,
-        )
-        if out_rc != 0 or base_srt_opt is None:
-            return (None, None, out_rc)
-        base_srt = base_srt_opt
-    elif not args.output_dir and same_slot and orig_out_str:
-        base_srt = Path(orig_out_str).expanduser().resolve()
-    else:
-        base_srt = compute_output_srt_path(
-            src_video,
-            out_dir,
-            mode=mode,
-            target_lang=target_lang,
-            job_kind="retranslate",
-        )
-    if not args.output and base_srt.is_relative_to(ws.outputs_dir.resolve()):
-        rc = _emit_error(
-            f"目标输出路径不能指向程序内部归档目录：{base_srt}",
-            code="INVALID_OUTPUT_PATH",
-            json_output=args.json_output,
-            stream=stream,
-        )
-        return (None, None, rc)
-    if not args.output and str(base_srt).lower() in protected_inputs:
-        rc = _emit_error(
-            f"目标输出路径不能覆盖源文件或受保护的源 SRT 文件：{base_srt}",
-            code="OUTPUT_CONFLICT",
-            json_output=args.json_output,
-            stream=stream,
-        )
-        return (None, None, rc)
-
-    same_target_as_orig = bool(
-        orig_out_str
-        and str(base_srt).lower() == str(Path(orig_out_str).expanduser().resolve()).lower()
+    base_srt_opt, out_dir, same_target_as_orig, out_rc = _resolve_archived_target_srt(
+        ws,
+        src_job,
+        mode=mode,
+        target_lang=target_lang,
+        job_kind_for_path="retranslate",
+        explicit_output=args.output,
+        output_dir_arg=args.output_dir,
+        protected_inputs=protected_inputs,
+        json_output=args.json_output,
+        stream=stream,
     )
+    if out_rc != 0 or base_srt_opt is None:
+        return (None, None, out_rc)
+    base_srt = base_srt_opt
     eff_on_exists = args.on_exists or ("overwrite" if same_target_as_orig else "rename")
 
     norm = str(base_srt).lower()
@@ -1719,7 +1724,7 @@ def _handle_jobs_retranslate(ws: WorkspacePaths, settings: SettingsManager, args
     workers = args.max_workers if args.max_workers > 0 else int(eff_snap.get("TRANSLATION_MAX_WORKERS", 4))
 
     if args.dry_run:
-        ro_store = JobStore(ws.web_db_path, recover_interrupted=False)
+        ro_store = JobStore(ws.web_db_path, recover_interrupted=False, advance_epoch=False)
         try:
             info, _req, err_rc = _plan_retranslate_request(
                 ws,
@@ -1823,7 +1828,7 @@ def _handle_jobs_retry(ws: WorkspacePaths, settings: SettingsManager, args: argp
         return (src_job, 0)
 
     if args.dry_run:
-        ro_store = JobStore(ws.web_db_path, recover_interrupted=False)
+        ro_store = JobStore(ws.web_db_path, recover_interrupted=False, advance_epoch=False)
         try:
             src_job, err_rc = _validate_retryable(ro_store)
             if err_rc != 0 or src_job is None:
@@ -1873,33 +1878,10 @@ def _handle_jobs_retry(ws: WorkspacePaths, settings: SettingsManager, args: argp
             print(f"[DRY-RUN] 重试任务 {src_job['job_id']} ({kind_note}): -> {expected_srt}{conflict_note}")
         return 0 if not has_conflict else 2
 
-    bus = EventBus()
-    if args.json_output:
-        bus.subscribe_sync(
-            lambda ev: print(json.dumps(ev.to_dict(), ensure_ascii=False), flush=True)
-        )
-    else:
-        bus.subscribe_sync(
-            lambda ev: print(ev.message, flush=True) if ev.kind == "log" and ev.message else None
-        )
-
-    instance_lock = WorkspaceInstanceLock(ws)
-    store: JobStore | None = None
-    runner: PipelineRunner | None = None
-    prev_sigint = signal.getsignal(signal.SIGINT)
-    exit_code = 0
-    try:
-        try:
-            instance_lock.acquire()
-        except RuntimeError as exc:
-            return _emit_error(str(exc), code="WORKSPACE_BUSY", json_output=args.json_output, stream=True)
-        store = JobStore(
-            ws.web_db_path,
-            recover_interrupted=instance_lock.active_peer_count() == 0,
-        )
+    def _claim_retry(store: JobStore) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
         src_job, err_rc = _validate_retryable(store)
         if err_rc != 0 or src_job is None:
-            return err_rc
+            return ([], [], err_rc)
         try:
             claimed = store.prepare_retry(
                 args.job_id,
@@ -1912,12 +1894,13 @@ def _handle_jobs_retry(ws: WorkspacePaths, settings: SettingsManager, args: argp
                 allow_done=False,
             )
         except OutputConflictError as exc:
-            return _emit_error(
-                f"输出路径与队列中未结束任务冲突：{exc.output_srt_path}。",
+            rc = _emit_error(
+                f"输出路径与队列中未结束任务冲突：{exc.output_path}。",
                 code="OUTPUT_CONFLICT",
                 json_output=args.json_output,
                 stream=True,
             )
+            return ([], [], rc)
         except ValueError as exc:
             msg = str(exc)
             code = (
@@ -1925,50 +1908,25 @@ def _handle_jobs_retry(ws: WorkspacePaths, settings: SettingsManager, args: argp
                 if "已完成" in msg
                 else ("JOB_STATE_CHANGED" if "发生变化" in msg else "JOB_ACTIVE")
             )
-            return _emit_error(msg, code=code, json_output=args.json_output, stream=True)
+            return ([], [], _emit_error(msg, code=code, json_output=args.json_output, stream=True))
         if claimed is None:
-            return _emit_error(
+            rc = _emit_error(
                 f"找不到任务 ID：{args.job_id}",
                 code="JOB_NOT_FOUND",
                 json_output=args.json_output,
                 stream=True,
             )
+            return ([], [], rc)
+        return ([claimed], [], 0)
 
-        runner = PipelineRunner(ws, settings, store, event_bus=bus)
-        cancel_ev = threading.Event()
-        signal.signal(signal.SIGINT, lambda *_a: cancel_ev.set())
-        exec_kw: dict[str, Any] = {
-            "cancel_event": cancel_ev,
-            "claimed_job": claimed,
-        }
-        if overrides:
-            exec_kw["snapshot_overrides"] = overrides
-        res = runner.execute_job(str(claimed["job_id"]), **exec_kw)
-        results: list[dict[str, Any]] = []
-        if res is not None:
-            results.append(res.__dict__)
-            if res.status == "cancelled":
-                exit_code = 130
-            elif res.status != "done":
-                exit_code = 4
-        if args.json_output:
-            _emit_json({"kind": "summary", "ok": exit_code == 0, "results": results}, stream=True)
-    finally:
-        signal.signal(signal.SIGINT, prev_sigint)
-        failed_ids: set[str] = set()
-        can_sweep = False
-        if runner is not None:
-            runner.shutdown()
-        if store is not None:
-            try:
-                failed_ids = store.failed_job_ids()
-                can_sweep = True
-            except Exception:
-                pass
-            store.close()
-        instance_lock.release(preserve_job_ids=failed_ids, sweep_tmp=can_sweep)
-
-    return exit_code
+    return _run_cli_session(
+        ws,
+        settings,
+        None,
+        direct_claimer=_claim_retry,
+        snapshot_overrides=overrides,
+        json_output=args.json_output,
+    )
 
 
 def _handle_models(ws: WorkspacePaths, settings: SettingsManager, args: argparse.Namespace) -> int:
@@ -2220,7 +2178,10 @@ def _handle_models(ws: WorkspacePaths, settings: SettingsManager, args: argparse
             print(msg, flush=True)
 
     instance_lock = WorkspaceInstanceLock(ws)
-    instance_lock.acquire()
+    try:
+        instance_lock.acquire()
+    except RuntimeError as exc:
+        return _emit_error(str(exc), code="WORKSPACE_BUSY", json_output=args.json_output, stream=True)
     cancel_ev = threading.Event()
     prev_sigint = signal.getsignal(signal.SIGINT)
     try:
@@ -2284,7 +2245,7 @@ def _handle_models(ws: WorkspacePaths, settings: SettingsManager, args: argparse
 def _handle_storage(ws: WorkspacePaths, settings: SettingsManager, args: argparse.Namespace) -> int:
     snap = settings.current()
     if args.storage_action == "summary":
-        store = JobStore(ws.web_db_path, recover_interrupted=False)
+        store = JobStore(ws.web_db_path, recover_interrupted=False, advance_epoch=False)
         try:
             protection = build_storage_protection(
                 ws,
@@ -2337,7 +2298,7 @@ def _handle_storage(ws: WorkspacePaths, settings: SettingsManager, args: argpars
         try:
             instance_lock.acquire()
             with instance_lock.exclusive_maintenance(timeout_s=0.5):
-                store = JobStore(ws.web_db_path, recover_interrupted=False)
+                store = JobStore(ws.web_db_path, recover_interrupted=False, advance_epoch=False)
                 if store.has_inflight_jobs():
                     return _emit_error(
                         "当前队列存在运行中或排队中的任务，无法执行存储清理。",
@@ -2384,6 +2345,7 @@ def _run_cli_session(
     *,
     snapshot_overrides: dict[str, str],
     json_output: bool,
+    direct_claimer: Any = None,
 ) -> int:
     bus = EventBus()
     if json_output:
@@ -2396,7 +2358,10 @@ def _run_cli_session(
         )
 
     instance_lock = WorkspaceInstanceLock(ws)
-    instance_lock.acquire()
+    try:
+        instance_lock.acquire()
+    except RuntimeError as exc:
+        return _emit_error(str(exc), code="WORKSPACE_BUSY", json_output=json_output, stream=True)
     store: JobStore | None = None
     runner: PipelineRunner | None = None
     prev_sigint = signal.getsignal(signal.SIGINT)
@@ -2407,7 +2372,12 @@ def _run_cli_session(
             ws.web_db_path,
             recover_interrupted=instance_lock.active_peer_count() == 0,
         )
-        reqs, pre_skipped, plan_rc = planner(store)
+        if direct_claimer is not None:
+            claimed_jobs, pre_skipped, plan_rc = direct_claimer(store)
+            reqs: list[NewJobRequest] = []
+        else:
+            reqs, pre_skipped, plan_rc = planner(store)
+            claimed_jobs = []
         if plan_rc != 0:
             return plan_rc
 
@@ -2416,18 +2386,8 @@ def _run_cli_session(
         signal.signal(signal.SIGINT, lambda *_a: cancel_ev.set())
         results = list(pre_skipped)
 
-        for req in reqs:
-            if cancel_ev.is_set():
-                exit_code = 130
-                break
-            try:
-                claimed = store.submit_and_start(req)
-            except OutputConflictError as exc:
-                msg = (
-                    f"[{req.video_path.name}] 与队列中未结束任务输出路径冲突：{exc.output_srt_path}。"
-                    "请先等待/取消对应任务，或改用 --on-exists rename / skip。"
-                )
-                return _emit_error(msg, code="OUTPUT_CONFLICT", json_output=json_output, stream=True)
+        def _execute_claimed(claimed: dict[str, Any]) -> bool:
+            nonlocal exit_code
             exec_kw: dict[str, Any] = {
                 "cancel_event": cancel_ev,
                 "claimed_job": claimed,
@@ -2439,9 +2399,32 @@ def _run_cli_session(
                 results.append(res.__dict__)
                 if res.status == "cancelled":
                     exit_code = 130
-                    break
+                    return False
                 if res.status != "done":
                     exit_code = 4
+            return True
+
+        for claimed in claimed_jobs:
+            if cancel_ev.is_set():
+                exit_code = 130
+                break
+            if not _execute_claimed(claimed):
+                break
+
+        for req in reqs:
+            if cancel_ev.is_set():
+                exit_code = 130
+                break
+            try:
+                claimed = store.submit_and_start(req)
+            except OutputConflictError as exc:
+                msg = (
+                    f"[{req.video_path.name}] 与队列中未结束任务输出路径冲突：{exc.output_path}。"
+                    "请先等待/取消对应任务，或改用 --on-exists rename / skip。"
+                )
+                return _emit_error(msg, code="OUTPUT_CONFLICT", json_output=json_output, stream=True)
+            if not _execute_claimed(claimed):
+                break
         if json_output:
             _emit_json({"kind": "summary", "ok": exit_code == 0, "results": results}, stream=True)
     finally:
@@ -2677,7 +2660,7 @@ def _handle_run(ws: WorkspacePaths, settings: SettingsManager, args: argparse.Na
     workers = args.max_workers if args.max_workers > 0 else int(eff_snap.get("TRANSLATION_MAX_WORKERS", 4))
 
     if args.dry_run:
-        ro_store = JobStore(ws.web_db_path, recover_interrupted=False)
+        ro_store = JobStore(ws.web_db_path, recover_interrupted=False, advance_epoch=False)
         try:
             _reqs, _pre_skipped, dry_items, has_blocking_conflict, err_rc = _plan_run_requests(
                 ws,

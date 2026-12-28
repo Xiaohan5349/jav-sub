@@ -1,4 +1,4 @@
-"""FFmpeg/FFprobe discovery, cancellable media subprocesses, and 16 kHz WAV I/O."""
+"""FFmpeg/FFprobe discovery, cancellable media subprocesses, and 16 kHz WAV / raw PCM16 I/O."""
 
 from __future__ import annotations
 
@@ -289,23 +289,6 @@ def _is_video_stream_fallback_error(stderr: str) -> bool:
     if any(marker in lower for marker in _NON_RETRYABLE_FFMPEG_ERRORS):
         return False
     return any(pattern in lower for pattern in _SEQUENTIAL_VIDEO_FALLBACK_PATTERNS)
-_REGISTERED_DLL_DIRS: dict[str, Any] = {}
-_DLL_LOCK = threading.Lock()
-
-
-def _register_dll_dir_once(directory: Path) -> None:
-    if os.name != "nt" or not hasattr(os, "add_dll_directory"):
-        return
-    resolved = str(directory.resolve())
-    with _DLL_LOCK:
-        if resolved in _REGISTERED_DLL_DIRS:
-            return
-        try:
-            _REGISTERED_DLL_DIRS[resolved] = os.add_dll_directory(resolved)
-        except OSError:
-            pass
-
-
 def find_media_tool(name: str, paths: WorkspacePaths | None = None) -> Path:
     ws = paths or default_paths()
     env_key = "JAV_SUB_FFMPEG_EXE" if "ffmpeg" in name.lower() else "JAV_SUB_FFPROBE_EXE"
@@ -323,9 +306,7 @@ def find_media_tool(name: str, paths: WorkspacePaths | None = None) -> Path:
 
     for candidate in candidates:
         if candidate.is_file():
-            resolved = candidate.resolve()
-            _register_dll_dir_once(resolved.parent)
-            return resolved
+            return candidate.resolve()
 
     raise AppError(
         "FFMPEG_MISSING",
@@ -519,13 +500,6 @@ def select_preferred_audio_stream(
     return streams[0]
 
 
-def select_preferred_japanese_audio_stream(
-    streams: list[AudioStreamInfo] | tuple[AudioStreamInfo, ...],
-) -> AudioStreamInfo | None:
-    """Pick the best Japanese non-commentary audio track when multiple tracks exist."""
-    return select_preferred_audio_stream(streams, preferred_lang="ja")
-
-
 def probe_media_info(
     video_path: Path,
     *,
@@ -628,21 +602,6 @@ def probe_media_info(
         format_name=format_name,
         has_video_stream=has_video_stream,
     )
-
-
-def probe_media_duration(
-    video_path: Path,
-    *,
-    paths: WorkspacePaths | None = None,
-    timeout_s: float = 60.0,
-    cancel_event: threading.Event | None = None,
-) -> float:
-    return probe_media_info(
-        video_path,
-        paths=paths,
-        timeout_s=timeout_s,
-        cancel_event=cancel_event,
-    ).duration_s
 
 
 def get_wav_duration(wav_path: Path) -> float:

@@ -13,7 +13,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
-from core.errors import AppError, OutputConflictError
+from core.errors import AppError, OutputConflictError, redact_url_credentials
 from core.mux import VALID_MUX_MODES
 from core.hub import build_sync_http_client, start_llama_runtime_prefetch
 from core.media import SUBTITLE_EXTENSIONS
@@ -27,10 +27,11 @@ from core.settings import (
     build_proxy_url,
     mask_secret,
     normalize_base_url,
+    validate_hf_endpoint,
     validate_proxy_host,
     validate_proxy_port,
 )
-from llm.transport import fetch_available_models, redact_url_credentials
+from llm.transport import fetch_available_models
 from web.runtime import WebRuntime
 from web.security import (
     MAX_BATCH_VIDEO_PATHS,
@@ -140,6 +141,7 @@ def create_app(
     instance_lock: WorkspaceInstanceLock | None = None,
     on_restart_for_update: Callable[[], None] | None = None,
     start_background_probes: bool = True,
+    start_worker: bool = True,
 ) -> FastAPI:
     ws = paths or default_paths()
     runtime = WebRuntime(
@@ -147,6 +149,7 @@ def create_app(
         settings=settings,
         instance_lock=instance_lock,
         on_restart_for_update=on_restart_for_update,
+        start_worker=start_worker,
     )
 
     @asynccontextmanager
@@ -298,6 +301,11 @@ def create_app(
                 max_len = SPEC_BY_KEY[key].maximum
                 if max_len is not None and len(cleaned) > int(max_len):
                     raise HTTPException(400, f"{label}不能超过 {int(max_len)} 字")
+                if key == "HF_ENDPOINT":
+                    try:
+                        cleaned = validate_hf_endpoint(cleaned)
+                    except ValueError as exc:
+                        raise HTTPException(400, str(exc)) from exc
                 updates[key] = cleaned
         if body.SUBTITLE_FILTER_VOCALISATIONS is not None:
             updates["SUBTITLE_FILTER_VOCALISATIONS"] = "1" if body.SUBTITLE_FILTER_VOCALISATIONS else "0"
@@ -340,7 +348,7 @@ def create_app(
             return await get_settings()
 
         try:
-            new_snap = r.settings.save(updates)
+            new_snap = await asyncio.to_thread(r.save_settings_guarded, updates)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
@@ -351,7 +359,8 @@ def create_app(
         elif new_snap.translation_backend == "llamacpp":
             start_llama_runtime_prefetch(r.paths, new_snap, r.event_bus)
 
-        r.model_updater.refresh_local_status(
+        await asyncio.to_thread(
+            r.model_updater.refresh_local_status,
             allow_compute_hash=True,
             max_sync_hash_bytes=64 * 1024 * 1024,
             emit=True,
@@ -398,8 +407,9 @@ def create_app(
         ok, detail = await asyncio.to_thread(_probe)
         if ok:
             try:
-                r.settings.save(
-                    {"PROXY_PROTOCOL": proto, "PROXY_HOST": host, "PROXY_PORT": port}
+                await asyncio.to_thread(
+                    r.save_settings_guarded,
+                    {"PROXY_PROTOCOL": proto, "PROXY_HOST": host, "PROXY_PORT": port},
                 )
             except ValueError as exc:
                 raise HTTPException(400, str(exc)) from exc
@@ -429,7 +439,7 @@ def create_app(
     @app.get("/api/jobs")
     async def list_jobs(response: Response) -> dict[str, Any]:
         r = rt()
-        jobs, epoch, rev = r.store.list_jobs()
+        jobs, epoch, rev = await asyncio.to_thread(r.store.list_jobs)
         for k, v in _state_headers(epoch, rev).items():
             response.headers[k] = v
         return {"jobs": jobs, "pausing": r.is_pausing(), "epoch": epoch, "revision": rev}
@@ -449,6 +459,7 @@ def create_app(
         return res
 
     def _resolve_batch_inputs(raw_paths: list[str], raw_output_dir: str) -> tuple[list[Path], str]:
+        r = rt()
         cleaned_paths: list[Path] = []
         for raw_p in raw_paths:
             p = Path(raw_p.strip()).expanduser()
@@ -460,6 +471,8 @@ def create_app(
             out_p = Path(out_dir).expanduser()
             if out_p.is_file():
                 raise ValueError(f"输出目录不能是已有文件：{out_dir}")
+            if out_p.resolve().is_relative_to(r.paths.outputs_dir.resolve()):
+                raise AppError("INVALID_OUTPUT_PATH", "目标输出目录不能指向程序内部归档目录 outputs/，请选择其他目录。")
         return (cleaned_paths, out_dir)
 
     @app.post("/api/jobs/preflight")
@@ -503,7 +516,7 @@ def create_app(
 
     @app.get("/api/jobs/{job_id}")
     async def get_job(job_id: str, response: Response) -> dict[str, Any]:
-        job, is_tomb, epoch, rev = rt().store.get_job(job_id)
+        job, is_tomb, epoch, rev = await asyncio.to_thread(rt().store.get_job, job_id)
         for k, v in _state_headers(epoch, rev).items():
             response.headers[k] = v
         if job is not None:
@@ -526,7 +539,7 @@ def create_app(
     @app.delete("/api/jobs/{job_id}")
     async def remove_or_cancel_job(job_id: str, response: Response) -> dict[str, Any]:
         try:
-            res = rt().cancel_or_delete_job(job_id)
+            res = await asyncio.to_thread(rt().cancel_or_delete_job, job_id)
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
         for k, v in _state_headers(res["epoch"], res["revision"]).items():
@@ -538,7 +551,7 @@ def create_app(
     @app.delete("/api/jobs")
     async def clear_finished_jobs(response: Response) -> dict[str, Any]:
         r = rt()
-        removed, rev = r.clear_finished()
+        removed, rev = await asyncio.to_thread(r.clear_finished)
         for k, v in _state_headers(r.store.epoch, rev).items():
             response.headers[k] = v
         return {"removed": removed, "epoch": r.store.epoch, "revision": rev}
@@ -719,7 +732,10 @@ def create_app(
     async def api_update_auto_check(body: AutoUpdateBody) -> dict[str, Any]:
         r = rt()
         try:
-            r.settings.save({"JAV_SUB_DISABLE_UPDATE_CHECK": "0" if body.enabled else "1"})
+            await asyncio.to_thread(
+                r.save_settings_guarded,
+                {"JAV_SUB_DISABLE_UPDATE_CHECK": "0" if body.enabled else "1"},
+            )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         return r.updater.status()
@@ -785,7 +801,8 @@ def create_app(
 
         async def _stream():
             try:
-                jobs, epoch, rev = r.store.list_jobs()
+                jobs, epoch, rev = await asyncio.to_thread(r.store.list_jobs)
+                model_update_state = await asyncio.to_thread(r.model_updater.status, refresh=True)
                 init_payload = {
                     "kind": "init",
                     "epoch": epoch,
@@ -794,7 +811,7 @@ def create_app(
                     "pausing": r.is_pausing(),
                     "gpu": r.gpu.status_snapshot(),
                     "update": r.updater.status(),
-                    "model_update": r.model_updater.status(refresh=True),
+                    "model_update": model_update_state,
                     "storage": r.storage_status(),
                     "mux": r.mux_status(),
                 }

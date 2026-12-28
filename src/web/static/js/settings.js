@@ -5,12 +5,12 @@ import { requestJson } from './api.js';
 
 const UI_MEMORY_KEY = 'jav_sub.ui_prefs.v2';
 
-export const DEFAULT_TERM_MALE = '肉棒';
-export const DEFAULT_TERM_FEMALE = '小穴';
+const DEFAULT_TERM_MALE = '肉棒';
+const DEFAULT_TERM_FEMALE = '小穴';
 export const SPICY_STYLE_PROMPT =
   '按场景切换口吻：挑逗亲密时直白骚气（如“好爽”“再深点”这类成人字幕口语），不委婉不书面；羞耻、抗拒或被迫时保留真切的排斥、委屈与无助（如“别碰我”“快停下”），不硬译成迎合；高潮失神时短促急迫；日常剧情与访谈保持自然通顺，按人物关系拿捏亲疏。';
 
-export function normalizeStyleText(raw) {
+function normalizeStyleText(raw) {
   const text = String(raw || '').replace(/\r\n?/g, '\n').trim();
   if (!text) return '';
   return text
@@ -52,10 +52,11 @@ export function inspectGlossaryText(raw) {
     : normalized.trim().split(/[,，;；]+/).map((s) => ({ item: s.trim(), line: 1 }));
   const seen = new Set();
   const invalidLines = [];
-  const sepRe = /\s*(?:->|=>|=|→|:|：|-)\s*/;
+  const explicitSepRe = /\s*(?:->|=>|→|=)\s*/;
+  const fallbackSepRe = /\s*(?::|：|-)\s*/;
   for (const { item, line } of chunks) {
     if (!item || item.startsWith('#')) continue;
-    const m = sepRe.exec(item);
+    const m = explicitSepRe.exec(item) || fallbackSepRe.exec(item);
     if (!m) {
       if (!invalidLines.includes(line)) invalidLines.push(line);
       continue;
@@ -97,7 +98,7 @@ export function syncSubtitleModeLabels(targetLang) {
   }
 }
 
-export function loadFormPreferences() {
+function loadFormPreferences() {
   try {
     const raw = localStorage.getItem(UI_MEMORY_KEY);
     if (!raw) return;
@@ -134,6 +135,7 @@ export function saveFormPreferences() {
 
 let readinessHasWarnings = false;
 let latestSidebarModelUpdate = null;
+let modelUpdateSeq = 0;
 
 function updateReadinessPanelVisibility() {
   const panel = byId('panel-model-requirements');
@@ -179,6 +181,7 @@ function updateReadinessPanelVisibility() {
 }
 
 export function syncModelUpdatePanel(modelUpdateState) {
+  modelUpdateSeq += 1;
   latestSidebarModelUpdate = modelUpdateState || null;
   updateReadinessPanelVisibility();
 }
@@ -187,6 +190,7 @@ export async function refreshModelRequirements(probeCuda = false) {
   const panel = byId('panel-model-requirements');
   const notice = byId('model-requirements-notice');
   if (!panel || !notice) return;
+  const startSeq = modelUpdateSeq;
   try {
     const { data } = await requestJson(`/api/model-requirements?probe_cuda=${probeCuda ? 'true' : 'false'}`);
     const missing = (data.items || []).filter((it) => !it.ready);
@@ -207,7 +211,7 @@ export async function refreshModelRequirements(probeCuda = false) {
       notice.appendChild(infoDiv);
     }
     readinessHasWarnings = Boolean(missing.length || cudaWarn);
-    if (data.asr_model_update) {
+    if (data.asr_model_update && modelUpdateSeq === startSeq) {
       latestSidebarModelUpdate = data.asr_model_update;
     }
     updateReadinessPanelVisibility();
@@ -259,6 +263,9 @@ export function initSettingsController() {
   const combobox = createModelCombobox(modelInput, modelList);
   let dirtyFields = new Set();
   let testingProxy = false;
+  let savingProxy = false;
+  let proxyFieldsDirty = false;
+  let savedProxy = { enabled: false, protocol: 'http', host: '', port: '' };
   let savingCnMirror = false;
   let savingFilterVoc = false;
   let savingStripPunct = false;
@@ -299,18 +306,18 @@ export function initSettingsController() {
 
   function updateProxyUiState() {
     const mirrorOn = Boolean(cnMirrorEnabled && cnMirrorEnabled.checked);
-    const on = Boolean(proxyEnabled.checked);
     const host = proxyHost.value.trim();
     const port = proxyPort.value.trim();
     const hasEndpoint = Boolean(host && port);
-    const proxyActive = on && hasEndpoint;
+    const proxyBusy = testingProxy || savingProxy;
+    const proxyActive = Boolean(savedProxy.enabled && savedProxy.host && savedProxy.port);
     proxyTag.dataset.on = proxyActive || mirrorOn ? 'on' : 'off';
     if (mirrorOn && proxyActive) {
-      proxyTag.textContent = `国内镜像 · :${port}`;
-      proxyTag.title = `已启用国内镜像加速与代理 ${proxyProto.value}://${host}:${port}`;
+      proxyTag.textContent = `国内镜像 · :${savedProxy.port}`;
+      proxyTag.title = `已启用国内镜像加速与代理 ${savedProxy.protocol}://${savedProxy.host}:${savedProxy.port}`;
     } else if (proxyActive) {
-      proxyTag.textContent = `${proxyProto.value} :${port}`;
-      proxyTag.title = `${proxyProto.value}://${host}:${port}`;
+      proxyTag.textContent = `${savedProxy.protocol} :${savedProxy.port}`;
+      proxyTag.title = `${savedProxy.protocol}://${savedProxy.host}:${savedProxy.port}`;
     } else if (mirrorOn) {
       proxyTag.textContent = '国内镜像';
       proxyTag.title = '已启用国内镜像加速';
@@ -318,11 +325,15 @@ export function initSettingsController() {
       proxyTag.textContent = '未启用';
       proxyTag.title = '未启用国内镜像加速或网络代理';
     }
-    proxyProto.disabled = testingProxy;
-    proxyHost.disabled = testingProxy;
-    proxyPort.disabled = testingProxy;
-    proxyEnabled.disabled = testingProxy;
-    btnProxyTest.disabled = testingProxy || !hasEndpoint;
+    proxyProto.disabled = proxyBusy;
+    proxyHost.disabled = proxyBusy;
+    proxyPort.disabled = proxyBusy;
+    proxyEnabled.disabled = proxyBusy;
+    btnProxyTest.disabled = proxyBusy || !hasEndpoint;
+    if (!proxyBusy && proxyEnabled.checked && proxyFieldsDirty && !proxyResult.textContent) {
+      proxyResult.textContent = '地址已修改，点击「测试连接」或重开代理以保存';
+      proxyResult.className = 'test-feedback';
+    }
   }
 
   function clearProxyTestFeedback() {
@@ -521,10 +532,17 @@ export function initSettingsController() {
   }
 
   for (const el of [proxyProto, proxyHost, proxyPort]) {
-    el.addEventListener('input', () => {
+    const onProxyEdit = () => {
+      proxyFieldsDirty = (
+        proxyProto.value !== savedProxy.protocol
+        || proxyHost.value.trim() !== savedProxy.host
+        || proxyPort.value.trim() !== savedProxy.port
+      );
       clearProxyTestFeedback();
       updateProxyUiState();
-    });
+    };
+    el.addEventListener('input', onProxyEdit);
+    el.addEventListener('change', onProxyEdit);
   }
 
   proxyEnabled.addEventListener('change', async () => {
@@ -535,6 +553,8 @@ export function initSettingsController() {
       showToast('请先填写代理主机与端口后再开启代理开关', 'warn');
       return;
     }
+    savingProxy = true;
+    updateProxyUiState();
     try {
       const payload = proxyEnabled.checked
         ? {
@@ -544,13 +564,22 @@ export function initSettingsController() {
             PROXY_PORT: proxyPort.value.trim(),
           }
         : { PROXY_ENABLED: false };
-      await requestJson('/api/settings', { method: 'POST', body: payload });
-      updateProxyUiState();
-      showToast(proxyEnabled.checked ? '网络代理已启用' : '网络代理已关闭', 'ok');
+      const { data } = await requestJson('/api/settings', { method: 'POST', body: payload });
+      savedProxy = {
+        enabled: Boolean(data.proxy_enabled),
+        protocol: data.proxy_protocol || 'http',
+        host: data.proxy_host || '',
+        port: data.proxy_port || '',
+      };
+      proxyEnabled.checked = savedProxy.enabled;
+      proxyFieldsDirty = false;
+      showToast(savedProxy.enabled ? '网络代理已启用' : '网络代理已关闭', 'ok');
     } catch (err) {
       proxyEnabled.checked = !proxyEnabled.checked;
-      updateProxyUiState();
       showToast(err.message, 'error');
+    } finally {
+      savingProxy = false;
+      updateProxyUiState();
     }
   });
 
@@ -559,17 +588,18 @@ export function initSettingsController() {
     clearProxyTestFeedback();
     proxyResult.textContent = '正在测试...';
     updateProxyUiState();
+    const proto = proxyProto.value;
+    const host = proxyHost.value.trim();
+    const port = proxyPort.value.trim();
     try {
       const { data } = await requestJson('/api/proxy/test', {
         method: 'POST',
-        body: {
-          protocol: proxyProto.value,
-          host: proxyHost.value.trim(),
-          port: proxyPort.value.trim(),
-        },
+        body: { protocol: proto, host, port },
       });
       if (data.ok) {
+        savedProxy = { enabled: true, protocol: proto, host, port };
         proxyEnabled.checked = true;
+        proxyFieldsDirty = false;
       }
       proxyResult.textContent = data.message;
       proxyResult.className = `test-feedback ${data.ok ? 'ok' : 'err'}`;
@@ -652,11 +682,19 @@ export function initSettingsController() {
       cnMirrorEnabled.checked = Boolean(data.cn_mirror_enabled);
     }
 
-    if (!testingProxy) {
-      proxyProto.value = data.proxy_protocol || 'http';
-      if (data.proxy_host) proxyHost.value = data.proxy_host;
-      if (data.proxy_port) proxyPort.value = data.proxy_port;
-      proxyEnabled.checked = Boolean(data.proxy_enabled);
+    if (!testingProxy && !savingProxy) {
+      savedProxy = {
+        enabled: Boolean(data.proxy_enabled),
+        protocol: data.proxy_protocol || 'http',
+        host: data.proxy_host || '',
+        port: data.proxy_port || '',
+      };
+      if (!proxyFieldsDirty) {
+        proxyProto.value = savedProxy.protocol;
+        if (savedProxy.host) proxyHost.value = savedProxy.host;
+        if (savedProxy.port) proxyPort.value = savedProxy.port;
+        proxyEnabled.checked = savedProxy.enabled;
+      }
       updateProxyUiState();
     }
     syncTranslationSummary();

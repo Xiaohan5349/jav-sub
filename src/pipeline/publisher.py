@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ctypes
 import json
 import math
 import os
@@ -16,6 +15,7 @@ from typing import Any
 from core.errors import AppError
 from core.paths import (
     WorkspacePaths,
+    clear_windows_hidden_attr,
     replace_atomically,
     sha256_file as _sha256_file,
     write_bytes_atomic,
@@ -32,6 +32,7 @@ class PublishedOutput:
     exported_srt_path: Path
     cue_count: int
     export_error: str = ""
+    export_error_code: str = ""
 
 
 def _is_safe_archive_member_name(name: str) -> bool:
@@ -78,7 +79,7 @@ def peek_generation_archive(gen_dir_str: str) -> tuple[bool, bool]:
     if not isinstance(manifest, dict) or manifest.get("schema") != GENERATION_MANIFEST_SCHEMA:
         return (False, False)
     bilingual_name = str(manifest.get("bilingual_filename") or "")
-    if not bilingual_name or not (gen_dir / bilingual_name).is_file():
+    if not _is_safe_archive_member_name(bilingual_name) or not (gen_dir / bilingual_name).is_file():
         return (False, False)
     return (True, bool(manifest.get("has_translation")))
 
@@ -207,7 +208,7 @@ def build_job_subtitles_payload(job: dict[str, Any], gen_dir: Path) -> dict[str,
 
 
 def extract_source_cues_from_archive(gen_dir: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Load verified Japanese source cues and archive metadata from an existing generation."""
+    """Load verified source cues and archive metadata from an existing generation."""
     _manifest, archive = load_verified_bilingual_archive(gen_dir)
     raw_cues = archive.get("cues") or []
     cues: list[dict[str, Any]] = []
@@ -217,8 +218,14 @@ def extract_source_cues_from_archive(gen_dir: Path) -> tuple[list[dict[str, Any]
         ja_text = str(rec.get("ja") or "").strip()
         if not ja_text:
             continue
-        start_s = float(rec.get("start", 0.0))
-        end_s = max(start_s + 0.05, float(rec.get("end", start_s + 0.05)))
+        try:
+            start_s = float(rec.get("start", 0.0))
+            end_raw = float(rec.get("end", start_s + 0.05))
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise AppError("CORRUPT_GENERATION", "归档字幕时间轴格式损坏。") from exc
+        if not (math.isfinite(start_s) and math.isfinite(end_raw)):
+            raise AppError("CORRUPT_GENERATION", "归档字幕时间轴包含无效数值。")
+        end_s = max(start_s + 0.05, end_raw)
         cues.append(
             {
                 "id": len(cues),
@@ -231,7 +238,7 @@ def extract_source_cues_from_archive(gen_dir: Path) -> tuple[list[dict[str, Any]
             }
         )
     if not cues:
-        raise AppError("EMPTY_ARCHIVE", "历史归档中没有可重新翻译的日文原文。")
+        raise AppError("EMPTY_ARCHIVE", "历史归档中没有可重新翻译的原文。")
     meta = archive.get("metadata") if isinstance(archive.get("metadata"), dict) else {}
     return (cues, dict(meta))
 
@@ -244,8 +251,12 @@ def _split_numbered_stem(base_path: Path) -> tuple[str, int, str]:
         stem, ext = base_path.stem, base_path.suffix or ".srt"
     if "." in stem:
         head, tail = stem.rsplit(".", 1)
-        if head and tail.isdigit():
-            return (head, int(tail), ext)
+        # Only treat canonical small positive counters (1..999 without leading zeros) as rename indices
+        # so year/resolution/part suffixes like `.2025`, `.1080`, `.01` are never incremented.
+        if head and tail.isascii() and tail.isdigit() and 1 <= len(tail) <= 3 and tail == str(int(tail)):
+            num = int(tail)
+            if 1 <= num <= 999:
+                return (head, num, ext)
     return (stem, 0, ext)
 
 
@@ -277,22 +288,6 @@ def _publish_exclusive_from_tmp(tmp_path: Path, dest: Path, raw_bytes: bytes) ->
             raise
 
 
-def _clear_windows_hidden_attr(path: Path) -> None:
-    """Clear Windows/SMB `FILE_ATTRIBUTE_HIDDEN` on exported user-facing files if set."""
-    if os.name != "nt":
-        return
-    try:
-        kernel32 = ctypes.windll.kernel32
-        attrs = int(kernel32.GetFileAttributesW(str(path)))
-        if attrs != 0xFFFFFFFF and (attrs & 0x2):
-            kernel32.SetFileAttributesW(str(path), attrs & ~0x2)
-    except Exception:
-        pass
-
-
-clear_windows_hidden_attr = _clear_windows_hidden_attr
-
-
 def _infer_archive_forbidden_dir(gen_dir: Path, forbidden_dir: Path | None) -> Path:
     if forbidden_dir is not None:
         return Path(forbidden_dir).expanduser().resolve()
@@ -307,7 +302,6 @@ def write_srt_with_policy(
     target_srt_path: Path,
     *,
     on_exists: str = "overwrite",
-    run_id: str = "",
     protected_norms: set[str] | None = None,
     reserved_output_norms: set[str] | None = None,
     forbidden_dir: Path | None = None,
@@ -334,7 +328,6 @@ def write_srt_with_policy(
             raise AppError(
                 "TARGET_EXISTS",
                 f"目标路径与受保护的输入字幕冲突，已跳过写入并保留内部归档：{dest.name}",
-                retryable=True,
             )
         strategy = "rename"
 
@@ -357,26 +350,25 @@ def write_srt_with_policy(
     try:
         if strategy == "overwrite":
             replace_atomically(tmp_export, dest)
-            _clear_windows_hidden_attr(dest)
+            clear_windows_hidden_attr(dest)
             return dest
 
         if strategy == "skip":
             try:
                 _publish_exclusive_from_tmp(tmp_export, dest, raw_bytes)
-                _clear_windows_hidden_attr(dest)
+                clear_windows_hidden_attr(dest)
                 return dest
             except FileExistsError as exc:
                 raise AppError(
                     "TARGET_EXISTS",
                     f"导出时检测到目标字幕已存在，按跳过策略保留原文件（结果已归档至 outputs/）：{dest.name}",
-                    retryable=True,
                 ) from exc
 
         # strategy == "rename": try target first (unless protected/reserved), then numbered siblings exclusively.
         if str(dest).lower() not in blocked_for_rename:
             try:
                 _publish_exclusive_from_tmp(tmp_export, dest, raw_bytes)
-                _clear_windows_hidden_attr(dest)
+                clear_windows_hidden_attr(dest)
                 return dest
             except FileExistsError:
                 pass
@@ -388,7 +380,7 @@ def write_srt_with_policy(
                 continue
             try:
                 _publish_exclusive_from_tmp(tmp_export, cand, raw_bytes)
-                _clear_windows_hidden_attr(cand)
+                clear_windows_hidden_attr(cand)
                 return cand
             except FileExistsError:
                 continue
@@ -489,7 +481,6 @@ def reexport_from_generation(
             srt_content.encode("utf-8"),
             target_srt_path,
             on_exists=on_exists,
-            run_id="reexport",
             protected_norms=protected_norms,
             reserved_output_norms=reserved_output_norms,
             forbidden_dir=eff_forbidden,
@@ -497,7 +488,7 @@ def reexport_from_generation(
     except AppError:
         raise
     except OSError as exc:
-        raise AppError("EXPORT_FAILED", f"无法写入目标字幕路径 {target_srt_path}：{exc}", retryable=True) from exc
+        raise AppError("EXPORT_FAILED", f"无法写入目标字幕路径 {target_srt_path}：{exc}") from exc
     return (actual_dest, exported_cues)
 
 
@@ -523,7 +514,6 @@ def export_verified_generation(
             staged_srt.read_bytes(),
             target_srt_path,
             on_exists=on_exists,
-            run_id="recover",
             protected_norms=protected_norms,
             reserved_output_norms=reserved_output_norms,
             forbidden_dir=_infer_archive_forbidden_dir(gen_dir, forbidden_dir),
@@ -531,7 +521,7 @@ def export_verified_generation(
     except AppError:
         raise
     except OSError as exc:
-        raise AppError("EXPORT_FAILED", f"无法写入目标字幕路径 {target_srt_path}：{exc}", retryable=True) from exc
+        raise AppError("EXPORT_FAILED", f"无法写入目标字幕路径 {target_srt_path}：{exc}") from exc
     return (actual_dest, int(manifest.get("cue_count") or 0))
 
 
@@ -641,25 +631,28 @@ def publish_job_outputs(
         raise
 
     export_err = ""
+    export_err_code = ""
     actual_exported = target_srt_path
     try:
         actual_exported = write_srt_with_policy(
             (final_gen_dir / srt_filename).read_bytes(),
             target_srt_path,
             on_exists=on_exists,
-            run_id=run_id,
             protected_norms=protected_norms,
             reserved_output_norms=reserved_output_norms,
             forbidden_dir=paths.outputs_dir,
         )
     except AppError as exc:
         export_err = exc.user_message
+        export_err_code = exc.code
     except OSError as exc:
         export_err = f"字幕生成已完成并归档至 outputs/，但导出到目标路径失败：{exc}"
+        export_err_code = "EXPORT_FAILED"
 
     return PublishedOutput(
         generation_dir=final_gen_dir,
         exported_srt_path=actual_exported,
         cue_count=exported_cues,
         export_error=export_err,
+        export_error_code=export_err_code,
     )

@@ -194,6 +194,18 @@ async function fetchFullJobsSnapshot() {
   }
 }
 
+function bindModalDismiss(modal, closeFn, closeButtons = []) {
+  for (const btn of closeButtons) {
+    if (btn) btn.addEventListener('click', closeFn);
+  }
+  modal.addEventListener('click', (ev) => {
+    if (ev.target === modal) closeFn();
+  });
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && !modal.hidden) closeFn();
+  });
+}
+
 function initConflictModal() {
   const modal = byId('conflict-modal');
   const btnClose = byId('btn-conflict-close');
@@ -240,14 +252,7 @@ function initConflictModal() {
   [optSkip, optRename, optOverwrite].forEach((el) => {
     el.addEventListener('change', syncConfirmButton);
   });
-  btnClose.addEventListener('click', () => finish(null));
-  btnCancel.addEventListener('click', () => finish(null));
-  modal.addEventListener('click', (ev) => {
-    if (ev.target === modal) finish(null);
-  });
-  document.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Escape' && !modal.hidden) finish(null);
-  });
+  bindModalDismiss(modal, () => finish(null), [btnClose, btnCancel]);
   btnConfirm.addEventListener('click', () => {
     if (btnConfirm.disabled) return;
     finish(selectedStrategy());
@@ -355,14 +360,7 @@ function initReexportModal(onRecovered = null) {
     }
   });
 
-  btnClose.addEventListener('click', close);
-  btnCancel.addEventListener('click', close);
-  modal.addEventListener('click', (ev) => {
-    if (ev.target === modal) close();
-  });
-  document.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Escape' && !modal.hidden) close();
-  });
+  bindModalDismiss(modal, close, [btnClose, btnCancel]);
 
   btnConfirm.addEventListener('click', async () => {
     if (!activeJob || busy) return;
@@ -527,7 +525,7 @@ function initMuxModal() {
     }
   });
 
-  btnClose.addEventListener('click', closeModal);
+  bindModalDismiss(modal, closeModal, [btnClose]);
   btnCancel.addEventListener('click', async () => {
     if (isActiveJobRunning(lastState)) {
       btnCancel.disabled = true;
@@ -547,12 +545,6 @@ function initMuxModal() {
       return;
     }
     closeModal();
-  });
-  modal.addEventListener('click', (ev) => {
-    if (ev.target === modal) closeModal();
-  });
-  document.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Escape' && !modal.hidden) closeModal();
   });
 
   btnConfirm.addEventListener('click', async () => {
@@ -693,6 +685,13 @@ function initFilePickerAndSubmit(settingsCtrl, conflictModal) {
       showToast(err.message, 'error');
     } finally {
       setPicking(false);
+    }
+  });
+
+  dropZone.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' || ev.key === ' ') {
+      ev.preventDefault();
+      dropZone.click();
     }
   });
 
@@ -1015,20 +1014,30 @@ function initUpdateModal() {
   const btnSidebarModelDismiss = byId('btn-sidebar-model-dismiss');
 
   async function triggerModelUpdateStart() {
+    btnModelStart.disabled = true;
+    btnSidebarModelUpdate.disabled = true;
     try {
       const { data } = await requestJson('/api/model-update/start', { method: 'POST' });
       renderModelUpdateStatus(data);
     } catch (err) {
       showToast(err.message, 'error');
+    } finally {
+      btnModelStart.disabled = false;
+      btnSidebarModelUpdate.disabled = false;
     }
   }
 
   async function triggerModelUpdateCancel() {
+    btnModelCancel.disabled = true;
+    btnSidebarModelCancel.disabled = true;
     try {
       const { data } = await requestJson('/api/model-update/cancel', { method: 'POST' });
       renderModelUpdateStatus(data);
     } catch (err) {
       showToast(err.message, 'error');
+    } finally {
+      btnModelCancel.disabled = false;
+      btnSidebarModelCancel.disabled = false;
     }
   }
 
@@ -1048,19 +1057,17 @@ function initUpdateModal() {
     }
   });
 
-  btnClose.addEventListener('click', () => {
-    modal.hidden = true;
-  });
-  modal.addEventListener('click', (ev) => {
-    if (ev.target === modal) modal.hidden = true;
-  });
+  bindModalDismiss(modal, () => { modal.hidden = true; }, [btnClose]);
 
   btnCheck.addEventListener('click', async () => {
+    btnCheck.disabled = true;
     try {
       const { data } = await requestJson('/api/update/check', { method: 'POST' });
       renderUpdateStatus(data);
     } catch (err) {
       showToast(err.message, 'error');
+    } finally {
+      btnCheck.disabled = false;
     }
   });
 
@@ -1071,25 +1078,32 @@ function initUpdateModal() {
   });
 
   btnStart.addEventListener('click', async () => {
+    btnStart.disabled = true;
     try {
       const { data } = await requestJson('/api/update/start', { method: 'POST' });
       renderUpdateStatus(data);
       appendLogLine('已开始下载新版本安装包...', 'info');
     } catch (err) {
       showToast(err.message, 'error');
+    } finally {
+      btnStart.disabled = false;
     }
   });
 
   btnCancel.addEventListener('click', async () => {
+    btnCancel.disabled = true;
     try {
       const { data } = await requestJson('/api/update/cancel', { method: 'POST' });
       renderUpdateStatus(data);
     } catch (err) {
       showToast(err.message, 'error');
+    } finally {
+      btnCancel.disabled = false;
     }
   });
 
   autoCheck.addEventListener('change', async () => {
+    autoCheck.disabled = true;
     try {
       const { data } = await requestJson('/api/update/auto-check', {
         method: 'POST',
@@ -1099,15 +1113,20 @@ function initUpdateModal() {
     } catch (err) {
       autoCheck.checked = !autoCheck.checked;
       showToast(err.message, 'error');
+    } finally {
+      autoCheck.disabled = false;
     }
   });
 
   btnModelCheck.addEventListener('click', async () => {
+    btnModelCheck.disabled = true;
     try {
       const { data } = await requestJson('/api/model-update/check', { method: 'POST' });
       renderModelUpdateStatus(data);
     } catch (err) {
       showToast(err.message, 'error');
+    } finally {
+      btnModelCheck.disabled = false;
     }
   });
 
@@ -1116,11 +1135,14 @@ function initUpdateModal() {
   btnSidebarModelUpdate.addEventListener('click', triggerModelUpdateStart);
   btnSidebarModelCancel.addEventListener('click', triggerModelUpdateCancel);
   btnSidebarModelDismiss.addEventListener('click', async () => {
+    btnSidebarModelDismiss.disabled = true;
     try {
       const { data } = await requestJson('/api/model-update/dismiss', { method: 'POST' });
       renderModelUpdateStatus(data);
     } catch (err) {
       showToast(err.message, 'error');
+    } finally {
+      btnSidebarModelDismiss.disabled = false;
     }
   });
 }
@@ -1490,15 +1512,7 @@ function createStorageController() {
     modal.hidden = true;
   }
 
-  btnClose.addEventListener('click', tryCloseModal);
-  modal.addEventListener('click', (ev) => {
-    if (ev.target === modal) tryCloseModal();
-  });
-  document.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Escape' && !modal.hidden) {
-      tryCloseModal();
-    }
-  });
+  bindModalDismiss(modal, tryCloseModal, [btnClose]);
 
   btnRefresh.addEventListener('click', () => {
     if (cleaning || loading) return;
@@ -1562,7 +1576,7 @@ async function bootstrapApp() {
   const storageCtrl = createStorageController();
   const conflictModal = initConflictModal();
   const reexportModal = initReexportModal(() => {
-    refreshJobs().catch(() => {});
+    fetchFullJobsSnapshot().catch(() => {});
   });
   const muxModal = initMuxModal();
 

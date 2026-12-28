@@ -12,23 +12,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 from core.errors import AppError, JobCancelledError, OutputConflictError
-from core.mux import (
-    VALID_MUX_MODES,
-    PreparedMuxTracks,
-    acquire_mux_slot,
-    check_mux_disk_space,
-    compute_mux_output_mkv_path,
-    prepare_mux_tracks_from_generation,
-    run_mkv_mux,
-    validate_mux_inputs,
-)
-
-logger = logging.getLogger(__name__)
 from core.events import AppEvent, EventBus
 from core.gpu import (
     DEFAULT_MIN_PHYSICAL_VRAM_MB,
     GpuCoordinator,
-    probe_gpus,
     resolve_gpu_backend_preference,
     supports_cuda13,
 )
@@ -41,6 +28,16 @@ from core.hub import (
 )
 from core.media import SUBTITLE_EXTENSIONS
 from core.model_updater import AsrModelUpdateManager
+from core.mux import (
+    VALID_MUX_MODES,
+    PreparedMuxTracks,
+    acquire_mux_slot,
+    check_mux_disk_space,
+    compute_mux_output_mkv_path,
+    prepare_mux_tracks_from_generation,
+    run_mkv_mux,
+    validate_mux_inputs,
+)
 from core.paths import WorkspaceInstanceLock, WorkspacePaths, default_paths
 from core.settings import SettingsManager
 from core.storage import (
@@ -66,6 +63,8 @@ from pipeline.publisher import (
 )
 from pipeline.runner import PipelineRunner
 
+logger = logging.getLogger(__name__)
+
 
 class WebRuntime:
     """Single cohesive runtime owned by `app.state.runtime` (no module-global state)."""
@@ -76,6 +75,8 @@ class WebRuntime:
         settings: SettingsManager | None = None,
         instance_lock: WorkspaceInstanceLock | None = None,
         on_restart_for_update: Callable[[], None] | None = None,
+        *,
+        start_worker: bool = True,
     ) -> None:
         self.paths = paths or default_paths()
         self.paths.ensure_runtime_dirs()
@@ -150,12 +151,29 @@ class WebRuntime:
             evict_asr_worker=self.runner.asr_worker.shutdown,
         )
 
-        self._worker_thread = threading.Thread(
-            target=self._dispatch_loop,
-            name="job-dispatcher",
-            daemon=True,
-        )
-        self._worker_thread.start()
+        self._worker_thread: threading.Thread | None = None
+        if start_worker:
+            self._worker_thread = threading.Thread(
+                target=self._dispatch_loop,
+                name="job-dispatcher",
+                daemon=True,
+            )
+            self._worker_thread.start()
+
+    def save_settings_guarded(self, updates: dict[str, Any]) -> Any:
+        """Persist settings while serializing against active storage cleanup / workspace maintenance."""
+        with self._mutation_lock:
+            if self._storage_cleaning:
+                raise AppError("STORAGE_CLEANUP_IN_PROGRESS", "正在清理存储空间，请等待完成后再修改设置。")
+        gate_holder = self.instance_lock if self.instance_lock is not None else WorkspaceInstanceLock(self.paths)
+        try:
+            with gate_holder.gate_lock(timeout_s=1.0):
+                with self._mutation_lock:
+                    if self._storage_cleaning:
+                        raise AppError("STORAGE_CLEANUP_IN_PROGRESS", "正在清理存储空间，请等待完成后再修改设置。")
+                return self.settings.save(updates)
+        except RuntimeError as exc:
+            raise AppError("STORAGE_CLEANUP_IN_PROGRESS", str(exc)) from exc
 
     def start_background_tasks(self) -> None:
         snap = self.settings.current()
@@ -194,7 +212,8 @@ class WebRuntime:
             mux_t = self._mux_thread
         if mux_ev is not None:
             mux_ev.set()
-        self._worker_thread.join(timeout=4.0)
+        if self._worker_thread is not None and self._worker_thread.is_alive():
+            self._worker_thread.join(timeout=4.0)
         if mux_t is not None and mux_t.is_alive():
             mux_t.join(timeout=4.0)
         storage_t = self._storage_thread
@@ -631,6 +650,10 @@ class WebRuntime:
         published_seq: int | None = None
         handed_off = False
         try:
+            if self.updater.is_updating():
+                raise AppError("UPDATE_IN_PROGRESS", "正在下载或准备版本升级，暂时无法封装 MKV。")
+            if self.model_updater.is_updating():
+                raise AppError("MODEL_UPDATE_IN_PROGRESS", "正在更新语音识别模型，请等待完成后再封装 MKV。")
             # Fast-fail if another process (e.g. CLI `jobs mux`) currently holds the cross-process mux slot.
             with acquire_mux_slot(self.paths, timeout_s=0.05):
                 pass
@@ -785,7 +808,7 @@ class WebRuntime:
                         f"[{src_video.name}] MKV 软字幕封装完成 -> {res.output_path}"
                         f"（{' + '.join(res.track_labels)}，耗时 {res.duration_s:.1f}s）{extra_skip}"
                     ),
-                    level="stage-done",
+                    level="info",
                 )
             )
         except JobCancelledError:
@@ -1285,7 +1308,7 @@ class WebRuntime:
             "warning": "",
         }
         if include_cuda_probe:
-            gpus = probed_gpus if probed_gpus else probe_gpus(snap)
+            gpus = probed_gpus
             min_asr = int(snap.get("GPU_MIN_PHYSICAL_VRAM_MB", DEFAULT_MIN_PHYSICAL_VRAM_MB))
             if not gpus:
                 if pref == "cuda":

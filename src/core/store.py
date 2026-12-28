@@ -278,7 +278,13 @@ class NewJobRequest:
 class JobStore:
     """SQLite WAL job queue with monotonic epoch/revision and delete tombstones."""
 
-    def __init__(self, db_path: Path, *, recover_interrupted: bool = True) -> None:
+    def __init__(
+        self,
+        db_path: Path,
+        *,
+        recover_interrupted: bool = True,
+        advance_epoch: bool = True,
+    ) -> None:
         self.db_path = Path(db_path).resolve()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
@@ -289,7 +295,7 @@ class JobStore:
         )
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
-        self._epoch = self._advance_epoch()
+        self._epoch = self._advance_epoch() if advance_epoch else self._read_epoch()
         if recover_interrupted:
             self._recover_interrupted_jobs()
 
@@ -388,6 +394,11 @@ class JobStore:
                         [(idx, str(r["job_id"])) for idx, r in enumerate(existing, start=1)],
                     )
 
+    def _read_epoch(self) -> int:
+        with self._lock:
+            row = self._conn.execute("SELECT int_val FROM meta WHERE key = 'epoch'").fetchone()
+            return int(row["int_val"]) if row is not None else 0
+
     def _advance_epoch(self) -> int:
         with self._tx():
             row = self._conn.execute("SELECT int_val FROM meta WHERE key = 'epoch'").fetchone()
@@ -476,7 +487,7 @@ class JobStore:
         *,
         paused: bool | None = False,
     ) -> tuple[list[str], list[str], int]:
-        """Atomically submit video jobs; raises ``OutputConflictError`` on conflicting output SRT."""
+        """Atomically submit media, SRT, or retranslate jobs; raises ``OutputConflictError`` on conflicting output SRT."""
         if not requests:
             return ([], [], self.current_revision())
 
@@ -587,18 +598,19 @@ class JobStore:
                 f"CASE WHEN status IN {_REORDERABLE_SQL} THEN rowid ELSE 0 END ASC, "
                 "updated_at DESC, rowid DESC"
             ).fetchall()
-            return ([self._row_to_dict(r) for r in rows], self._epoch, rev)
+        # Perform archive manifest peeks outside `self._lock` so worker progress writes never stall on disk I/O.
+        return ([self._row_to_dict(r) for r in rows], self._epoch, rev)
 
     def get_job(self, job_id: str) -> tuple[dict[str, Any] | None, bool, int, int]:
         with self._lock:
             rev = self.current_revision()
-            job = self._fetch_job_dict(job_id)
-            if job is not None:
-                return (job, False, self._epoch, rev)
-            tomb = self._conn.execute(
-                "SELECT 1 FROM tombstones WHERE job_id = ?", (job_id,)
-            ).fetchone()
-            return (None, tomb is not None, self._epoch, rev)
+            row = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            if row is None:
+                tomb = self._conn.execute(
+                    "SELECT 1 FROM tombstones WHERE job_id = ?", (job_id,)
+                ).fetchone()
+                return (None, tomb is not None, self._epoch, rev)
+        return (self._row_to_dict(row), False, self._epoch, rev)
 
     def has_active_jobs(self) -> bool:
         with self._lock:
@@ -898,7 +910,7 @@ class JobStore:
             return rev
 
     def request_cancel(self, job_id: str) -> tuple[str, dict[str, Any] | None]:
-        """Mark queued job cancelled immediately or active running job as cancelling."""
+        """Mark queued or paused job cancelled immediately, or active running job as cancelling."""
         with self._tx():
             row = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
             if row is None:
@@ -1185,7 +1197,7 @@ class JobStore:
             if row is None:
                 return (False, self.current_revision())
             if row["status"] in ACTIVE_STATUSES:
-                raise ValueError("任务正在运行或停止中，请等待停止完成后再删除")
+                raise ValueError("任务尚未结束（排队、暂停或运行中），请取消或等待完成后再删除")
             rev = self._bump_revision_in_tx()
             self._tombstone_ids([job_id], rev, time.time())
             return (True, rev)

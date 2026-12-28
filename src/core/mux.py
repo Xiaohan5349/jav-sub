@@ -25,14 +25,21 @@ from filelock import FileLock, Timeout
 
 from core.errors import AppError, JobCancelledError
 from core.gpu import terminate_process_tree
-from core.media import AUDIO_EXTENSIONS, SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS, find_media_tool
+from core.media import (
+    AUDIO_EXTENSIONS,
+    SUBTITLE_EXTENSIONS,
+    VIDEO_EXTENSIONS,
+    find_media_tool,
+    run_cancellable_command,
+)
 from core.paths import (
     WorkspacePaths,
+    clear_windows_hidden_attr,
     default_paths,
     no_window_kwargs as _no_window_kwargs,
     replace_atomically,
 )
-from pipeline.publisher import clear_windows_hidden_attr, render_srt_from_generation
+from pipeline.publisher import render_srt_from_generation
 
 logger = logging.getLogger(__name__)
 
@@ -148,8 +155,6 @@ class PreparedMuxTracks:
     stage_dir: Path
     mode: str
     tracks: tuple[MuxSubtitleTrack, ...]
-    target_lang: str
-    source_lang: str
 
 
 @dataclass(frozen=True)
@@ -347,12 +352,15 @@ def prepare_mux_tracks_from_generation(
         stage_dir=stage_dir,
         mode=mode,
         tracks=tuple(tracks),
-        target_lang=eff_target_lang,
-        source_lang=eff_source_lang,
     )
 
 
-def probe_mux_streams(video_path: Path, paths: WorkspacePaths | None = None) -> SourceStreamSummary:
+def probe_mux_streams(
+    video_path: Path,
+    paths: WorkspacePaths | None = None,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> SourceStreamSummary:
     """Inspect source video streams via `ffprobe` for lossless MKV stream mapping."""
     ffprobe = find_media_tool("ffprobe", paths)
     cmd = [
@@ -366,15 +374,9 @@ def probe_mux_streams(video_path: Path, paths: WorkspacePaths | None = None) -> 
         str(video_path),
     ]
     try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=30,
-            **_no_window_kwargs(),
-        )
+        proc = run_cancellable_command(cmd, cancel_event=cancel_event, timeout_s=30.0)
+    except JobCancelledError:
+        raise
     except (OSError, subprocess.SubprocessError) as exc:
         raise AppError("FFPROBE_FAILED", f"无法分析源视频流结构：{exc}") from exc
     if proc.returncode != 0:
@@ -559,7 +561,7 @@ def _commit_mux_file(
         return base
 
     # Default `rename`: atomic non-overwriting commit so concurrent writers never clobber an existing file.
-    for counter in range(0, 10000):
+    for counter in range(10000):
         candidate = _next_mkv_candidate(base, counter)
         if str(candidate.resolve()).lower() == src_norm:
             continue
@@ -605,7 +607,7 @@ def run_mkv_mux(
         if cancel_event is not None and cancel_event.is_set():
             raise JobCancelledError("封装任务已取消")
 
-        summary = probe_mux_streams(src_video, ws)
+        summary = probe_mux_streams(src_video, ws, cancel_event=cancel_event)
         ffmpeg_exe = find_media_tool("ffmpeg", ws)
 
         # Keep temp file without leading dot so NAS/Samba shares never mark it Hidden.
@@ -671,6 +673,9 @@ def run_mkv_mux(
                     except Exception:
                         pass
                 time.sleep(0.15)
+        except BaseException:
+            terminate_process_tree(proc, timeout_s=5.0)
+            raise
         finally:
             t_out.join(timeout=2.0)
             t_err.join(timeout=2.0)

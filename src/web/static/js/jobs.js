@@ -247,7 +247,7 @@ let activeJobMenuEl = null;
 let activeJobMenuAnchor = null;
 let jobMenuListenersBound = false;
 
-export function closeJobMoreMenu() {
+function closeJobMoreMenu() {
   if (activeJobMenuEl) {
     activeJobMenuEl.remove();
     activeJobMenuEl = null;
@@ -345,17 +345,6 @@ function openJobMoreMenu(anchorBtn, job, handlers = {}) {
   const runRetranslate = async (mode = '') => {
     if (typeof handlers.onRetranslate === 'function') {
       await handlers.onRetranslate(job, mode);
-      return;
-    }
-    try {
-      await requestJson(`/api/jobs/${encodeURIComponent(job.id)}/retranslate`, {
-        method: 'POST',
-        body: { mode },
-      });
-      showToast('已加入重新翻译队列（跳过语音识别）', 'ok');
-      if (handlers.onRefreshNeeded) handlers.onRefreshNeeded();
-    } catch (err) {
-      showToast(err.message, 'error');
     }
   };
 

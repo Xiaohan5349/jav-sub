@@ -21,7 +21,7 @@ from urllib.parse import quote
 
 import httpx
 
-from core.errors import AppError, FatalCudaError, JobCancelledError, format_exit_code
+from core.errors import AppError, FatalCudaError, JobCancelledError, format_exit_code, redact_sensitive_text
 from core.events import AppEvent, EventBus
 from core.gpu import (
     DEFAULT_MIN_PHYSICAL_VRAM_MB,
@@ -31,15 +31,13 @@ from core.gpu import (
     resolve_gpu_backend_preference,
     select_ggml_discrete_devices,
     supports_cuda13,
-    vulkan_device_rank,
 )
 from core.paths import (
     WorkspacePaths,
-    has_reparse_point_between,
-    is_reparse_point,
     no_window_kwargs as _no_window_kwargs,
     read_app_version,
     replace_atomically,
+    sha256_file,
     write_json_atomic,
 )
 from core.settings import ConfigSnapshot
@@ -52,13 +50,8 @@ PINNED_LLAMACPP_ABI_TAG = "b12977"
 REQUIRED_BASE_GGML_DLLS = ("ggml.dll", "ggml-base.dll", "llama.dll")
 REQUIRED_CUDA_BACKEND_DLL = "ggml-cuda.dll"
 REQUIRED_VULKAN_DLL = "ggml-vulkan.dll"
-REQUIRED_GGML_DLLS = ("ggml.dll", "ggml-base.dll", "ggml-cuda.dll", "llama.dll")
 REQUIRED_CUDA_DLL = "cublas64_13.dll"
 GGML_PROBE_JSON_PREFIX = "JAV_SUB_GGML_DEVICES_JSON:"
-_LIST_DEVICE_RE = re.compile(
-    r"^\s*((?:CUDA|Vulkan)\d+)\s*:\s*(.+?)\s*\((\d+)\s*MiB,\s*(\d+)\s*MiB\s+free\)",
-    re.IGNORECASE,
-)
 _CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$", re.IGNORECASE)
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$", re.IGNORECASE)
@@ -80,7 +73,6 @@ class PinnedRuntimeSpec:
     cudart_sha256: str
     backend: str = "cuda"
     display_name: str = "CUDA"
-    required_backend_dll: str = REQUIRED_CUDA_BACKEND_DLL
     size_hint: str = "~630 MB"
     server_args: tuple[str, ...] = ()
 
@@ -102,7 +94,6 @@ PINNED_CUDA13_RUNTIME = PinnedRuntimeSpec(
     cudart_sha256="c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba",
     backend="cuda",
     display_name="CUDA",
-    required_backend_dll=REQUIRED_CUDA_BACKEND_DLL,
     size_hint="~630 MB",
     server_args=(),
 )
@@ -121,7 +112,6 @@ PINNED_VULKAN_RUNTIME = PinnedRuntimeSpec(
     cudart_sha256="",
     backend="vulkan",
     display_name="Vulkan",
-    required_backend_dll=REQUIRED_VULKAN_DLL,
     size_hint="~37 MB",
     server_args=("-fa", "on", "-sm", "none"),
 )
@@ -154,15 +144,13 @@ def is_rate_limit_response(resp: httpx.Response) -> bool:
 
 
 def format_network_error(exc: Exception, *, action: str) -> tuple[str, str]:
-    """Map low-level httpx/update errors to `(friendly_message, raw_detail)`."""
-    raw = f"{type(exc).__name__}: {exc}".strip()
+    """Map low-level httpx/update errors to `(friendly_message, redacted_detail)`."""
+    raw = redact_sensitive_text(f"{type(exc).__name__}: {exc}".strip())
     if isinstance(exc, AppError):
         cause = exc.__cause__
         if isinstance(cause, httpx.HTTPError):
             return format_network_error(cause, action=action)
-        return (f"{action}失败：{exc.user_message}", raw)
-    if isinstance(exc, FatalCudaError):
-        return (f"{action}失败：{exc}", raw)
+        return (f"{action}失败：{redact_sensitive_text(exc.user_message)}", raw)
     if isinstance(exc, httpx.HTTPStatusError):
         code = exc.response.status_code
         if is_rate_limit_response(exc.response):
@@ -181,7 +169,7 @@ def format_network_error(exc: Exception, *, action: str) -> tuple[str, str]:
     if isinstance(exc, (httpx.ConnectError, httpx.NetworkError)):
         return (f"{action}失败：网络连接失败，请检查网络或代理设置后重试", raw)
     if isinstance(exc, ValueError):
-        return (f"{action}失败：{exc}", raw)
+        return (f"{action}失败：{redact_sensitive_text(str(exc))}", raw)
     return (f"{action}失败：请稍后重试，可展开详细信息排查", raw)
 
 
@@ -191,13 +179,17 @@ def build_sync_http_client(
     timeout_s: float = 60.0,
     follow_redirects: bool = True,
     proxy_override: str | None = None,
+    extra_headers: dict[str, str] | None = None,
 ) -> httpx.Client:
     proxy = (proxy_override if proxy_override is not None else snapshot.proxy_url) or None
+    headers = {"User-Agent": USER_AGENT}
+    if extra_headers:
+        headers.update(extra_headers)
     return httpx.Client(
         proxy=proxy,
         timeout=httpx.Timeout(timeout_s, connect=min(20.0, timeout_s)),
         follow_redirects=follow_redirects,
-        headers={"User-Agent": USER_AGENT},
+        headers=headers,
         trust_env=False,
     )
 
@@ -260,31 +252,6 @@ def _find_local_gguf(
     return None
 
 
-# Exact official HuggingFace model repositories shipped by jav-sub across releases.
-# Single source of truth shared between Hub cleanup and flat-dir cleanup.
-OFFICIAL_RETIRED_HF_REPOS: frozenset[str] = frozenset(
-    {
-        "jaykwok/qwen3-asr-1.7b-ja-anime-galgame-hf",
-        "jaykwok/qwen3-asr-0.6b-ja-anime-galgame-hf",
-        "tencent/hy-mt1.5-7b-gguf",
-        "tencent/hy-mt1.5-1.8b-gguf",
-        "tencent/hy-mt2-7b-gguf",
-    }
-)
-OFFICIAL_ACTIVE_HF_REPOS: frozenset[str] = frozenset(
-    {
-        "jaykwok/moss-transcribe-diarize-ja-nsfw-gguf",
-        "tencent/hy-mt3-7b-gguf",
-    }
-)
-OFFICIAL_MANAGED_HF_REPOS: frozenset[str] = OFFICIAL_RETIRED_HF_REPOS | OFFICIAL_ACTIVE_HF_REPOS
-
-
-def is_known_managed_hf_repo(repo_id: str) -> bool:
-    cleaned = str(repo_id or "").strip().strip("/").lower()
-    return cleaned in OFFICIAL_MANAGED_HF_REPOS
-
-
 def find_local_gguf_safe(
     paths: WorkspacePaths,
     repo_id: str,
@@ -299,566 +266,6 @@ def find_local_gguf_safe(
         return (None, False)
     except OSError:
         return (None, False)
-
-
-def _format_hf_repo_label(repo_id: str, commit_hash: str) -> str:
-    low = repo_id.lower()
-    short_rev = commit_hash[:7] if commit_hash else ""
-    if "qwen3-asr" in low:
-        base = f"Qwen3-ASR 旧版模型 ({repo_id.split('/')[-1]})"
-    elif "moss-transcribe-diarize" in low:
-        base = "MOSS 语音模型历史缓存 (Hub)"
-    elif "hy-mt1.5" in low or "hy-mt2" in low:
-        base = f"Hy-MT 旧版翻译模型 ({repo_id.split('/')[-1]})"
-    elif "hy-mt3" in low:
-        base = "Hy-MT3 历史版本缓存 (Hub)"
-    else:
-        base = f"旧版模型缓存 ({repo_id})"
-    return f"{base} [{short_rev}]" if short_rev else base
-
-
-@dataclass(frozen=True)
-class HubObsoleteRevision:
-    item_id: str
-    repo_id: str
-    commit_hash: str
-    repo_path: Path
-    label: str
-    size_bytes: int
-    file_count: int
-    filename: str = ""
-    file_path: Path | None = None
-    blob_path: Path | None = None
-
-
-def _normalize_protected_set(paths_set: set[Path]) -> set[str]:
-    out: set[str] = set()
-    for p in paths_set:
-        try:
-            out.add(str(p).lower())
-            out.add(str(p.resolve()).lower())
-        except OSError:
-            out.add(str(p).lower())
-    return out
-
-
-def _scan_dir_lstat_bytes_files(root: Path) -> tuple[int, int]:
-    if not root.exists() or is_reparse_point(root):
-        return (0, 0)
-    total_b = 0
-    total_c = 0
-    stack = [root]
-    while stack:
-        cur = stack.pop()
-        try:
-            with os.scandir(cur) as it:
-                for entry in it:
-                    ep = Path(entry.path)
-                    if is_reparse_point(ep):
-                        continue
-                    try:
-                        if entry.is_dir(follow_symlinks=False):
-                            stack.append(ep)
-                        elif entry.is_file(follow_symlinks=False):
-                            total_b += int(entry.stat(follow_symlinks=False).st_size)
-                            total_c += 1
-                    except OSError:
-                        continue
-        except OSError:
-            continue
-    return (total_b, total_c)
-
-
-_STANDARD_HF_REPO_TOP_ENTRIES = frozenset({"blobs", "refs", "snapshots", ".no_exist"})
-_HF_ALLOWED_SNAPSHOT_EXTS = frozenset(
-    {
-        ".gguf",
-        ".safetensors",
-        ".bin",
-        ".pt",
-        ".pth",
-        ".onnx",
-        ".msgpack",
-        ".h5",
-        ".pb",
-        ".json",
-        ".jsonl",
-        ".txt",
-        ".md",
-        ".model",
-        ".tiktoken",
-        ".spm",
-        ".vocab",
-        ".yaml",
-        ".yml",
-        ".jinja",
-        ".py",
-        ".gitattributes",
-        ".gitignore",
-        ".lock",
-        ".metadata",
-        ".incomplete",
-    }
-)
-_HF_ALLOWED_SNAPSHOT_NAMES = frozenset({"license", "notice", "readme", ".gitattributes", ".gitignore"})
-_SHARDED_GGUF_RE = re.compile(r"^(.+)-\d{5}-of-\d{5}\.gguf$", re.IGNORECASE)
-
-
-def _is_allowed_hf_snapshot_file(path: Path) -> bool:
-    name_l = path.name.lower()
-    if name_l in _HF_ALLOWED_SNAPSHOT_NAMES:
-        return True
-    return path.suffix.lower() in _HF_ALLOWED_SNAPSHOT_EXTS
-
-
-def _hf_snapshot_has_only_model_files(snapshot_dir: Path) -> bool:
-    """Verify every file inside a snapshot directory is a standard HF model/metadata file (no user `.srt`, media, etc.)."""
-    if not snapshot_dir.is_dir() or is_reparse_point(snapshot_dir):
-        return False
-    stack = [snapshot_dir]
-    while stack:
-        cur = stack.pop()
-        try:
-            with os.scandir(cur) as it:
-                for entry in it:
-                    ep = Path(entry.path)
-                    if entry.is_dir(follow_symlinks=False):
-                        if is_reparse_point(ep):
-                            return False
-                        stack.append(ep)
-                    elif entry.is_file(follow_symlinks=False) or ep.is_symlink():
-                        if not _is_allowed_hf_snapshot_file(ep):
-                            return False
-                    else:
-                        return False
-        except OSError:
-            return False
-    return True
-
-
-_BLOB_ALLOWED_EXTS = frozenset({"", ".incomplete", ".lock", ".metadata"})
-
-
-def _hf_aux_dir_is_clean(aux_dir: Path, *, kind: str) -> bool:
-    """Reject stranger files (e.g. `.srt` or non-empty user files) placed under `blobs/`, `refs/`, or `.no_exist/`."""
-    stack = [aux_dir]
-    while stack:
-        cur = stack.pop()
-        try:
-            with os.scandir(cur) as it:
-                for entry in it:
-                    ep = Path(entry.path)
-                    if is_reparse_point(ep):
-                        return False
-                    if entry.is_dir(follow_symlinks=False):
-                        if kind == "blobs":
-                            return False
-                        stack.append(ep)
-                    elif entry.is_file(follow_symlinks=False):
-                        if kind == "blobs" and ep.suffix.lower() not in _BLOB_ALLOWED_EXTS:
-                            return False
-                        if kind == "refs" and ep.suffix != "":
-                            return False
-                        if kind == ".no_exist":
-                            try:
-                                if entry.stat(follow_symlinks=False).st_size > 0:
-                                    return False
-                            except OSError:
-                                return False
-                            if not _is_allowed_hf_snapshot_file(ep):
-                                return False
-                    else:
-                        return False
-        except OSError:
-            return False
-    return True
-
-
-def _hf_repo_has_only_standard_entries(repo_root: Path) -> bool:
-    """Ensure no unknown user files/folders sit inside an HF cache repo root before deleting the whole repo."""
-    if not repo_root.is_dir() or is_reparse_point(repo_root):
-        return False
-    try:
-        with os.scandir(repo_root) as it:
-            for entry in it:
-                if entry.name not in _STANDARD_HF_REPO_TOP_ENTRIES:
-                    return False
-                ep = Path(entry.path)
-                if is_reparse_point(ep):
-                    return False
-                if entry.name in ("blobs", "refs", ".no_exist"):
-                    if not entry.is_dir(follow_symlinks=False) or not _hf_aux_dir_is_clean(ep, kind=entry.name):
-                        return False
-    except OSError:
-        return False
-    return True
-
-
-def _strategy_paths_are_safe(
-    strategy: object,
-    *,
-    hub_root: Path,
-    repo_root: Path,
-    protected_norm: set[str],
-) -> bool:
-    repos_to_delete = list(getattr(strategy, "repos", ()))
-    for rpath in repos_to_delete:
-        rp = Path(rpath)
-        if not _hf_repo_has_only_standard_entries(rp):
-            return False
-        snaps_dir = rp / "snapshots"
-        if snaps_dir.is_dir():
-            try:
-                for entry in os.scandir(snaps_dir):
-                    ep = Path(entry.path)
-                    if not entry.is_dir(follow_symlinks=False) or not _hf_snapshot_has_only_model_files(ep):
-                        return False
-            except OSError:
-                return False
-    for spath in getattr(strategy, "snapshots", ()):
-        sp = Path(spath)
-        if sp.is_dir() and not _hf_snapshot_has_only_model_files(sp):
-            return False
-    candidates: list[Path] = []
-    for attr in ("repos", "snapshots", "blobs", "refs"):
-        candidates.extend(list(getattr(strategy, attr, ())))
-    if not candidates:
-        return False
-    for target in candidates:
-        tpath = Path(target)
-        # Never follow/delete a directory junction escaping outside repo_root/hub_root.
-        if tpath.is_dir() and is_reparse_point(tpath):
-            return False
-        try:
-            resolved = tpath.resolve() if not tpath.is_symlink() else tpath.parent.resolve() / tpath.name
-            if not resolved.is_relative_to(hub_root) or not resolved.is_relative_to(repo_root):
-                return False
-        except OSError:
-            return False
-        low = str(tpath).lower()
-        low_res = str(resolved).lower()
-        if low in protected_norm or low_res in protected_norm:
-            return False
-        # Guard against deleting a repo/snapshot dir that contains a protected file.
-        if tpath.is_dir():
-            prefix = low_res.rstrip("\\/") + os.sep
-            if any(p.startswith(prefix) for p in protected_norm):
-                return False
-    return True
-
-
-def scan_hub_obsolete_revisions(
-    hub_dir: Path,
-    *,
-    workspace_root: Path,
-    protected_files: set[Path],
-    protected_repo_ids: set[str],
-) -> tuple[list[HubObsoleteRevision], bool]:
-    """Identify unconfigured HF Hub revisions and unused GGUF files inside `models/hub/` based on active config."""
-    if not hub_dir.is_dir() or has_reparse_point_between(hub_dir, workspace_root=workspace_root):
-        return ([], True)
-    hub_root = hub_dir.resolve()
-    protected_norm = _normalize_protected_set(protected_files)
-    protected_repos_low = {str(r).strip().lower() for r in protected_repo_ids if str(r).strip()}
-
-    try:
-        from huggingface_hub import scan_cache_dir
-        from huggingface_hub.errors import CacheNotFound
-
-        try:
-            info = scan_cache_dir(cache_dir=str(hub_root))
-        except CacheNotFound:
-            return ([], True)
-    except Exception as exc:
-        logger.warning("扫描 HuggingFace 模型缓存失败，已跳过 Hub 旧模型识别：%s", exc)
-        return ([], False)
-
-    items: list[HubObsoleteRevision] = []
-    for repo in sorted(info.repos, key=lambda r: r.repo_id.lower()):
-        if repo.repo_type != "model":
-            continue
-        repo_path = Path(repo.repo_path)
-        if is_reparse_point(repo_path):
-            continue
-        try:
-            repo_root = repo_path.resolve()
-            if not repo_root.is_relative_to(hub_root):
-                continue
-        except OSError:
-            continue
-        if not _hf_repo_has_only_standard_entries(repo_root):
-            continue
-
-        revisions = sorted(repo.revisions, key=lambda r: r.commit_hash)
-        rev_has_protected: dict[str, bool] = {}
-        blob_ref_counts: dict[str, int] = {}
-        for rev in revisions:
-            hit = False
-            snap_low = str(Path(rev.snapshot_path)).lower()
-            if snap_low in protected_norm:
-                hit = True
-            for f in rev.files:
-                blob_low = str(Path(f.blob_path)).lower()
-                blob_ref_counts[blob_low] = blob_ref_counts.get(blob_low, 0) + 1
-                if not hit:
-                    for fp in (Path(f.file_path), Path(f.blob_path)):
-                        if str(fp).lower() in protected_norm:
-                            hit = True
-                            break
-                        try:
-                            if str(fp.resolve()).lower() in protected_norm:
-                                hit = True
-                                break
-                        except OSError:
-                            pass
-            rev_has_protected[rev.commit_hash] = hit
-
-        is_protected_repo = repo.repo_id.lower() in protected_repos_low
-        any_file_protected = any(rev_has_protected.values())
-
-        for rev in revisions:
-            if rev_has_protected.get(rev.commit_hash):
-                # Inside an active revision, list other unconfigured `.gguf` weights (e.g. old quant) for opt-in cleanup,
-                # while keeping sibling shards of any protected sharded GGUF (`*-00001-of-00002.gguf`) intact.
-                snap_root = Path(rev.snapshot_path)
-                protected_shard_groups: set[tuple[str, str]] = set()
-                for f in rev.files:
-                    m_shard = _SHARDED_GGUF_RE.match(str(f.file_name))
-                    if m_shard is None:
-                        continue
-                    fp_c = Path(f.file_path)
-                    bp_c = Path(f.blob_path)
-                    hit_prot = False
-                    for cand in (fp_c, bp_c):
-                        if str(cand).lower() in protected_norm:
-                            hit_prot = True
-                            break
-                        try:
-                            if str(cand.resolve()).lower() in protected_norm:
-                                hit_prot = True
-                                break
-                        except OSError:
-                            hit_prot = True
-                            break
-                    if hit_prot:
-                        protected_shard_groups.add((fp_c.parent.as_posix().lower(), m_shard.group(1).lower()))
-
-                for f in sorted(rev.files, key=lambda item: item.file_name.lower()):
-                    if not str(f.file_name).lower().endswith(".gguf"):
-                        continue
-                    fp = Path(f.file_path)
-                    bp = Path(f.blob_path)
-                    if is_reparse_point(fp) and fp.is_dir():
-                        continue
-                    m_shard = _SHARDED_GGUF_RE.match(str(f.file_name))
-                    if (
-                        m_shard is not None
-                        and (fp.parent.as_posix().lower(), m_shard.group(1).lower()) in protected_shard_groups
-                    ):
-                        continue
-                    is_prot = False
-                    for cand in (fp, bp):
-                        if str(cand).lower() in protected_norm:
-                            is_prot = True
-                            break
-                        try:
-                            if str(cand.resolve()).lower() in protected_norm:
-                                is_prot = True
-                                break
-                        except OSError:
-                            is_prot = True
-                            break
-                    if is_prot:
-                        continue
-                    try:
-                        fp_res = fp.resolve() if not fp.is_symlink() else fp.parent.resolve() / fp.name
-                        bp_res = bp.resolve()
-                        if not fp_res.is_relative_to(repo_root) or not bp_res.is_relative_to(repo_root):
-                            continue
-                        rel_name = fp.relative_to(snap_root).as_posix()
-                    except (OSError, ValueError):
-                        continue
-                    if not rel_name or ".." in rel_name or "\\" in rel_name:
-                        continue
-                    blob_low = str(bp).lower()
-                    if blob_ref_counts.get(blob_low, 0) > 1:
-                        continue
-                    try:
-                        sz = int(os.lstat(bp if bp.exists() else fp).st_size)
-                    except OSError:
-                        sz = int(getattr(f, "size_on_disk", 0) or 0)
-                    if sz <= 0:
-                        continue
-                    items.append(
-                        HubObsoleteRevision(
-                            item_id=f"hub-file:{repo.repo_id}:{rev.commit_hash}:{rel_name}",
-                            repo_id=repo.repo_id,
-                            commit_hash=rev.commit_hash,
-                            repo_path=repo_root,
-                            label=f"未使用的权重文件 ({repo.repo_id} / {rel_name})",
-                            size_bytes=sz,
-                            file_count=1,
-                            filename=rel_name,
-                            file_path=fp,
-                            blob_path=bp,
-                        )
-                    )
-                continue
-            # Fail-closed for configured active repos when no specific file was resolved to a revision.
-            if is_protected_repo and not any_file_protected:
-                continue
-            try:
-                strategy = info.delete_revisions(rev.commit_hash)
-            except Exception:
-                continue
-            if not _strategy_paths_are_safe(
-                strategy,
-                hub_root=hub_root,
-                repo_root=repo_root,
-                protected_norm=protected_norm,
-            ):
-                continue
-            freed = int(getattr(strategy, "expected_freed_size", 0) or 0)
-            fcount = len(rev.files)
-            if freed <= 0 and fcount <= 0:
-                continue
-            items.append(
-                HubObsoleteRevision(
-                    item_id=f"hub:{repo.repo_id}:{rev.commit_hash}",
-                    repo_id=repo.repo_id,
-                    commit_hash=rev.commit_hash,
-                    repo_path=repo_root,
-                    label=_format_hf_repo_label(repo.repo_id, rev.commit_hash),
-                    size_bytes=freed,
-                    file_count=fcount,
-                )
-            )
-    return (items, True)
-
-
-def delete_hub_obsolete_files(
-    hub_dir: Path,
-    *,
-    workspace_root: Path,
-    target_item_ids: list[str],
-    protected_files: set[Path],
-    protected_repo_ids: set[str],
-) -> tuple[int, int, int]:
-    """Re-verify and remove unused individual GGUF files inside active HF Hub revisions."""
-    if not target_item_ids or not hub_dir.is_dir() or has_reparse_point_between(hub_dir, workspace_root=workspace_root):
-        return (0, 0, len(target_item_ids))
-    valid_items, ok = scan_hub_obsolete_revisions(
-        hub_dir,
-        workspace_root=workspace_root,
-        protected_files=protected_files,
-        protected_repo_ids=protected_repo_ids,
-    )
-    if not ok:
-        return (0, 0, len(target_item_ids))
-    valid_by_id = {it.item_id: it for it in valid_items if it.filename}
-    freed_total = 0
-    deleted_files = 0
-    skipped = 0
-
-    for item_id in target_item_ids:
-        hit = valid_by_id.get(item_id)
-        if hit is None or hit.file_path is None:
-            skipped += 1
-            continue
-        fp = hit.file_path
-        bp = hit.blob_path
-        before_b, before_c = _scan_dir_lstat_bytes_files(hit.repo_path)
-        removed_any = False
-        try:
-            if fp.exists() or fp.is_symlink():
-                fp.unlink()
-                removed_any = True
-            if bp is not None and bp != fp and bp.exists():
-                bp.unlink()
-                removed_any = True
-        except OSError as exc:
-            logger.warning("删除未使用的 HF 权重文件失败 (%s): %s", item_id, exc)
-            skipped += 1
-            continue
-        after_b, after_c = _scan_dir_lstat_bytes_files(hit.repo_path)
-        if removed_any:
-            freed_total += max(0, before_b - after_b)
-            deleted_files += max(1, before_c - after_c)
-        else:
-            skipped += 1
-
-    return (freed_total, deleted_files, skipped)
-
-
-def delete_hub_obsolete_revisions(
-    hub_dir: Path,
-    *,
-    workspace_root: Path,
-    targets: list[tuple[str, str]],
-    protected_files: set[Path],
-    protected_repo_ids: set[str],
-) -> tuple[int, int, int]:
-    """Re-verify and delete selected obsolete HF Hub revisions, measuring actual bytes/files removed."""
-    if not targets or not hub_dir.is_dir() or has_reparse_point_between(hub_dir, workspace_root=workspace_root):
-        return (0, 0, len(targets))
-    hub_root = hub_dir.resolve()
-    protected_norm = _normalize_protected_set(protected_files)
-    valid_items, ok = scan_hub_obsolete_revisions(
-        hub_dir,
-        workspace_root=workspace_root,
-        protected_files=protected_files,
-        protected_repo_ids=protected_repo_ids,
-    )
-    if not ok:
-        return (0, 0, len(targets))
-    valid_by_key = {(item.repo_id.lower(), item.commit_hash): item for item in valid_items if not item.filename}
-
-    try:
-        from huggingface_hub import scan_cache_dir
-    except Exception:
-        return (0, 0, len(targets))
-
-    freed_total = 0
-    deleted_files = 0
-    skipped = 0
-
-    selected_by_repo: dict[str, list[HubObsoleteRevision]] = {}
-    for repo_id, commit_hash in targets:
-        hit = valid_by_key.get((repo_id.lower(), commit_hash))
-        if hit is None:
-            skipped += 1
-            continue
-        selected_by_repo.setdefault(hit.repo_id, []).append(hit)
-
-    for _repo_id, rev_items in selected_by_repo.items():
-        try:
-            info = scan_cache_dir(cache_dir=str(hub_root))
-            hashes = [item.commit_hash for item in rev_items]
-            strategy = info.delete_revisions(*hashes)
-            repo_root = rev_items[0].repo_path
-            if not _strategy_paths_are_safe(
-                strategy,
-                hub_root=hub_root,
-                repo_root=repo_root,
-                protected_norm=protected_norm,
-            ):
-                skipped += len(rev_items)
-                continue
-            before_b, before_c = _scan_dir_lstat_bytes_files(repo_root)
-            strategy.execute()
-            after_b, after_c = _scan_dir_lstat_bytes_files(repo_root)
-            actual_b = max(0, before_b - after_b)
-            actual_c = max(0, before_c - after_c)
-            if actual_b == 0 and actual_c == 0 and int(getattr(strategy, "expected_freed_size", 0) or 0) > 0:
-                skipped += len(rev_items)
-            else:
-                freed_total += actual_b
-                deleted_files += actual_c
-        except Exception as exc:
-            logger.warning("删除 HF Hub 旧模型缓存失败 (%s): %s", _repo_id, exc)
-            skipped += len(rev_items)
-
-    return (freed_total, deleted_files, skipped)
 
 
 def check_gguf_ready(
@@ -1294,7 +701,12 @@ def resolve_gguf_files(
             if idx < len(file_labels) and file_labels[idx].strip()
             else f"模型文件 {fname}"
         )
-        if snapshot.cn_mirror_enabled and ms_repo and not exp.strip():
+        if (
+            snapshot.cn_mirror_enabled
+            and ms_repo
+            and not exp.strip()
+            and not snapshot.raw("HF_ENDPOINT", "").strip()
+        ):
             try:
                 ms_path = _download_gguf_from_modelscope(
                     paths,
@@ -1432,53 +844,6 @@ def check_llama_runtime_ready(
     return (reason is None, reason)
 
 
-def parse_llama_device_lines(
-    lines: list[str],
-    *,
-    backend: str = "cuda",
-    allow_non_amd_vulkan: bool = False,
-) -> tuple[list[str], str]:
-    """Parse `llama-server --list-devices` lines for CUDA or Vulkan and pick the primary device."""
-    if backend == "vulkan":
-        parsed: list[tuple[int, int, str, str]] = []
-        for raw in lines:
-            stripped = raw.strip()
-            m = _LIST_DEVICE_RE.match(stripped)
-            if not m:
-                continue
-            dev_name, desc, total_s, _free_s = m.group(1), m.group(2), m.group(3), m.group(4)
-            if not dev_name.lower().startswith("vulkan"):
-                continue
-            total_mib = int(total_s)
-            desc_l = desc.lower()
-            is_amd = "amd" in desc_l or "radeon" in desc_l
-            is_intel = "intel" in desc_l or "arc" in desc_l
-            vendor_rank = 2 if is_amd else (1 if is_intel else 0)
-            parsed.append((vendor_rank, total_mib, dev_name, stripped))
-        if not parsed:
-            return ([], "")
-        if not allow_non_amd_vulkan:
-            parsed = [item for item in parsed if item[0] >= 1]
-        if not parsed:
-            return ([], "")
-        parsed.sort(key=lambda item: vulkan_device_rank(item[1], item[0]), reverse=True)
-        return ([item[3] for item in parsed], parsed[0][2])
-
-    cuda_lines: list[str] = []
-    primary = ""
-    for raw in lines:
-        stripped = raw.strip()
-        low = stripped.lower()
-        m = _LIST_DEVICE_RE.match(stripped)
-        if m and m.group(1).lower().startswith("cuda"):
-            cuda_lines.append(stripped)
-            if not primary:
-                primary = m.group(1)
-        elif "cuda" in low and ("mib" in low or "nvidia" in low):
-            cuda_lines.append(stripped)
-    return (cuda_lines, primary)
-
-
 def probe_ggml_discrete_gpus(
     runtime_dir: Path,
     *,
@@ -1533,58 +898,11 @@ def probe_ggml_discrete_gpus(
     )
 
 
-def probe_llama_gpu_devices(
-    server_exe: Path,
-    *,
-    backend: str = "cuda",
-    allow_non_amd_vulkan: bool = False,
-) -> tuple[list[str], str]:
-    env = dict(os.environ)
-    rt_dir = str(server_exe.parent.resolve())
-    env["PATH"] = rt_dir + os.pathsep + env.get("PATH", "")
-    backend_label = runtime_spec_for_backend(backend).display_name
-    try:
-        res = subprocess.run(
-            [str(server_exe), "--list-devices"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=20,
-            env=env,
-            **_no_window_kwargs(),
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise FatalCudaError(f"无法启动本地 {backend_label} 推理运行库自检：{exc}") from exc
-    if res.returncode != 0:
-        raise FatalCudaError(
-            f"本地 {backend_label} 推理运行库自检异常退出（退出码 {format_exit_code(res.returncode)}）。"
-        )
-    combined = f"{res.stdout}\n{res.stderr}"
-    return parse_llama_device_lines(
-        combined.splitlines(),
-        backend=backend,
-        allow_non_amd_vulkan=allow_non_amd_vulkan,
-    )
-
-
-def probe_llama_cuda_devices(server_exe: Path) -> list[str]:
-    devices, _primary = probe_llama_gpu_devices(server_exe, backend="cuda")
-    return devices
-
-
-def _sha256_file_cancellable(
-    path: Path,
-    cancel_event: threading.Event | None = None,
-    cancel_message: str = "任务已取消",
-) -> str:
-    hasher = hashlib.sha256()
-    with path.open("rb") as fh:
-        while chunk := fh.read(512 * 1024):
-            if cancel_event is not None and cancel_event.is_set():
-                raise JobCancelledError(cancel_message)
-            hasher.update(chunk)
-    return hasher.hexdigest().lower()
+def _parse_positive_int_header(raw_val: str | None) -> int:
+    text = str(raw_val or "").strip()
+    if not text or not text.isdigit():
+        return 0
+    return int(text)
 
 
 def _parse_content_range_header(header_val: str) -> tuple[int, int, int] | None:
@@ -1653,7 +971,7 @@ def stream_download_verified(
                 return dest
             if on_verifying is not None:
                 on_verifying()
-            if _sha256_file_cancellable(part, cancel_event, cancel_message) == exp_sha:
+            if sha256_file(part, chunk_size=512 * 1024, cancel_event=cancel_event, cancel_message=cancel_message) == exp_sha:
                 replace_atomically(part, dest)
                 return dest
             part.unlink(missing_ok=True)
@@ -1693,7 +1011,7 @@ def stream_download_verified(
                                     f"服务端返回异常 Content-Range 响应头：{resp.headers.get('Content-Range', '')!r}"
                                 )
                             cr_total = parsed_cr[2]
-                            clen = int(resp.headers.get("Content-Length") or 0)
+                            clen = _parse_positive_int_header(resp.headers.get("Content-Length"))
                             total = cr_total or ((existing + clen) if clen > 0 else expected_bytes)
                             file_mode = "ab"
                             downloaded = existing
@@ -1704,7 +1022,7 @@ def stream_download_verified(
                             resumed = False
                             hasher = hashlib.sha256()
                             file_mode = "wb"
-                            total = int(resp.headers.get("Content-Length") or 0) or expected_bytes
+                            total = _parse_positive_int_header(resp.headers.get("Content-Length")) or expected_bytes
 
                         if on_start is not None:
                             on_start(total, existing)
@@ -1750,7 +1068,9 @@ def stream_download_verified(
                 if resumed:
                     if on_verifying is not None:
                         on_verifying()
-                    actual_sha = _sha256_file_cancellable(part, cancel_event, cancel_message)
+                    actual_sha = sha256_file(
+                        part, chunk_size=512 * 1024, cancel_event=cancel_event, cancel_message=cancel_message
+                    )
                 else:
                     actual_sha = hasher.hexdigest().lower()
                 if actual_sha != exp_sha:
@@ -1968,7 +1288,8 @@ def ensure_llama_runtime(
             else:
                 core_cached = (
                     core_zip.is_file()
-                    and _sha256_file_cancellable(core_zip, cancel_event, "任务已取消") == spec.archive_sha256.lower()
+                    and sha256_file(core_zip, cancel_event=cancel_event, cancel_message="任务已取消")
+                    == spec.archive_sha256.lower()
                 )
                 if not core_cached:
                     _download_verified_zip(
@@ -2003,7 +1324,8 @@ def ensure_llama_runtime(
             ):
                 cudart_cached = (
                     cudart_zip.is_file()
-                    and _sha256_file_cancellable(cudart_zip, cancel_event, "任务已取消") == spec.cudart_sha256.lower()
+                    and sha256_file(cudart_zip, cancel_event=cancel_event, cancel_message="任务已取消")
+                    == spec.cudart_sha256.lower()
                 )
                 if not cudart_cached:
                     _download_verified_zip(
@@ -2067,12 +1389,12 @@ def ensure_llama_runtime(
         runtime_dir.parent.mkdir(parents=True, exist_ok=True)
         if runtime_dir.exists():
             backup_dir = runtime_dir.parent / f".old-llama-cpp-{int(time.time() * 1000)}"
-            os.replace(runtime_dir, backup_dir)
+            replace_atomically(runtime_dir, backup_dir)
         try:
-            os.replace(stage_extract, runtime_dir)
+            replace_atomically(stage_extract, runtime_dir)
         except BaseException:
             if backup_dir is not None and backup_dir.exists() and not runtime_dir.exists():
-                os.replace(backup_dir, runtime_dir)
+                replace_atomically(backup_dir, runtime_dir)
             raise
         if backup_dir is not None and backup_dir.exists():
             shutil.rmtree(backup_dir, ignore_errors=True)

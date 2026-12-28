@@ -35,7 +35,6 @@ ROOT = (
     else Path(__file__).resolve().parent
 )
 
-USER_AGENT = "jav-sub/1.1.12"
 GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/jaykwok/jav-sub/releases/latest"
 PYPI_UV_JSON_URL = "https://pypi.org/pypi/uv/json"
 PYPI_PROBE_HOST_URL = "https://pypi.org/simple/"
@@ -295,7 +294,11 @@ def read_local_version(base: Path = ROOT) -> str:
             return m.group(1).strip()
     except OSError:
         pass
-    return "1.1.12"
+    return "1.1.19"
+
+
+def _user_agent(base: Path = ROOT) -> str:
+    return f"jav-sub/{read_local_version(base)}"
 
 
 def parse_semver(raw: str) -> tuple[int, int, int] | None:
@@ -482,7 +485,7 @@ def http_get_bytes(
     extra_headers: dict[str, str] | None = None,
 ) -> bytes:
     current_url = url
-    req_headers = {"User-Agent": USER_AGENT}
+    req_headers = {"User-Agent": _user_agent()}
     if extra_headers:
         req_headers.update(extra_headers)
     for _redirect in range(6):

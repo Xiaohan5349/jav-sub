@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import logging
 import os
 import socket
 import subprocess
@@ -11,7 +10,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Callable
 
 import httpx
 
@@ -21,7 +20,6 @@ from core.gpu import (
     GpuDeviceInfo,
     allow_all_vulkan_discrete_devices,
     ggml_device_to_gpu_info,
-    resolve_gpu_backend_preference,
     terminate_process_tree,
 )
 from core.hub import (
@@ -37,7 +35,7 @@ from core.paths import WorkspacePaths, no_window_kwargs as _no_window_kwargs
 from core.settings import ConfigSnapshot
 from llm.vram import LlamaVramPlan, plan_llama_vram
 
-logger = logging.getLogger(__name__)
+_MAX_SERVER_LOG_BYTES = 10 * 1024 * 1024
 
 
 def _pick_ephemeral_port() -> int:
@@ -100,31 +98,24 @@ class LocalServerEndpoint:
 
 
 class LlamaServerManager:
-    """Starts, shares, retires, and stops the managed local CUDA/Vulkan `llama-server`."""
+    """Starts, retires, and stops the managed local CUDA/Vulkan `llama-server` per translation job."""
 
     def __init__(self, paths: WorkspacePaths, gpu: GpuCoordinator) -> None:
         self.paths = paths
         self.gpu = gpu
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
-        self._endpoint: LocalServerEndpoint | None = None
-        self._config_key: tuple[Any, ...] | None = None
-        self._retiring: bool = False
         self.gpu.register_evict_hook("llm", self.shutdown)
 
     def mark_retiring_after_cancel(self) -> None:
         with self._lock:
             if self._proc is not None and self._proc.poll() is None:
-                self._retiring = True
                 self.gpu.set_llm_draining(True)
 
     def shutdown(self) -> bool:
         with self._lock:
             proc = self._proc
             self._proc = None
-            self._endpoint = None
-            self._config_key = None
-            self._retiring = False
         if proc is None or proc.poll() is not None:
             self.gpu.set_llm_draining(False)
             return True
@@ -143,18 +134,21 @@ class LlamaServerManager:
         cancel_event: threading.Event | None = None,
         on_status: Callable[[str], None] | None = None,
     ) -> LocalServerEndpoint:
-        """Resolve runtime & GGUF weights and return a healthy local `llama-server` endpoint."""
+        """Resolve runtime & GGUF weights and start a healthy local `llama-server` endpoint."""
+        explicit_srv = snapshot.raw("LLAMACPP_SERVER_PATH", "").strip()
         runtime_dir = ensure_llama_runtime(
             self.paths,
             snapshot,
-            require_ggml_dlls=False,
+            require_ggml_dlls=not bool(explicit_srv),
             cancel_event=cancel_event,
             on_status=on_status,
         )
         server_name = "llama-server.exe" if os.name == "nt" else "llama-server"
-        explicit_srv = snapshot.raw("LLAMACPP_SERVER_PATH", "").strip()
-        if explicit_srv and Path(explicit_srv).expanduser().is_file():
-            server_exe = Path(explicit_srv).expanduser().resolve()
+        if explicit_srv:
+            cand = Path(explicit_srv).expanduser()
+            if not cand.is_absolute():
+                cand = self.paths.root / cand
+            server_exe = (cand / server_name if cand.is_dir() else cand).resolve()
         else:
             server_exe = (runtime_dir / server_name).resolve()
         if not server_exe.is_file():
@@ -172,28 +166,6 @@ class LlamaServerManager:
         )
 
         is_vulkan = _is_vulkan_server(server_exe)
-        backend_pref = resolve_gpu_backend_preference(snapshot)
-
-        desired_key = (
-            str(server_exe),
-            str(model_path),
-            snapshot.get("LOCAL_TRANSLATION_CTX_SIZE"),
-            snapshot.get("LOCAL_TRANSLATION_PARALLEL"),
-            snapshot.get("LOCAL_TRANSLATION_N_GPU_LAYERS"),
-            int(snapshot.get("LOCAL_TRANSLATION_BATCH_SIZE", 12)) <= 1,
-            is_vulkan,
-            backend_pref,
-        )
-
-        with self._lock:
-            if (
-                self._proc is not None
-                and self._proc.poll() is None
-                and not self._retiring
-                and self._endpoint is not None
-                and self._config_key == desired_key
-            ):
-                return self._endpoint
 
         if not self.shutdown():
             raise AppError(
@@ -239,13 +211,16 @@ class LlamaServerManager:
             cmd.extend(spec.server_args)
         if live_vk_gpu is not None and live_vk_gpu.runtime_name:
             cmd.extend(["-dev", live_vk_gpu.runtime_name])
-        elif not is_vulkan and plan.gpu_index > 0:
+        elif not is_vulkan:
+            # Always bind the exact chosen CUDA GPU (even index 0) so multi-GPU hosts never layer-split onto another card.
+            if "-sm" not in cmd:
+                cmd.extend(["-sm", "none"])
             cmd.extend(["-dev", f"CUDA{plan.gpu_index}"])
 
         env = dict(os.environ)
         env["LLAMA_ARG_FIT"] = "off"
         env["PATH"] = str(server_exe.parent) + os.pathsep + env.get("PATH", "")
-        if not is_vulkan and plan.gpu_index > 0:
+        if not is_vulkan:
             env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
 
         if on_status is not None:
@@ -253,7 +228,13 @@ class LlamaServerManager:
 
         self.paths.logs_dir.mkdir(parents=True, exist_ok=True)
         log_path = self.paths.logs_dir / "llamacpp_server.log"
-        log_fh = log_path.open("a", encoding="utf-8")
+        log_mode = "a"
+        try:
+            if log_path.is_file() and log_path.stat().st_size > _MAX_SERVER_LOG_BYTES:
+                log_mode = "w"
+        except OSError:
+            pass
+        log_fh = log_path.open(log_mode, encoding="utf-8")
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -305,9 +286,6 @@ class LlamaServerManager:
         )
         with self._lock:
             self._proc = proc
-            self._endpoint = endpoint
-            self._config_key = desired_key
-            self._retiring = False
             self.gpu.set_llm_draining(False)
         if on_status is not None:
             on_status(f"本地翻译服务已就绪（{plan.parallel} 并发槽位）")

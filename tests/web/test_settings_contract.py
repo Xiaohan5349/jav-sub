@@ -67,10 +67,19 @@ def test_every_byId_lookup_in_js_exists_in_index_html_and_no_emojis() -> None:
 
 def test_css_theme_tokens_meet_wcag_aa_contrast_and_cover_required_states() -> None:
     css = (STATIC_DIR / "style.css").read_text(encoding="utf-8")
-    tokens = dict(re.findall(r"--([a-z0-9-]+)\s*:\s*(#[0-9a-fA-F]{6})", css))
-    assert _contrast_ratio(tokens["text-primary"], tokens["bg-surface"]) >= 7.0
-    assert _contrast_ratio(tokens["text-secondary"], tokens["bg-surface"]) >= 4.5
-    assert _contrast_ratio("#ffffff", tokens["accent"]) >= 4.5
+    token_re = re.compile(r"--([a-z0-9-]+)\s*:\s*(#[0-9a-fA-F]{6})")
+    root_match = re.search(r":root\s*\{([^}]*)\}", css, re.DOTALL)
+    dark_match = re.search(r'\[data-theme="dark"\]\s*\{([^}]*)\}', css, re.DOTALL)
+    assert root_match is not None, "Missing :root light-theme CSS block"
+    assert dark_match is not None, 'Missing [data-theme="dark"] dark-theme CSS block'
+
+    light_tokens = dict(token_re.findall(root_match.group(1)))
+    dark_tokens = {**light_tokens, **dict(token_re.findall(dark_match.group(1)))}
+
+    for theme_name, tokens in (("light", light_tokens), ("dark", dark_tokens)):
+        assert _contrast_ratio(tokens["text-primary"], tokens["bg-surface"]) >= 7.0, f"{theme_name} text-primary contrast"
+        assert _contrast_ratio(tokens["text-secondary"], tokens["bg-surface"]) >= 4.5, f"{theme_name} text-secondary contrast"
+        assert _contrast_ratio("#ffffff", tokens["accent"]) >= 4.5, f"{theme_name} accent contrast"
 
     for required_selector in (".drop-zone.picking", ".log-line.info", ".log-line.warn", ".log-line.stage-error"):
         assert required_selector in css, f"Missing required CSS selector: {required_selector}"

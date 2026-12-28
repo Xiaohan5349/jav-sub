@@ -10,7 +10,6 @@ import os
 import re
 import threading
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -54,7 +53,6 @@ CN_DEFAULT_HF_ENDPOINT = "https://hf-mirror.com"
 
 SETTINGS_SPECS: tuple[SettingSpec, ...] = (
     # Network & Hub
-    SettingSpec("HF_HOME", "text", "./models"),
     SettingSpec("CN_MIRROR_ENABLED", "bool", "0", ui_writable=True),
     SettingSpec("HF_ENDPOINT", "text", "", ui_writable=True),
     SettingSpec(
@@ -205,14 +203,24 @@ UI_WRITABLE_KEYS: frozenset[str] = frozenset(
 )
 
 
-_DEFAULT_JA_SOURCE_TOKENS: frozenset[str] = frozenset(
-    {"", "ja", "jp", "jpn", "japanese", "日语", "日語", "日文", "日本語"}
+_EXPLICIT_JA_LANG_TOKENS: frozenset[str] = frozenset(
+    {"ja", "jp", "jpn", "japanese", "日语", "日語", "日文", "日本語"}
 )
+_DEFAULT_JA_SOURCE_TOKENS: frozenset[str] = _EXPLICIT_JA_LANG_TOKENS | frozenset({""})
+
+
+def is_japanese_language(lang: str) -> bool:
+    """Return True when a non-empty language string denotes Japanese (e.g. `ja`, `jp`, `日语`, `日本語`)."""
+    cleaned = str(lang or "").strip().lower()
+    if not cleaned:
+        return False
+    return cleaned in _EXPLICIT_JA_LANG_TOKENS or cleaned.startswith(("ja-", "ja_")) or "日本" in cleaned
 
 
 def is_default_japanese_source(source_lang: str) -> bool:
     """Return True when source language is empty (default) or explicitly Japanese."""
-    return str(source_lang or "").strip().lower() in _DEFAULT_JA_SOURCE_TOKENS
+    cleaned = str(source_lang or "").strip().lower()
+    return not cleaned or cleaned in _DEFAULT_JA_SOURCE_TOKENS or cleaned.startswith(("ja-", "ja_"))
 
 
 def mask_secret(value: str) -> str:
@@ -269,6 +277,16 @@ def normalize_base_url(url: str) -> str:
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise ValueError("API Base URL 必须是以 http:// 或 https:// 开头的有效地址")
     return cleaned.rstrip("/")
+
+
+def validate_hf_endpoint(endpoint: str) -> str:
+    cleaned = (endpoint or "").strip().rstrip("/")
+    if not cleaned:
+        return ""
+    parts = urlsplit(cleaned)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError("HF_ENDPOINT 必须是以 http:// 或 https:// 开头的有效地址")
+    return cleaned
 
 
 def normalize_hf_endpoint(endpoint: str) -> str:
@@ -605,6 +623,8 @@ class SettingsManager:
                     str_val = validate_proxy_port(str_val)
                 elif key == "OPENAI_COMPATIBILITY_BASE_URL" and str_val:
                     str_val = normalize_base_url(str_val)
+                elif key == "HF_ENDPOINT" and str_val:
+                    str_val = validate_hf_endpoint(str_val)
                 next_disk[key] = str_val
 
             write_json_atomic(self.paths.config_file, next_disk)
@@ -657,11 +677,7 @@ class SettingsManager:
         return out, ""
 
     def _apply_process_environment(self, snap: ConfigSnapshot) -> None:
-        hf_home = snap.raw("HF_HOME", "./models").strip() or "./models"
-        hf_path = Path(hf_home).expanduser()
-        if not hf_path.is_absolute():
-            hf_path = (self.paths.root / hf_path).resolve()
-        os.environ["HF_HOME"] = str(hf_path)
+        os.environ["HF_HOME"] = str(self.paths.models_dir.resolve())
         os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
 
         raw_endpoint = snap.raw("HF_ENDPOINT", "").strip()
@@ -679,3 +695,6 @@ class SettingsManager:
         if proxy:
             os.environ["NO_PROXY"] = "127.0.0.1,localhost,::1"
             os.environ["no_proxy"] = "127.0.0.1,localhost,::1"
+        else:
+            os.environ.pop("NO_PROXY", None)
+            os.environ.pop("no_proxy", None)

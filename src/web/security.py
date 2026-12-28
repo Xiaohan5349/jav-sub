@@ -278,16 +278,6 @@ def scan_video_folder_with_status(
     return ([str(p) for p in found], truncated)
 
 
-def scan_video_folder(
-    folder: Path,
-    *,
-    max_depth: int = MAX_FOLDER_SCAN_DEPTH,
-    limit: int = MAX_BATCH_VIDEO_PATHS,
-) -> list[str]:
-    paths, _ = scan_video_folder_with_status(folder, max_depth=max_depth, limit=limit)
-    return paths
-
-
 def pick_native_videos() -> list[str]:
     if os.name != "nt":
         return []
@@ -357,18 +347,13 @@ def pick_native_folder_with_status(
     return scan_video_folder_with_status(Path(selected), max_depth=max_depth, limit=limit)
 
 
-def pick_native_folder() -> list[str]:
-    paths, _ = pick_native_folder_with_status()
-    return paths
-
-
 def resolve_dropped_video_paths_with_status(
     raw_paths: list[str],
     *,
     max_depth: int = MAX_FOLDER_SCAN_DEPTH,
     limit: int = MAX_BATCH_VIDEO_PATHS,
 ) -> tuple[list[str], bool]:
-    """Expand dropped files (video or `.srt`) and folders (video only) into resolved paths up to `limit`."""
+    """Expand dropped files (video, audio, or `.srt`) and folders (video & audio) into resolved paths up to `limit`."""
     eff_limit = max(1, int(limit))
     found: list[str] = []
     seen: set[str] = set()
@@ -405,9 +390,3 @@ def resolve_dropped_video_paths_with_status(
         if truncated and len(found) >= eff_limit:
             break
     return (found, truncated)
-
-
-def resolve_dropped_video_paths(raw_paths: list[str]) -> list[str]:
-    """Expand dropped files (video or `.srt`) and folders (video only) into resolved paths."""
-    paths, _ = resolve_dropped_video_paths_with_status(raw_paths)
-    return paths

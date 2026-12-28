@@ -215,6 +215,8 @@ class PipelineRunner:
             # Fast-path export recovery if a verified generation already exists for this job.
             existing_gen_str = str(job.get("generation_dir") or "").strip()
             if existing_gen_str:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise JobCancelledError("任务已取消")
                 existing_gen = Path(existing_gen_str)
                 verified_manifest = verify_generation_dir(existing_gen)
                 if verified_manifest is not None:
@@ -312,17 +314,17 @@ class PipelineRunner:
                 _log(f"已从历史归档读取 {len(cues)} 条原文，准备按当前设置重新翻译")
             elif job_kind == "srt":
                 if skip_translation:
-                    raise AppError("INVALID_MODE", "导入日文 SRT 仅支持翻译输出（译文或双语模式）。")
+                    raise AppError("INVALID_MODE", "导入已有 SRT 仅支持翻译输出（译文或双语模式）。")
                 if not video_path.is_file():
                     raise AppError("SRT_NOT_FOUND", f"找不到源字幕文件：{video_path}")
-                _log(f"开始日文 SRT 翻译任务（模式={mode}，后端={snapshot.translation_backend}{model_note}）")
+                _log(f"开始 SRT 翻译任务（模式={mode}，后端={snapshot.translation_backend}{model_note}）")
                 _report_stage(StageId.PROBING.value, 0, 1)
                 cues = load_srt_file(video_path)
                 publish_meta["source_srt"] = video_path.name
-                _log(f"已解析日文 SRT 文件，共 {len(cues)} 条字幕，跳过语音识别直接翻译")
+                _log(f"已解析 SRT 文件，共 {len(cues)} 条字幕，跳过语音识别直接翻译")
             else:
                 if not video_path.is_file():
-                    raise AppError("VIDEO_NOT_FOUND", f"找不到源视频文件：{video_path}")
+                    raise AppError("VIDEO_NOT_FOUND", f"找不到源媒体文件：{video_path}")
 
                 _log(f"开始任务（模式={mode}，后端={'跳过翻译' if skip_translation else snapshot.translation_backend}{model_note}）")
                 _report_stage(StageId.PROBING.value, 0, 1)
@@ -354,16 +356,19 @@ class PipelineRunner:
                 audio_dur = selected_audio.duration_s if selected_audio is not None else None
                 use_raw_pcm = should_use_raw_pcm_audio(duration_s, audio_dur)
                 audio_ext = ".pcm" if use_raw_pcm else ".wav"
+                use_dynaud = bool(snapshot.get("AUDIO_DYNAUDNORM", True))
+                use_loud = bool(snapshot.get("AUDIO_LOUDNORM", False))
+                filter_tag = f".f{int(use_dynaud)}{int(use_loud)}" if (not use_dynaud or use_loud) else ""
                 wav_name = (
-                    f"{media_fp}.a{selected_ordinal}{audio_ext}"
+                    f"{media_fp}.a{selected_ordinal}{filter_tag}{audio_ext}"
                     if selected_ordinal is not None
-                    else f"{media_fp}{audio_ext}"
+                    else f"{media_fp}{filter_tag}{audio_ext}"
                 )
                 wav_path = audio_tmp_dir / wav_name
                 if use_raw_pcm:
                     est_hours = max(duration_s, audio_dur or 0.0) / 3600.0
                     _log(
-                        f"源视频时长约 {est_hours:.1f} 小时，自动切换原始 PCM16 提取以突破 4 GiB WAV 上限"
+                        f"源媒体时长约 {est_hours:.1f} 小时，自动切换原始 PCM16 提取以突破 4 GiB WAV 上限"
                     )
 
                 def _on_extract_progress(frac: float) -> None:
@@ -450,7 +455,6 @@ class PipelineRunner:
                 translations = self.translator.translate_cues(
                     cues,
                     snapshot,
-                    max_workers_override=int(job["max_workers"]),
                     cancel_event=cancel_event,
                     on_stage=_report_stage,
                     on_status=_log,
@@ -486,6 +490,7 @@ class PipelineRunner:
 
             elapsed = round(time.perf_counter() - started_t, 2)
             if published.export_error:
+                err_code = published.export_error_code or "EXPORT_FAILED"
                 _log(published.export_error, level="warn")
                 rec = self.store.finish_run(
                     job_id,
@@ -494,7 +499,7 @@ class PipelineRunner:
                     subtitle_cue_count=published.cue_count,
                     duration_s=elapsed,
                     generation_dir=str(published.generation_dir),
-                    error_code="EXPORT_FAILED",
+                    error_code=err_code,
                     error_message=published.export_error,
                 )
                 self._emit_terminal(rec)
@@ -505,7 +510,7 @@ class PipelineRunner:
                     srt_path=str(published.exported_srt_path),
                     cue_count=published.cue_count,
                     duration_s=elapsed,
-                    error_code="EXPORT_FAILED",
+                    error_code=err_code,
                     error_message=published.export_error,
                 )
 
@@ -558,7 +563,9 @@ class PipelineRunner:
                 error_code="" if final_status == "paused" else "CANCELLED",
                 error_message="" if final_status == "paused" else "任务已取消",
             )
-        except BaseException as exc:
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception as exc:
             # Preserve `tmp/jobs/<id>/audio/` so failed runs can retry without re-extracting audio.
             code, user_msg = classify_job_error(exc)
             elapsed = round(time.perf_counter() - started_t, 2)
@@ -591,6 +598,7 @@ class PipelineRunner:
             if log_handler is not None and job_logger is not None:
                 job_logger.removeHandler(log_handler)
                 log_handler.close()
+                logging.Logger.manager.loggerDict.pop(job_logger.name, None)
 
     def _emit_terminal(self, record: dict[str, Any] | None) -> None:
         if record is None:

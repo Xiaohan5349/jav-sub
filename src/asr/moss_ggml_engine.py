@@ -24,30 +24,24 @@ from typing import Any, Callable
 
 import numpy as np
 
-try:
-    from asr.moss_mel import extract_moss_mel_chunks
-    from asr.moss_spec import detect_moss_repetition_loop, detect_token_cycle
-    from core.gpu import select_ggml_discrete_devices
-except ImportError:  # pragma: no cover
-    from moss_mel import extract_moss_mel_chunks
-    from moss_spec import detect_moss_repetition_loop, detect_token_cycle
-    from core.gpu import select_ggml_discrete_devices
+from asr.moss_mel import WHISPER_N_SAMPLES, compute_audio_token_length, extract_moss_mel_chunks
+from asr.moss_spec import detect_moss_repetition_loop, detect_token_cycle
+from core.gpu import GGML_BACKEND_DEVICE_TYPE_GPU, select_ggml_discrete_devices
+from core.hub import (
+    PINNED_LLAMACPP_ABI_TAG,
+    PINNED_LLAMACPP_VERSION,
+)
 
 logger = logging.getLogger(__name__)
-
-PINNED_LLAMACPP_VERSION = "v1.1.1"
-PINNED_LLAMACPP_ABI_TAG = "b12977"
 
 GGML_TYPE_F32 = 0
 GGML_TYPE_F16 = 1
 GGML_TYPE_BF16 = 30
 
-GGML_BACKEND_DEVICE_TYPE_GPU = 1
 GGML_STATUS_SUCCESS = 0
 LLAMA_PROCESS_TYPE_DECODE = 1
 LLAMA_FLASH_ATTN_TYPE_ENABLED = 1
 LLAMA_SPLIT_MODE_NONE = 0
-GGML_PROBE_JSON_PREFIX = "JAV_SUB_GGML_DEVICES_JSON:"
 
 DEFAULT_BASE_N_CTX = 8192
 MAX_SAFE_N_CTX = 32768
@@ -70,10 +64,6 @@ _TOKENS_PER_MARKER = int(_AUDIO_TOKENS_PER_SECOND * _TIME_MARKER_EVERY_SECONDS) 
 
 _DLL_LOCK = threading.Lock()
 _REGISTERED_DLL_DIRS: dict[str, Any] = {}
-
-
-class MossCancelledError(Exception):
-    """Raised when `cancel_check` triggers during encoding, prefill, or decoding."""
 
 
 class _ContextOomError(RuntimeError):
@@ -218,29 +208,33 @@ _RECENT_LLAMA_ERRORS: deque[str] = deque(maxlen=8)
 _FIRST_FATAL_LLAMA_ERROR: str = ""
 
 
+_LLAMA_VERBOSE = False
+
+
 def _llama_log_callback(level: int, text: bytes, _user_data: ctypes.c_void_p) -> None:
     global _FIRST_FATAL_LLAMA_ERROR
-    if level == 4 and text:
-        try:
-            msg = text.decode("utf-8", "replace").rstrip()
-            if msg:
-                _RECENT_LLAMA_ERRORS.append(msg)
-                if not _FIRST_FATAL_LLAMA_ERROR and _has_fatal_gpu_marker(msg):
-                    _FIRST_FATAL_LLAMA_ERROR = msg
-                logger.error("[llama.cpp] %s", msg)
-        except Exception:
-            pass
+    if not text:
+        return
+    try:
+        msg = text.decode("utf-8", "replace").rstrip()
+        if not msg:
+            return
+        if level == 4:
+            _RECENT_LLAMA_ERRORS.append(msg)
+            if not _FIRST_FATAL_LLAMA_ERROR and _has_fatal_gpu_marker(msg):
+                _FIRST_FATAL_LLAMA_ERROR = msg
+            logger.error("[llama.cpp] %s", msg)
+        elif _LLAMA_VERBOSE:
+            logger.info("[llama.cpp] %s", msg)
+    except Exception:
+        pass
 
 
 _LLAMA_LOG_CB = _LOG_CALLBACK_TYPE(_llama_log_callback)
 
 
 def _shared_lib_names() -> tuple[str, str, str]:
-    if os.name == "nt":
-        return ("ggml-base.dll", "ggml.dll", "llama.dll")
-    if os.uname().sysname == "Darwin":  # pragma: no cover
-        return ("libggml-base.dylib", "libggml.dylib", "libllama.dylib")
-    return ("libggml-base.so", "libggml.so", "libllama.so")
+    return ("ggml-base.dll", "ggml.dll", "llama.dll")
 
 
 def _decode_raw_tensor_f32(raw: bytes, ggml_type: int, shape: tuple[int, int]) -> np.ndarray:
@@ -294,8 +288,10 @@ class _GgmlLlamaLibs:
         self._bind_signatures()
         self._verify_abi()
 
-        if os.getenv("MOSS_GGML_VERBOSE", "0").strip() != "1":
-            self.llama.llama_log_set(_LLAMA_LOG_CB, None)
+        global _LLAMA_VERBOSE
+        _LLAMA_VERBOSE = os.getenv("MOSS_GGML_VERBOSE", "0").strip() == "1"
+        # Always install log callback so OOM / fatal GPU error detection stays active even when verbose.
+        self.llama.llama_log_set(_LLAMA_LOG_CB, None)
 
         with _DLL_LOCK:
             if _GgmlLlamaLibs._backends_loaded_from != rt_str:
@@ -467,9 +463,6 @@ class _GgmlLlamaLibs:
         l.llama_memory_clear.restype = None
         l.llama_memory_seq_rm.argtypes = [c_vp, c_i32, c_i32, c_i32]
         l.llama_memory_seq_rm.restype = c_b
-        if hasattr(l, "llama_n_ctx_seq"):
-            l.llama_n_ctx_seq.argtypes = [c_vp]
-            l.llama_n_ctx_seq.restype = c_u32
 
         l.llama_batch_ext_init.argtypes = [c_vp]
         l.llama_batch_ext_init.restype = c_vp
@@ -586,11 +579,11 @@ class MossAudioEncoderGgml:
         mmproj_path: Path,
         gpu_device_index: int = 0,
         *,
+        backend: str = "",
         allow_non_amd_vulkan: bool = False,
     ) -> None:
         self.libs = libs
         self.b = libs.ggml_base
-        self.g = libs.ggml
         self.mmproj_path = Path(mmproj_path).resolve()
         self.backend = None
         self.buft = None
@@ -604,10 +597,15 @@ class MossAudioEncoderGgml:
         collected = _collect_ggml_gpu_devices(libs)
         handle_by_name = {info["name"]: dev for info, dev in collected}
         raw_infos = [info for info, _dev in collected]
-        has_cuda = any(info["backend"] == "cuda" for info in raw_infos)
+        req_backend = str(backend or "").strip().lower()
+        if req_backend in ("cuda", "vulkan"):
+            eff_backend = req_backend
+        else:
+            has_cuda = any(info["backend"] == "cuda" for info in raw_infos)
+            eff_backend = "cuda" if has_cuda else "vulkan"
         selected, _primary = select_ggml_discrete_devices(
             raw_infos,
-            backend="cuda" if has_cuda else "vulkan",
+            backend=eff_backend,
             allow_non_amd_vulkan=allow_non_amd_vulkan,
         )
 
@@ -618,12 +616,14 @@ class MossAudioEncoderGgml:
             )
         chosen = selected[gpu_device_index]
         self.device_name = str(chosen["name"])
-        self.device_description = str(chosen["description"])
         self.gpu_dev = handle_by_name[self.device_name]
         self.backend = self.b.ggml_backend_dev_init(self.gpu_dev, None)
         if not self.backend:
             raise RuntimeError(f"无法初始化 ggml 后端 {self.device_name}")
         self.buft = self.b.ggml_backend_get_default_buffer_type(self.backend)
+        if not self.buft:
+            self.close()
+            raise RuntimeError(f"无法获取 ggml 后端缓冲类型 {self.device_name}")
 
         try:
             self._load_mmproj_weights()
@@ -695,6 +695,8 @@ class MossAudioEncoderGgml:
         self.b.ggml_backend_synchronize(self.backend)
         self.whisper_galloc = self.b.ggml_gallocr_new(self.buft)
         self.vq_galloc = self.b.ggml_gallocr_new(self.buft)
+        if not self.whisper_galloc or not self.vq_galloc:
+            raise RuntimeError("无法分配 ggml 音频编码图内存分配器（ggml_gallocr_new 返回 NULL）")
 
     def _w(self, name: str) -> ctypes.c_void_p:
         t = self.b.ggml_get_tensor(self.weights_ctx, name.encode("utf-8"))
@@ -717,7 +719,7 @@ class MossAudioEncoderGgml:
             GgmlInitParams(mem_size=buf_size, mem_buffer=None, no_alloc=True)
         )
         if not gctx:
-            raise RuntimeError("CUDA/ggml_init failed for Whisper encoder graph")
+            raise RuntimeError("ggml_init failed for Whisper encoder graph")
         try:
             gf = b.ggml_new_graph_custom(gctx, max_nodes, False)
             inp = b.ggml_new_tensor_2d(gctx, GGML_TYPE_F32, 3000, self.n_mel)
@@ -843,7 +845,7 @@ class MossAudioEncoderGgml:
             GgmlInitParams(mem_size=buf_size, mem_buffer=None, no_alloc=True)
         )
         if not gctx:
-            raise RuntimeError("CUDA/ggml_init failed for VQAdaptor graph")
+            raise RuntimeError("ggml_init failed for VQAdaptor graph")
         try:
             gf = b.ggml_new_graph_custom(gctx, max_nodes, False)
             inp = b.ggml_new_tensor_2d(gctx, GGML_TYPE_F32, in_dim, n_tokens)
@@ -880,17 +882,10 @@ class MossAudioEncoderGgml:
         finally:
             b.ggml_free(gctx)
 
-    def encode_audio(
-        self,
-        audio_16k: np.ndarray,
-        *,
-        cancel_check: Callable[[], bool] | None = None,
-    ) -> np.ndarray:
+    def encode_audio(self, audio_16k: np.ndarray) -> np.ndarray:
         mels, token_lengths = extract_moss_mel_chunks(audio_16k)
         parts = []
         for idx, tlen in enumerate(token_lengths):
-            if cancel_check is not None and cancel_check():
-                raise MossCancelledError("MOSS audio encoding cancelled")
             enc_out = self.encode_whisper_chunk(mels[idx])
             parts.append(enc_out[: max(1, int(tlen)) * self.stack_factor])
         concat = np.concatenate(parts, axis=0)
@@ -1168,6 +1163,7 @@ class MossGgmlEngine:
         kv_unified: bool = False,
         auto_fallback_parallel: bool = False,
         gpu_device_index: int = 0,
+        backend: str = "",
         allow_non_amd_vulkan: bool = False,
     ) -> None:
         self.libs = _GgmlLlamaLibs(runtime_dir)
@@ -1195,6 +1191,7 @@ class MossGgmlEngine:
                 self.libs,
                 mmproj_path,
                 gpu_device_index=gpu_device_index,
+                backend=backend,
                 allow_non_amd_vulkan=allow_non_amd_vulkan,
             )
 
@@ -1449,13 +1446,10 @@ class MossGgmlEngine:
         *,
         seq_id: int = 0,
         output_last: bool = False,
-        cancel_check: Callable[[], bool] | None = None,
     ) -> int:
         l = self.l
         pos = pos_start
         for offset in range(0, len(tokens), self.n_batch):
-            if cancel_check is not None and cancel_check():
-                raise MossCancelledError("MOSS token prefill cancelled")
             sub = tokens[offset : offset + self.n_batch]
             is_final_chunk = (offset + len(sub)) == len(tokens)
             l.llama_batch_ext_clear(self.batch_ext)
@@ -1480,7 +1474,6 @@ class MossGgmlEngine:
         *,
         seq_id: int = 0,
         output_last: bool = False,
-        cancel_check: Callable[[], bool] | None = None,
     ) -> int:
         l = self.l
         arr = np.ascontiguousarray(embds, dtype=np.float32)
@@ -1491,8 +1484,6 @@ class MossGgmlEngine:
         n_rows = int(arr.shape[0])
         pos = pos_start
         for offset in range(0, n_rows, self.n_batch):
-            if cancel_check is not None and cancel_check():
-                raise MossCancelledError("MOSS embedding prefill cancelled")
             sub = np.ascontiguousarray(
                 arr[offset : offset + self.n_batch], dtype=np.float32
             )
@@ -1559,7 +1550,6 @@ class MossGgmlEngine:
         fallback_segments: list[tuple[str, Any]],
         *,
         clear_all: bool,
-        cancel_check: Callable[[], bool] | None = None,
     ) -> tuple[np.ndarray, int]:
         mem = self.l.llama_get_memory(self.ctx)
         if clear_all:
@@ -1567,26 +1557,16 @@ class MossGgmlEngine:
         else:
             self.l.llama_memory_seq_rm(mem, int(seq_id), -1, -1)
 
-        pos = self._process_token_chunk(
-            before_ids, 0, seq_id=seq_id, output_last=False, cancel_check=cancel_check
-        )
+        pos = self._process_token_chunk(before_ids, 0, seq_id=seq_id, output_last=False)
         if merged_audio is not None:
-            pos = self._process_embd_chunk(
-                merged_audio, pos, seq_id=seq_id, output_last=False, cancel_check=cancel_check
-            )
+            pos = self._process_embd_chunk(merged_audio, pos, seq_id=seq_id, output_last=False)
         else:
             for kind, val in fallback_segments:
                 if kind == "embd":
-                    pos = self._process_embd_chunk(
-                        val, pos, seq_id=seq_id, output_last=False, cancel_check=cancel_check
-                    )
+                    pos = self._process_embd_chunk(val, pos, seq_id=seq_id, output_last=False)
                 else:
-                    pos = self._process_token_chunk(
-                        val, pos, seq_id=seq_id, output_last=False, cancel_check=cancel_check
-                    )
-        pos = self._process_token_chunk(
-            after_ids, pos, seq_id=seq_id, output_last=True, cancel_check=cancel_check
-        )
+                    pos = self._process_token_chunk(val, pos, seq_id=seq_id, output_last=False)
+        pos = self._process_token_chunk(after_ids, pos, seq_id=seq_id, output_last=True)
 
         logits_ptr = self.l.llama_get_logits_ith(self.ctx, -1)
         if not logits_ptr:
@@ -1600,10 +1580,9 @@ class MossGgmlEngine:
         prompt: str,
         *,
         max_new_tokens: int,
-        cancel_check: Callable[[], bool] | None = None,
     ) -> tuple[np.ndarray, int, list[int], float, float]:
         t0 = time.perf_counter()
-        audio_embeds = self.encoder.encode_audio(audio_16k, cancel_check=cancel_check)
+        audio_embeds = self.encoder.encode_audio(audio_16k)
         encode_s = time.perf_counter() - t0
 
         t1 = time.perf_counter()
@@ -1650,7 +1629,6 @@ class MossGgmlEngine:
             merged_audio,
             fallback_segments,
             clear_all=True,
-            cancel_check=cancel_check,
         )
         prefill_s = time.perf_counter() - t1
         prompt_seen = self._collect_prompt_seen(before_ids, after_ids, int(audio_embeds.shape[0]))
@@ -1666,13 +1644,11 @@ class MossGgmlEngine:
         recent_repeat_window: int = 160,
         recent_repeat_min_count: int = 5,
         recent_repeat_penalty: float = 0.60,
-        cancel_check: Callable[[], bool] | None = None,
     ) -> MossDecodeOutput:
         logits, pos, prompt_seen, encode_s, prefill_s = self.prefill(
             audio_16k,
             prompt,
             max_new_tokens=max_new_tokens,
-            cancel_check=cancel_check,
         )
         t_dec = time.perf_counter()
         prompt_tokens = pos
@@ -1690,9 +1666,6 @@ class MossGgmlEngine:
         loop_detected = False
         max_new = max(1, int(max_new_tokens))
         for _step in range(max_new):
-            if cancel_check is not None and cancel_check():
-                raise MossCancelledError("MOSS token decode cancelled")
-
             next_tok = sampler.sample_next(logits)
             if self.l.llama_vocab_is_eog(self.vocab, next_tok):
                 hit_eog = True
@@ -1750,7 +1723,6 @@ class MossGgmlEngine:
         items: list[MossBatchItem],
         *,
         on_item_done: Callable[[int, MossDecodeOutput], None] | None = None,
-        cancel_check: Callable[[], bool] | None = None,
     ) -> dict[int, MossDecodeOutput]:
         """Decode multiple chunks concurrently in a unified F16 KV pool with dynamic slot refill."""
         if not items:
@@ -1768,7 +1740,6 @@ class MossGgmlEngine:
                     recent_repeat_window=item.recent_repeat_window,
                     recent_repeat_min_count=item.recent_repeat_min_count,
                     recent_repeat_penalty=item.recent_repeat_penalty,
-                    cancel_check=cancel_check,
                 )
                 results[item.item_id] = out
                 if on_item_done is not None:
@@ -1851,8 +1822,6 @@ class MossGgmlEngine:
             if prepared_head is not None:
                 return prepared_head
             while pending:
-                if cancel_check is not None and cancel_check():
-                    raise MossCancelledError("MOSS batch cancelled")
                 item = pending.popleft()
                 if item.audio_16k is not None:
                     audio = item.audio_16k
@@ -1860,10 +1829,34 @@ class MossGgmlEngine:
                     audio = item.audio_loader()
                 else:
                     raise ValueError(f"MossBatchItem({item.item_id}) missing audio_16k and audio_loader")
-                t0 = time.perf_counter()
-                audio_embeds = self.encoder.encode_audio(audio, cancel_check=cancel_check)
-                encode_s = time.perf_counter() - t0
                 before_ids, after_ids = _get_prompt_ids(item.prompt)
+                max_new = max(1, int(item.max_new_tokens))
+                n_samples = int(np.asarray(audio).size)
+                if n_samples > 0:
+                    est_audio = sum(
+                        compute_audio_token_length(min(WHISPER_N_SAMPLES, n_samples - s))
+                        for s in range(0, n_samples, WHISPER_N_SAMPLES)
+                    )
+                    est_markers = sum(
+                        len(str(sec))
+                        for sec in range(
+                            _TIME_MARKER_EVERY_SECONDS,
+                            int(est_audio / _AUDIO_TOKENS_PER_SECOND) + 1,
+                            _TIME_MARKER_EVERY_SECONDS,
+                        )
+                    )
+                    est_needed = len(before_ids) + est_audio + est_markers + len(after_ids) + max_new + 64
+                    if est_needed > self.max_n_ctx:
+                        raise RuntimeError(
+                            f"MOSS chunk context ({est_needed} tokens) exceeds model max context ({self.max_n_ctx})"
+                        )
+                    if est_needed > per_seq_limit:
+                        # Avoid running GPU Whisper encoder before deferring oversized chunks to serial decode.
+                        oversized.append(item)
+                        continue
+                t0 = time.perf_counter()
+                audio_embeds = self.encoder.encode_audio(audio)
+                encode_s = time.perf_counter() - t0
                 merged_audio, fallback_segments = self._interleave_audio_and_markers(audio_embeds)
                 audio_span_len = (
                     int(merged_audio.shape[0])
@@ -1873,7 +1866,6 @@ class MossGgmlEngine:
                         for kind, val in fallback_segments
                     )
                 )
-                max_new = max(1, int(item.max_new_tokens))
                 prompt_tokens = len(before_ids) + audio_span_len + len(after_ids)
                 needed_ctx = prompt_tokens + max_new + 64
                 if needed_ctx > self.max_n_ctx:
@@ -1881,7 +1873,6 @@ class MossGgmlEngine:
                         f"MOSS chunk context ({needed_ctx} tokens) exceeds model max context ({self.max_n_ctx})"
                     )
                 if needed_ctx > per_seq_limit:
-                    # Single unusually long chunk exceeds slot/pool budget; run serially after drain.
                     oversized.append(item)
                     continue
                 prompt_seen = self._collect_prompt_seen(
@@ -1922,7 +1913,6 @@ class MossGgmlEngine:
                     prep.merged_audio,
                     prep.fallback_segments,
                     clear_all=False,
-                    cancel_check=cancel_check,
                 )
                 prefill_s = time.perf_counter() - t_pre
 
@@ -1996,9 +1986,6 @@ class MossGgmlEngine:
         try:
             _fill_free_slots()
             while active:
-                if cancel_check is not None and cancel_check():
-                    raise MossCancelledError("MOSS batch decode cancelled")
-
                 l.llama_batch_ext_clear(self.batch_ext)
                 batch_indices: list[int] = []
                 for slot in active:
@@ -2096,7 +2083,6 @@ class MossGgmlEngine:
                 recent_repeat_window=item.recent_repeat_window,
                 recent_repeat_min_count=item.recent_repeat_min_count,
                 recent_repeat_penalty=item.recent_repeat_penalty,
-                cancel_check=cancel_check,
             )
             _emit_done(item.item_id, out)
 

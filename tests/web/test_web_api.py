@@ -12,7 +12,12 @@ import pytest
 
 from core.paths import WorkspacePaths
 from web.app import create_app
-from web.security import build_player_launch_command, scan_video_folder, validate_local_request
+from web.security import (
+    build_player_launch_command,
+    resolve_dropped_video_paths_with_status,
+    scan_video_folder_with_status,
+    validate_local_request,
+)
 
 
 def test_loopback_security_guard_rules() -> None:
@@ -75,7 +80,8 @@ def test_scan_video_folder_skips_bdmv_metadata_dirs(tmp_path: Path) -> None:
     (tmp_path / "sample-a.mp4").write_bytes(b"1")
     (tmp_path / "BACKUP").mkdir()
     (tmp_path / "BACKUP" / "ignored.m2ts").write_bytes(b"2")
-    found = scan_video_folder(tmp_path)
+    found, truncated = scan_video_folder_with_status(tmp_path)
+    assert truncated is False
     assert len(found) == 1 and found[0].endswith("sample-a.mp4")
 
 
@@ -279,6 +285,7 @@ def test_web_api_settings_readiness_and_job_routes_over_asgi(tmp_path: Path) -> 
         asyncio.run(_scenario())
     finally:
         app.state.runtime.shutdown()
+
 
 
 def test_web_api_pause_resume_move_next_and_update_block(tmp_path: Path, monkeypatch: Any) -> None:
@@ -628,16 +635,11 @@ def test_storage_api_cleanup_paused_protection_and_mutual_exclusion(tmp_path: Pa
 @pytest.mark.e2e
 def test_web_api_preflight_conflict_strategies_reexport_retranslate_and_srt_import(tmp_path: Path) -> None:
     from pipeline.publisher import publish_job_outputs
-    from web.security import resolve_dropped_video_paths
 
     ws = WorkspacePaths(tmp_path / "v117_api_ws")
     ws.ensure_runtime_dirs()
-    app = create_app(paths=ws, start_background_probes=False)
+    app = create_app(paths=ws, start_background_probes=False, start_worker=False)
     rt = app.state.runtime
-    with rt._queue_cv:
-        rt._closed = True
-        rt._queue_cv.notify_all()
-    rt._worker_thread.join(timeout=2.0)
 
     v1 = tmp_path / "sample-a.mp4"
     v2 = tmp_path / "sample-b.mp4"
@@ -649,8 +651,8 @@ def test_web_api_preflight_conflict_strategies_reexport_retranslate_and_srt_impo
     existing_srt.write_text("1\n00:00:00,000 --> 00:00:01,000\n手工字幕\n", encoding="utf-8")
 
     # Dropping a folder ignores sidecar `.srt`, while directly dropping `.srt` includes it.
-    assert str(s_in.resolve()) not in scan_video_folder(tmp_path)
-    assert str(s_in.resolve()) in resolve_dropped_video_paths([str(s_in)])
+    assert str(s_in.resolve()) not in scan_video_folder_with_status(tmp_path)[0]
+    assert str(s_in.resolve()) in resolve_dropped_video_paths_with_status([str(s_in)])[0]
 
     async def _scenario() -> None:
         transport = httpx.ASGITransport(app=app)
@@ -876,12 +878,8 @@ def test_web_api_job_subtitles_and_generation_id_contract(tmp_path: Path) -> Non
 
     ws = WorkspacePaths(tmp_path / "subtitles_api_ws")
     ws.ensure_runtime_dirs()
-    app = create_app(paths=ws, start_background_probes=False)
+    app = create_app(paths=ws, start_background_probes=False, start_worker=False)
     rt = app.state.runtime
-    with rt._queue_cv:
-        rt._closed = True
-        rt._queue_cv.notify_all()
-    rt._worker_thread.join(timeout=2.0)
 
     v1 = tmp_path / "sample-a.mp4"
     v2 = tmp_path / "sample-b.mp4"
@@ -1195,7 +1193,6 @@ def test_web_api_model_requirements_reports_amd_vulkan_backend(
 ) -> None:
     from core import hub as hub_mod
     from core.gpu import GpuDeviceInfo
-    import web.runtime as web_rt_mod
 
     ws = WorkspacePaths(tmp_path / "web_amd_ws")
     amd_8g = GpuDeviceInfo(
@@ -1208,10 +1205,8 @@ def test_web_api_model_requirements_reports_amd_vulkan_backend(
         vendor="amd",
     )
     monkeypatch.setattr(hub_mod, "probe_gpus", lambda _s=None: [amd_8g])
-    monkeypatch.setattr(web_rt_mod, "probe_gpus", lambda _s=None: [amd_8g])
 
-    app = create_app(paths=ws, start_background_probes=False)
-    app.state.runtime._closed = True
+    app = create_app(paths=ws, start_background_probes=False, start_worker=False)
 
     async def _scenario() -> None:
         transport = httpx.ASGITransport(app=app)
@@ -1231,6 +1226,7 @@ def test_web_api_model_requirements_reports_amd_vulkan_backend(
         asyncio.run(_scenario())
     finally:
         app.state.runtime.shutdown()
+
 
 
 def test_reveal_in_folder_windows_shell_api_unc_normalization_and_parent_fallback(
@@ -1297,8 +1293,7 @@ def test_reveal_in_folder_windows_shell_api_unc_normalization_and_parent_fallbac
 
     ws = WorkspacePaths(tmp_path / "open_folder_ws")
     ws.ensure_runtime_dirs()
-    app = create_app(paths=ws, start_background_probes=False)
-    app.state.runtime._closed = True
+    app = create_app(paths=ws, start_background_probes=False, start_worker=False)
     vid = tmp_path / "sample-nas.mp4"
     vid.write_bytes(b"v")
     ids, _, _ = app.state.runtime.store.submit_batch(
@@ -1332,6 +1327,7 @@ def test_reveal_in_folder_windows_shell_api_unc_normalization_and_parent_fallbac
         asyncio.run(_scenario())
     finally:
         app.state.runtime.shutdown()
+
 
 
 def test_large_batch_folder_scan_offloop_submit_and_coalesced_sse(
@@ -1378,8 +1374,7 @@ def test_large_batch_folder_scan_offloop_submit_and_coalesced_sse(
     #    and coalesce > 20 newly submitted jobs into a single `submitted_batch` SSE resync event.
     ws = WorkspacePaths(tmp_path / "batch_2k_ws")
     ws.ensure_runtime_dirs()
-    app = create_app(paths=ws, start_background_probes=False)
-    app.state.runtime._closed = True
+    app = create_app(paths=ws, start_background_probes=False, start_worker=False)
 
     batch_dir = tmp_path / "batch_505"
     batch_dir.mkdir()
@@ -1612,3 +1607,57 @@ def test_large_batch_folder_scan_offloop_submit_and_coalesced_sse(
         asyncio.run(_scenario())
     finally:
         app.state.runtime.shutdown()
+
+
+def test_web_api_rejects_outputs_dir_and_guards_settings_and_mux(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    ws = WorkspacePaths(tmp_path / "web_audit_guards_ws")
+    ws.ensure_runtime_dirs()
+    app = create_app(paths=ws, start_background_probes=False, start_worker=False)
+    rt = app.state.runtime
+    vid = tmp_path / "sample-guard.mp4"
+    vid.write_bytes(b"v")
+
+    async def _scenario() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:2233") as client:
+            # 1. `outputs/` internal archive dir is rejected upfront on both preflight and submit.
+            r_pre = await client.post(
+                "/api/jobs/preflight",
+                json={"video_paths": [str(vid)], "mode": "zh", "output_dir": str(ws.outputs_dir / "nested")},
+            )
+            assert r_pre.status_code == 400 and r_pre.json()["code"] == "INVALID_OUTPUT_PATH"
+            r_sub = await client.post(
+                "/api/jobs",
+                json={"video_paths": [str(vid)], "mode": "zh", "output_dir": str(ws.outputs_dir)},
+            )
+            assert r_sub.status_code == 400 and r_sub.json()["code"] == "INVALID_OUTPUT_PATH"
+
+            # 2. Invalid `HF_ENDPOINT` is rejected cleanly with HTTP 400.
+            r_bad_hf = await client.post("/api/settings", json={"HF_ENDPOINT": "ftp://invalid.example"})
+            assert r_bad_hf.status_code == 400
+
+            # 3. Settings writes are blocked with 409 while storage cleanup is active.
+            rt._storage_cleaning = True
+            try:
+                r_busy = await client.post("/api/settings", json={"TARGET_LANG": "English"})
+                assert r_busy.status_code == 409 and r_busy.json()["code"] == "STORAGE_CLEANUP_IN_PROGRESS"
+                r_auto = await client.post("/api/update/auto-check", json={"enabled": False})
+                assert r_auto.status_code == 409 and r_auto.json()["code"] == "STORAGE_CLEANUP_IN_PROGRESS"
+            finally:
+                rt._storage_cleaning = False
+
+            # 4. MKV mux rejects while software or model update is running.
+            monkeypatch.setattr(rt.updater, "is_updating", lambda: True)
+            r_mux_u = await client.post("/api/jobs/any-id/mux", json={"mode": "zh"})
+            assert r_mux_u.status_code == 409 and r_mux_u.json()["code"] == "UPDATE_IN_PROGRESS"
+            monkeypatch.setattr(rt.updater, "is_updating", lambda: False)
+            monkeypatch.setattr(rt.model_updater, "is_updating", lambda: True)
+            r_mux_m = await client.post("/api/jobs/any-id/mux", json={"mode": "zh"})
+            assert r_mux_m.status_code == 409 and r_mux_m.json()["code"] == "MODEL_UPDATE_IN_PROGRESS"
+
+    try:
+        asyncio.run(_scenario())
+    finally:
+        rt.shutdown()

@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 import os
 import threading
+import time
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -17,12 +17,16 @@ from core.errors import (
     JobCancelledError,
     extract_http_error_detail,
     redact_sensitive_text,
-    redact_url_credentials as redact_url_credentials,
 )
 from core.hub import build_async_http_client, build_sync_http_client
 from core.settings import ConfigSnapshot, normalize_base_url
 
-logger = logging.getLogger(__name__)
+_CONTEXT_OVERFLOW_TOKENS = (
+    "context_length_exceeded",
+    "maximum context length",
+    "context window",
+    "too many tokens",
+)
 
 _POLICY_REFUSAL_TOKENS = (
     "content_filter",
@@ -100,10 +104,12 @@ def _raise_embedded_api_error(
 
 
 def _extract_chat_completion_text(
-    data: dict[str, Any],
+    data: Any,
     *,
     extra_secrets: tuple[str, ...] = (),
 ) -> str:
+    if not isinstance(data, dict):
+        raise ResponseTruncatedError(f"API 返回了非对象 JSON 响应：{type(data).__name__}")
     top_err = data.get("error")
     if isinstance(top_err, dict):
         _raise_embedded_api_error(top_err, extra_secrets=extra_secrets)
@@ -202,6 +208,8 @@ def call_openai_chat(
                         "CONTENT_POLICY_BLOCKED",
                         f"API 服务商内容策略拦截了请求（HTTP {resp.status_code}），建议更换无审查模型或使用本地翻译。",
                     )
+                if resp.status_code == 400 and any(tok in lower_err for tok in _CONTEXT_OVERFLOW_TOKENS):
+                    raise ResponseTruncatedError("API 请求超出模型上下文窗口")
                 resp.raise_for_status()
             return _extract_chat_completion_text(resp.json(), extra_secrets=(api_key,))
 
@@ -219,8 +227,12 @@ def call_openai_chat(
             if attempt == 2:
                 raise
             last_exc = exc
-        if cancel_event is not None and cancel_event.wait(timeout=1.5 * (attempt + 1)):
-            raise JobCancelledError("任务已取消")
+        delay_s = 1.5 * (attempt + 1)
+        if cancel_event is not None:
+            if cancel_event.wait(timeout=delay_s):
+                raise JobCancelledError("任务已取消")
+        else:
+            time.sleep(delay_s)
     assert last_exc is not None
     raise last_exc
 

@@ -36,6 +36,8 @@ def test_fatal_cuda_error_catches_ggml_and_llama_native_failures() -> None:
 
 
 def test_gpu_coordinator_evicts_previous_owner_on_stage_switch() -> None:
+    from core.errors import AppError
+
     gpu = GpuCoordinator()
     evicted: list[str] = []
     gpu.register_evict_hook("asr", lambda: evicted.append("asr") or True)
@@ -47,11 +49,14 @@ def test_gpu_coordinator_evicts_previous_owner_on_stage_switch() -> None:
 
     evicted.clear()
     with gpu.lease("llm"):
-        with gpu.lease("llm"):
-            snap = gpu.status_snapshot()
-            assert snap["owner"] == "llm"
-            assert snap["active_leases"] == 2
-    assert evicted == ["asr"]
+        snap = gpu.status_snapshot()
+        assert snap["owner"] == "llm"
+        assert snap["active_leases"] == 1
+        assert evicted == ["asr"]
+        with pytest.raises(AppError) as exc_info:
+            with gpu.lease("llm", timeout_s=0.1):
+                pass
+        assert exc_info.value.code == "GPU_WAIT_TIMEOUT"
 
 
 def test_media_fingerprint_distinguishes_different_file_sizes(tmp_path: Path) -> None:
@@ -1115,19 +1120,19 @@ def test_multitrack_audio_selection_prefers_japanese_main_track_and_maps_ffmpeg(
     import wave
 
     from core import media as media_mod
-    from core.media import AudioStreamInfo, extract_audio_16k_wav, probe_media_info, select_preferred_japanese_audio_stream
+    from core.media import AudioStreamInfo, extract_audio_16k_wav, probe_media_info, select_preferred_audio_stream
 
     s_eng = AudioStreamInfo(stream_index=1, audio_ordinal=0, language="eng", title="English Dub", is_default=True)
     s_jpn_comm = AudioStreamInfo(stream_index=2, audio_ordinal=1, language="jpn", title="Director Commentary", is_comment=True)
     s_jpn_main = AudioStreamInfo(stream_index=3, audio_ordinal=2, language="jpn", title="Japanese 2.0", is_default=False)
 
-    picked = select_preferred_japanese_audio_stream([s_eng, s_jpn_comm, s_jpn_main])
+    picked = select_preferred_audio_stream([s_eng, s_jpn_comm, s_jpn_main], preferred_lang="ja")
     assert picked == s_jpn_main
 
     # When no Japanese track exists, keep default non-commentary track.
     s_unk = AudioStreamInfo(stream_index=1, audio_ordinal=0, language="und", is_default=True)
     s_comm = AudioStreamInfo(stream_index=2, audio_ordinal=1, language="und", title="副音声")
-    assert select_preferred_japanese_audio_stream([s_unk, s_comm]) == s_unk
+    assert select_preferred_audio_stream([s_unk, s_comm], preferred_lang="ja") == s_unk
 
     # Verify probe_media_info parses ffprobe JSON and selects track #1 (jpn).
     ffprobe_json = json.dumps(
@@ -1260,7 +1265,9 @@ def test_amd_vulkan_gpu_discovery_dxgi_normalization_and_error_classification(
     assert all(a["name"] != "Microsoft Basic Render Driver" for a in normalized)
 
     monkeypatch.setattr(gpu_mod, "_enum_dxgi_hardware_adapters", lambda: normalized)
-    amd_devs = gpu_mod.probe_amd_gpus()
+    vk_devs = gpu_mod.probe_vulkan_gpus(include_non_amd=False)
+    amd_devs = [d for d in vk_devs if d.vendor == "amd"]
+    assert len(vk_devs) == 3
     assert len(amd_devs) == 2
     assert amd_devs[0].name == "AMD Radeon RX 7800 XT"
     assert amd_devs[0].index == 0
@@ -1537,19 +1544,25 @@ def test_hub_vulkan_runtime_selection_legacy_cuda_compat_and_install(
     enc_forced = moss_mod.MossAudioEncoderGgml(fake_libs, tmp_path / "mmproj.gguf", allow_non_amd_vulkan=True)
     assert enc_forced.device_name == "Vulkan2" and enc_forced.gpu_dev == "dev_nv_vk"
 
-    # Model updater default trial-load forwards `allow_non_amd_vulkan` according to `GPU_BACKEND`.
+    # Model updater default trial-load runs in an isolated subprocess and forwards `allow_non_amd_vulkan`.
     from core import model_updater as mu_mod
 
     seen_trial_flags: list[bool] = []
 
-    class _FakeTrialEngine:
-        def __init__(self, **kw: Any) -> None:
-            seen_trial_flags.append(bool(kw.get("allow_non_amd_vulkan", False)))
+    def _fake_subproc_trial(
+        _rt_dir: Path,
+        _model_path: Path,
+        _mmproj_path: Path,
+        *,
+        gpu_index: int = 0,
+        backend: str = "",
+        allow_non_amd_vulkan: bool = False,
+        timeout_s: float = 120.0,
+    ) -> None:
+        del gpu_index, backend, timeout_s
+        seen_trial_flags.append(bool(allow_non_amd_vulkan))
 
-        def close(self) -> None:
-            return None
-
-    monkeypatch.setattr(moss_mod, "MossGgmlEngine", _FakeTrialEngine)
+    monkeypatch.setattr(mu_mod, "trial_load_asr_model_subprocess", _fake_subproc_trial)
     upd_mgr = mu_mod.AsrModelUpdateManager(ws, settings)
     upd_mgr._default_trial_load(rt_dir, tmp_path / "m.gguf", tmp_path / "mmproj.gguf")
     settings.save({"GPU_BACKEND": "vulkan"})
@@ -1573,20 +1586,7 @@ def test_hub_vulkan_runtime_selection_legacy_cuda_compat_and_install(
     # IGPU-only system yields zero discrete GPUs (both AMD and Intel iGPUs).
     assert hub_mod.select_ggml_discrete_devices([raw_ggml_devs[0]], backend="vulkan", allow_non_amd_vulkan=True) == ([], "")
 
-    # Text line parser accepts Intel Arc in auto mode and rejects non-AMD/Intel Vulkan in auto mode.
-    intel_lines, intel_prim = hub_mod.parse_llama_device_lines(
-        ["  Vulkan0: Intel(R) Arc(TM) A770 (16384 MiB, 14000 MiB free)"],
-        backend="vulkan",
-        allow_non_amd_vulkan=False,
-    )
-    assert len(intel_lines) == 1 and intel_prim == "Vulkan0"
-    assert hub_mod.parse_llama_device_lines(
-        ["  Vulkan0: NVIDIA GeForce GTX 1060 (6144 MiB, 5600 MiB free)"],
-        backend="vulkan",
-        allow_non_amd_vulkan=False,
-    ) == ([], "")
-
-    # Non-zero exit code from either `--list-devices` or subprocess ggml probe must fail loudly even with stdout.
+    # Non-zero exit code from subprocess ggml probe must fail loudly even with stdout.
     import subprocess as sp_mod
 
     orig_run = hub_mod.subprocess.run
@@ -1596,15 +1596,10 @@ def test_hub_vulkan_runtime_selection_legacy_cuda_compat_and_install(
         lambda cmd, **_kw: sp_mod.CompletedProcess(
             cmd,
             1,
-            stdout=(
-                "  Vulkan0: AMD Radeon RX 7800 XT (16368 MiB, 14800 MiB free)\n"
-                f'{hub_mod.GGML_PROBE_JSON_PREFIX}{{"ok": true, "devices": []}}\n'
-            ),
+            stdout=f'{hub_mod.GGML_PROBE_JSON_PREFIX}{{"ok": true, "devices": []}}\n',
             stderr="crash",
         ),
     )
-    with pytest.raises(FatalCudaError, match="异常退出"):
-        hub_mod.probe_llama_gpu_devices(rt_dir / server_name, backend="vulkan")
     with pytest.raises(FatalCudaError, match="异常退出"):
         hub_mod.probe_ggml_discrete_gpus(rt_dir, backend="vulkan")
     monkeypatch.setattr(hub_mod.subprocess, "run", orig_run)
@@ -1629,7 +1624,6 @@ def test_hub_vulkan_runtime_selection_legacy_cuda_compat_and_install(
         cudart_url="",
         cudart_sha256="",
         backend="vulkan",
-        required_backend_dll=hub_mod.REQUIRED_VULKAN_DLL,
         size_hint="~37 MB",
     )
     monkeypatch.setattr(hub_mod, "PINNED_VULKAN_RUNTIME", fake_vk_spec)
@@ -3370,3 +3364,142 @@ def test_network_media_path_matrix_and_runner_sequential_read_forwarding(
         assert "跳过顺序视频轨读取" in run_log.read_text(encoding="utf-8")
     finally:
         store.close()
+
+
+def test_audit_p0_p1_error_redaction_hf_endpoint_and_trial_load_subprocess(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import subprocess as sp_mod
+
+    import httpx
+
+    from core import hub as hub_mod
+    from core import model_updater as mu_mod
+    from core.errors import classify_job_error, is_fatal_cuda_error
+    from core.settings import SPEC_BY_KEY, SettingsManager, validate_hf_endpoint
+
+    # 1. `httpx.ProxyError` classifies as NETWORK_ERROR and redacts HTTP/SOCKS5 credentials;
+    #    AppError, ValueError, and PIPELINE_ERROR also redact credentials.
+    from core.errors import AppError
+
+    code_p, msg_p = classify_job_error(httpx.ProxyError("tunnel http://alice:supersecret@127.0.0.1:7890 failed"))
+    assert code_p == "NETWORK_ERROR" and "supersecret" not in msg_p
+    code_s, msg_s = classify_job_error(httpx.ProxyError("tunnel socks5://alice:sockspw@127.0.0.1:1080 failed"))
+    assert code_s == "NETWORK_ERROR" and "sockspw" not in msg_s
+    code_app, msg_app = classify_job_error(AppError("NET_ERR", "via socks5h://u:apppw@127.0.0.1:1080"))
+    assert code_app == "NET_ERR" and "apppw" not in msg_app
+    code_g, msg_g = classify_job_error(RuntimeError("failed via http://bob:mysecretpw@127.0.0.1:8080"))
+    assert code_g == "PIPELINE_ERROR" and "mysecretpw" not in msg_g
+    net_msg, net_raw = hub_mod.format_network_error(
+        AppError("NET_ERR", "connect socks5://u:secret99@127.0.0.1:1080"), action="下载"
+    )
+    assert "secret99" not in net_msg and "secret99" not in net_raw
+    val_msg, val_raw = hub_mod.format_network_error(
+        ValueError("bad proxy socks5h://u:valpw88@127.0.0.1:1080"), action="下载"
+    )
+    assert "valpw88" not in val_msg and "valpw88" not in val_raw
+
+    # 2. Underscore `OUT_OF_DEVICE_MEMORY` is caught by `is_fatal_cuda_error`.
+    assert is_fatal_cuda_error(RuntimeError("ggml_vulkan: VK_ERROR_OUT_OF_DEVICE_MEMORY"))
+
+    # 3. Retired `HF_HOME` is removed from SETTINGS_SPECS; `validate_hf_endpoint` validates URLs strictly.
+    assert "HF_HOME" not in SPEC_BY_KEY
+    assert validate_hf_endpoint("") == ""
+    assert validate_hf_endpoint("https://hf-mirror.com/") == "https://hf-mirror.com"
+    with pytest.raises(ValueError):
+        validate_hf_endpoint("ftp://bad.example")
+    with pytest.raises(ValueError):
+        validate_hf_endpoint("not-a-valid-url")
+
+    # 4. Real `python -m asr.worker --probe-devices` subprocess imports cleanly and emits structured JSON prefix.
+    import os
+    import sys
+
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    probe_env = dict(os.environ)
+    probe_env["PYTHONPATH"] = src_dir + os.pathsep + probe_env.get("PYTHONPATH", "")
+    probe_env["PYTHONIOENCODING"] = "utf-8"
+    empty_rt = tmp_path / "empty_rt"
+    empty_rt.mkdir()
+    real_probe = sp_mod.run(
+        [sys.executable, "-m", "asr.worker", "--probe-devices", str(empty_rt)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30.0,
+        env=probe_env,
+    )
+    assert "ImportError" not in real_probe.stderr
+    prefix_lines = [ln for ln in real_probe.stdout.splitlines() if ln.startswith(hub_mod.GGML_PROBE_JSON_PREFIX)]
+    assert len(prefix_lines) == 1
+    parsed_probe = json.loads(prefix_lines[0][len(hub_mod.GGML_PROBE_JSON_PREFIX):])
+    assert parsed_probe["ok"] is False and "error" in parsed_probe
+
+    # 5. `trial_load_asr_model_subprocess` forwards `--gpu-index`, `--backend`, and `CUDA_DEVICE_ORDER`.
+    from asr.worker import _parse_trial_load_flags
+    from core.gpu import GpuDeviceInfo
+
+    assert _parse_trial_load_flags(["--gpu-index", "1", "--backend", "cuda", "--allow-non-amd-vulkan"]) == (
+        1,
+        "cuda",
+        True,
+    )
+    seen_calls: list[tuple[list[str], dict[str, str]]] = []
+
+    def _fake_run(cmd: list[str], **kw: Any) -> sp_mod.CompletedProcess[str]:
+        seen_calls.append((list(cmd), dict(kw.get("env") or {})))
+        return sp_mod.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+    monkeypatch.setattr(mu_mod.subprocess, "run", _fake_run)
+    mu_mod.trial_load_asr_model_subprocess(
+        tmp_path / "rt",
+        tmp_path / "m.gguf",
+        tmp_path / "p.gguf",
+        gpu_index=1,
+        backend="cuda",
+        allow_non_amd_vulkan=False,
+    )
+    assert seen_calls
+    cmd0, env0 = seen_calls[0]
+    assert "--trial-load" in cmd0
+    assert cmd0[cmd0.index("--gpu-index") + 1] == "1"
+    assert cmd0[cmd0.index("--backend") + 1] == "cuda"
+    assert env0.get("CUDA_DEVICE_ORDER") == "PCI_BUS_ID"
+
+    # `_resolve_trial_load_target` passes real multi-GPU index & backend matching formal ASR selection.
+    ws_trial = WorkspacePaths(tmp_path / "trial_target_ws")
+    ws_trial.ensure_runtime_dirs()
+    snap_trial = SettingsManager(ws_trial).current()
+    rtx_idx1 = GpuDeviceInfo(index=1, name="RTX 4060 Ti", total_mb=8188, free_mb=7200, used_mb=988, compute_cap="8.9")
+    monkeypatch.setattr(
+        mu_mod,
+        "select_runtime_spec",
+        lambda *_a, **_kw: (hub_mod.PINNED_CUDA13_RUNTIME, [rtx_idx1]),
+    )
+    assert mu_mod._resolve_trial_load_target(ws_trial, snap_trial) == (1, "cuda", False)
+
+    monkeypatch.setattr(
+        mu_mod.subprocess,
+        "run",
+        lambda cmd, **_kw: sp_mod.CompletedProcess(cmd, 1, stdout="", stderr="bad gguf\n"),
+    )
+    with pytest.raises(FatalCudaError, match="bad gguf"):
+        mu_mod.trial_load_asr_model_subprocess(tmp_path / "rt", tmp_path / "m.gguf", tmp_path / "p.gguf")
+
+    # 6. `WorkspaceInstanceLock._sweep_disposable_tmp()` skips `tmp/mux/` while cross-process `mux.lock` is held.
+    from core.mux import acquire_mux_slot
+    from core.paths import WorkspaceInstanceLock
+
+    ws_mux = WorkspacePaths(tmp_path / "mux_sweep_ws")
+    ws_mux.ensure_runtime_dirs()
+    active_mux_stage = ws_mux.mux_tmp_dir / "active-stage"
+    active_mux_stage.mkdir(parents=True, exist_ok=True)
+    stage_srt = active_mux_stage / "track.srt"
+    stage_srt.write_text("1\n00:00:00,500 --> 00:00:01,500\nhi\n", encoding="utf-8")
+
+    inst_lock = WorkspaceInstanceLock(ws_mux)
+    with acquire_mux_slot(ws_mux, timeout_s=0.2):
+        inst_lock._sweep_disposable_tmp(preserve_job_ids=set())
+        assert stage_srt.is_file(), "Active mux staging dir must not be deleted while mux.lock is held"
+    inst_lock._sweep_disposable_tmp(preserve_job_ids=set())
+    assert not ws_mux.mux_tmp_dir.exists()

@@ -14,17 +14,17 @@ from pathlib import Path
 from typing import Any
 
 from asr.cache import ASR_CACHE_DB_NAME, ASR_CACHE_SCHEMA
-from core.hub import (
+from core.hub import find_local_gguf_safe, repo_dir_slug
+from core.hub_cache import (
     OFFICIAL_RETIRED_HF_REPOS,
     delete_hub_obsolete_files,
     delete_hub_obsolete_revisions,
-    find_local_gguf_safe,
-    repo_dir_slug,
     scan_hub_obsolete_revisions,
 )
 from core.model_updater import collect_asr_model_protection
 from core.paths import (
     WorkspacePaths,
+    format_byte_size,
     has_reparse_point_between,
     is_reparse_point,
     is_safe_workspace_path,
@@ -71,7 +71,7 @@ _FLAT_MODEL_ALLOWED_NAMES = frozenset(
 )
 _FLAT_MODEL_ALLOWED_META_DIRS = frozenset({".cache", ".huggingface"})
 
-# Derived from the single official historical repo list in `core.hub`.
+# Derived from the single official historical repo list in `core.hub_cache`.
 _OFFICIAL_RETIRED_FLAT_DIRS: frozenset[str] = frozenset(
     repo_dir_slug(repo).lower() for repo in OFFICIAL_RETIRED_HF_REPOS
 )
@@ -99,7 +99,7 @@ STORAGE_CATEGORIES: tuple[StorageCategorySpec, ...] = (
         id="temp_and_uv",
         group="recommended",
         label="临时文件与安装缓存",
-        description="已完成任务的临时切片、uv 安装缓存及非待应用更新暂存（自动保留运行/暂停/失败任务音频）。",
+        description="已完成任务的临时音频与封装暂存、uv 安装缓存及非待应用更新暂存（自动保留运行/暂停/失败任务音频）。",
         default_checked=True,
     ),
     StorageCategorySpec(
@@ -151,14 +151,13 @@ class StorageProtection:
     model_protection_reason: str = ""
     protected_model_files: frozenset[Path] = frozenset()
     protected_hf_repos: frozenset[str] = frozenset()
-    active_asr_in_managed: bool = False
     active_asr_present: bool = False
 
 
 @dataclass(frozen=True)
 class ObsoleteModelItem:
     item_id: str
-    kind: str  # "asr_managed" | "hub" | "flat"
+    kind: str  # "asr_managed" | "hub" | "hub_file" | "flat"
     label: str
     size_bytes: int
     file_count: int
@@ -168,15 +167,7 @@ class ObsoleteModelItem:
 
 
 def format_storage_size(num_bytes: int) -> str:
-    size = max(0, int(num_bytes))
-    for threshold, suffix, fmt in (
-        (1024**3, "GB", ".2f"),
-        (1024**2, "MB", ".1f"),
-        (1024, "KB", ".0f"),
-    ):
-        if size >= threshold:
-            return f"{size / threshold:{fmt}} {suffix}"
-    return f"{size} B"
+    return format_byte_size(num_bytes, binary=True)
 
 
 def _scan_tree_lstat(root: Path, *, workspace_root: Path) -> tuple[int, int]:
@@ -573,7 +564,6 @@ def build_storage_protection(
             model_protection_reason="配置文件读取异常，已暂禁未使用的模型清理以防误删。",
             protected_model_files=frozenset(extra_protected_model_files),
             protected_hf_repos=frozenset(),
-            active_asr_in_managed=False,
             active_asr_present=False,
         )
 
@@ -636,14 +626,12 @@ def build_storage_protection(
         model_protection_reason=reason,
         protected_model_files=frozenset(protected_files),
         protected_hf_repos=frozenset(protected_repos),
-        active_asr_in_managed=active_in_managed,
         active_asr_present=active_asr is not None,
     )
 
 
 def _is_managed_weight_filename(name: str) -> bool:
-    low = name.lower()
-    return low.endswith(".gguf") or low.endswith(".gguf.part") or low.endswith(".part")
+    return name.lower().endswith((".gguf", ".part"))
 
 
 def _scan_obsolete_models(
@@ -839,6 +827,7 @@ class _ScopedRule:
     path: Path
     allowed_root: Path
     mode: str  # "all_keep_root" | "all_rm_root" | "legacy12_asr" | "bucket_asr" | "llm_cache" | "output_archive" | "old_logs" | "uv_cache"
+    precomputed_archive: tuple[list[Path], list[Path]] | None = None
 
 
 def _is_ceiling_json_file(path: Path) -> bool:
@@ -1089,7 +1078,11 @@ def _run_scoped_rule(
         return (total_b, total_c, skipped)
 
     if mode == "output_archive":
-        verified = _collect_verified_output_archive_files(target, workspace_root=paths.root)
+        verified = (
+            rule.precomputed_archive
+            if (not execute and rule.precomputed_archive is not None)
+            else _collect_verified_output_archive_files(target, workspace_root=paths.root)
+        )
         if verified is None:
             return (0, 0, 1 if execute else 0)
         files_to_delete, dirs_to_prune = verified
@@ -1206,16 +1199,17 @@ def _build_category_plans(
             pass
     if paths.mux_tmp_dir.is_dir() and not has_reparse_point_between(paths.mux_tmp_dir, workspace_root=paths.root):
         mux_idle = True
-        try:
-            from filelock import FileLock, Timeout
+        if paths.mux_lock_path.exists():
+            try:
+                from filelock import FileLock, Timeout
 
-            probe_lock = FileLock(str(paths.mux_lock_path), timeout=0.0)
-            probe_lock.acquire()
-            probe_lock.release()
-        except Timeout:
-            mux_idle = False
-        except OSError:
-            pass
+                probe_lock = FileLock(str(paths.mux_lock_path), timeout=0.0)
+                probe_lock.acquire()
+                probe_lock.release()
+            except Timeout:
+                mux_idle = False
+            except OSError:
+                pass
         if mux_idle:
             temp_rules.append(_ScopedRule(paths.mux_tmp_dir, paths.mux_tmp_dir, "all_keep_root"))
     pending_update = paths.updates_tmp_dir / "pending-update.json"
@@ -1269,8 +1263,11 @@ def _build_category_plans(
                 ep = Path(entry.path)
                 if entry.name in protection.protected_output_dirs:
                     continue
-                if _collect_verified_output_archive_files(ep, workspace_root=paths.root) is not None:
-                    output_rules.append(_ScopedRule(ep, paths.outputs_dir, "output_archive"))
+                verified = _collect_verified_output_archive_files(ep, workspace_root=paths.root)
+                if verified is not None:
+                    output_rules.append(
+                        _ScopedRule(ep, paths.outputs_dir, "output_archive", precomputed_archive=verified)
+                    )
         except OSError:
             pass
 

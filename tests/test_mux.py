@@ -6,6 +6,8 @@ import json
 import subprocess
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +24,7 @@ from core.mux import (
     probe_mux_streams,
     run_mkv_mux,
 )
-from core.paths import WorkspacePaths
+from core.paths import WorkspaceInstanceLock, WorkspacePaths
 from core.settings import SettingsManager
 from core.storage import build_storage_protection, scan_storage
 from core.store import JobStore, NewJobRequest
@@ -144,6 +146,42 @@ def _seed_done_video_job(
         return jid
     finally:
         store.close()
+
+
+def test_cli_mux_protects_staged_tracks_when_last_window_exits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ws = WorkspacePaths(tmp_path / "mux_exit_ws")
+    ws.ensure_runtime_dirs()
+    video = tmp_path / "sample-a.mp4"
+    _make_sample_mp4_with_mov_text(video)
+    jid = _seed_done_video_job(ws, video, translations=["测试译文"])
+    args = ["jobs", "mux", jid, "--json"]
+
+    with acquire_mux_slot(ws):
+        assert run_cli([*args, "--dry-run"], paths=ws) == 0
+        assert json.loads(capsys.readouterr().out)["dry_run"] is True
+    assert not list(ws.mux_tmp_dir.glob("*"))
+
+    window = WorkspaceInstanceLock(ws)
+    window.acquire()
+    original_gate = WorkspaceInstanceLock.gate_lock
+
+    @contextmanager
+    def gate_then_exit(lock: WorkspaceInstanceLock, *, timeout_s: float) -> Iterator[None]:
+        with original_gate(lock, timeout_s=timeout_s):
+            yield
+        # Force the exit sweep exactly between staging and the FFmpeg call.
+        tracks = list(ws.mux_tmp_dir.glob("*/*.srt"))
+        assert tracks
+        window.release()
+        assert all(track.is_file() for track in tracks)
+
+    monkeypatch.setattr(WorkspaceInstanceLock, "gate_lock", gate_then_exit)
+    assert run_cli(args, paths=ws) == 0
+    assert not window.slot_file.exists()
+    assert Path(json.loads(capsys.readouterr().out)["output_path"]).is_file()
+    assert not list(ws.mux_tmp_dir.glob("*"))
 
 
 def test_real_ffmpeg_mkv_mux_dual_tracks_preserves_forced_flags_and_font_attachments(

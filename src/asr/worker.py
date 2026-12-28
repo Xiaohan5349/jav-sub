@@ -1,4 +1,4 @@
-"""Resident CUDA MOSS ASR worker subprocess and parent IPC client."""
+"""Resident GPU (CUDA / Vulkan) MOSS ASR worker subprocess and parent IPC client."""
 
 from __future__ import annotations
 
@@ -84,7 +84,18 @@ class AsrWorkerManager:
             self._loaded_cold_single = False
         if proc is None:
             return True
+
+        def _close_pipes(*, close_stdout: bool = True) -> None:
+            pipes = (getattr(proc, "stdin", None), getattr(proc, "stdout", None)) if close_stdout else (getattr(proc, "stdin", None),)
+            for pipe in pipes:
+                if pipe is not None and not getattr(pipe, "closed", False):
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
+
         if proc.poll() is not None:
+            _close_pipes()
             return True
         if not force:
             try:
@@ -93,19 +104,20 @@ class AsrWorkerManager:
                     proc.stdin.flush()
                     proc.stdin.close()
                 proc.wait(timeout=4.0)
+                _close_pipes()
                 return True
             except Exception:
                 pass
         else:
-            try:
-                if proc.stdin and not proc.stdin.closed:
-                    proc.stdin.close()
-            except Exception:
-                pass
+            _close_pipes(close_stdout=False)
         stopped = terminate_process_tree(proc, timeout_s=5.0)
         if not stopped and proc.poll() is None:
+            # Child is still alive and another thread may hold stdout's BufferedReader lock in readline();
+            # skip closing stdout so cancellation/cleanup never deadlocks.
+            _close_pipes(close_stdout=False)
             self.gpu.record_stuck_process("asr", proc)
             return False
+        _close_pipes()
         return True
 
     def _ensure_worker_stopped(self, *, force: bool = False) -> None:
@@ -182,6 +194,7 @@ class AsrWorkerManager:
         model_sha256: str = "",
         mmproj_sha256: str = "",
         gpu_index: int = 0,
+        backend: str = "",
         allow_non_amd_vulkan: bool = False,
         n_seq_max: int = 1,
         n_ctx: int = DEFAULT_BASE_N_CTX,
@@ -195,6 +208,7 @@ class AsrWorkerManager:
         req_ctx = int(n_ctx)
         req_unified = bool(kv_unified) if req_seq_max > 1 else False
         req_auto = bool(auto_fallback_parallel)
+        eff_backend = str(backend or "").strip().lower()
         base_key = (
             str(runtime_dir),
             str(model_path),
@@ -202,6 +216,7 @@ class AsrWorkerManager:
             str(model_sha256 or "").lower(),
             str(mmproj_sha256 or "").lower(),
             int(gpu_index),
+            eff_backend,
             bool(allow_non_amd_vulkan),
         )
         with self._lock:
@@ -238,7 +253,7 @@ class AsrWorkerManager:
         src_dir = str((self.paths.root / "src").resolve())
         env["PYTHONPATH"] = src_dir + os.pathsep + env.get("PYTHONPATH", "")
         env["PYTHONIOENCODING"] = "utf-8"
-        if int(gpu_index) > 0:
+        if eff_backend != "vulkan":
             env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
 
         log_path = self.paths.logs_dir / f"asr-worker-{int(time.time())}.log"
@@ -275,6 +290,7 @@ class AsrWorkerManager:
                 "model_path": str(model_path),
                 "mmproj_path": str(mmproj_path),
                 "gpu_index": int(gpu_index),
+                "backend": eff_backend,
                 "allow_non_amd_vulkan": bool(allow_non_amd_vulkan),
                 "n_seq_max": req_seq_max,
                 "n_ctx": req_ctx,
@@ -446,7 +462,7 @@ class AsrWorkerManager:
         on_warning: Callable[[str], None] | None = None,
         out_degraded_ranges: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
-        """Transcribe audio chunks on CUDA with content-addressed caching."""
+        """Transcribe audio chunks on GPU (CUDA / Vulkan) with content-addressed caching."""
         if not chunks:
             return []
         with AsrChunkCache(
@@ -476,7 +492,7 @@ class AsrWorkerManager:
         on_warning: Callable[[str], None] | None = None,
         out_degraded_ranges: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
-        # Inspect local active model identity strictly offline before touching CUDA or Hub.
+        # Inspect local active model identity strictly offline before touching GPU or Hub.
         local_pair = inspect_local_asr_pair(self.paths, snapshot, allow_compute_hash=True)
         sig = (
             compute_asr_signature(
@@ -649,9 +665,10 @@ class AsrWorkerManager:
 
         min_vram = int(snapshot.get("GPU_MIN_PHYSICAL_VRAM_MB", DEFAULT_MIN_PHYSICAL_VRAM_MB))
         selected_gpu = require_cuda_gpu(gpu_index=0, min_physical_vram_mb=min_vram, snapshot=snapshot)
+        worker_backend = str(getattr(selected_gpu, "backend", "") or "").strip().lower()
         worker_gpu_index = (
             int(selected_gpu.index)
-            if selected_gpu is not None and getattr(selected_gpu, "backend", "") == "cuda"
+            if selected_gpu is not None and worker_backend == "cuda"
             else 0
         )
 
@@ -711,6 +728,7 @@ class AsrWorkerManager:
             str(model_sha256 or "").lower(),
             str(mmproj_sha256 or "").lower(),
             int(worker_gpu_index),
+            worker_backend,
             bool(allow_non_amd_vk),
         )
 
@@ -767,6 +785,7 @@ class AsrWorkerManager:
                     model_sha256=model_sha256,
                     mmproj_sha256=mmproj_sha256,
                     gpu_index=worker_gpu_index,
+                    backend=worker_backend,
                     allow_non_amd_vulkan=allow_non_amd_vk,
                     n_seq_max=asr_plan.parallel,
                     n_ctx=asr_plan.n_ctx,
@@ -803,6 +822,7 @@ class AsrWorkerManager:
                             model_sha256=model_sha256,
                             mmproj_sha256=mmproj_sha256,
                             gpu_index=worker_gpu_index,
+                            backend=worker_backend,
                             allow_non_amd_vulkan=allow_non_amd_vk,
                             n_seq_max=1,
                             n_ctx=DEFAULT_BASE_N_CTX,
@@ -879,6 +899,8 @@ class AsrWorkerManager:
                             max(rs, min(ch.end_s, ch.start_s + float(rng.get("end", ch.duration_s)))),
                             4,
                         )
+                        if re_ <= rs:
+                            continue
                         reason = str(
                             rng.get("reason") or ("loop_detected" if loop_flag else "truncated_at_cap")
                         )
@@ -1546,6 +1568,7 @@ def run_worker_stdio_loop() -> int:
                         kv_unified=bool(req.get("kv_unified", False)),
                         auto_fallback_parallel=bool(req.get("auto_fallback_parallel", False)),
                         gpu_device_index=int(req.get("gpu_index", 0)),
+                        backend=str(req.get("backend", "")),
                         allow_non_amd_vulkan=bool(req.get("allow_non_amd_vulkan", False)),
                     )
                     sys.stdout.write(
@@ -1752,7 +1775,8 @@ def run_worker_stdio_loop() -> int:
 
 def run_device_probe_cli(runtime_dir: Path) -> int:
     """Short-lived CLI probe returning discrete `GGML_BACKEND_DEVICE_TYPE_GPU` devices as JSON."""
-    from asr.moss_ggml_engine import GGML_PROBE_JSON_PREFIX, enumerate_ggml_gpu_devices
+    from asr.moss_ggml_engine import enumerate_ggml_gpu_devices
+    from core.hub import GGML_PROBE_JSON_PREFIX
 
     try:
         devices = enumerate_ggml_gpu_devices(runtime_dir)
@@ -1767,7 +1791,78 @@ def run_device_probe_cli(runtime_dir: Path) -> int:
         return 1
 
 
+def run_trial_load_cli(
+    runtime_dir: Path,
+    model_path: Path,
+    mmproj_path: Path,
+    *,
+    gpu_index: int = 0,
+    backend: str = "",
+    allow_non_amd_vulkan: bool = False,
+) -> int:
+    """Short-lived CLI entrypoint verifying GGUF + mmproj compatibility in an isolated subprocess."""
+    from asr.moss_ggml_engine import MossGgmlEngine
+
+    engine: MossGgmlEngine | None = None
+    try:
+        engine = MossGgmlEngine(
+            runtime_dir=runtime_dir,
+            model_path=model_path,
+            mmproj_path=mmproj_path,
+            gpu_device_index=int(gpu_index),
+            backend=backend,
+            allow_non_amd_vulkan=allow_non_amd_vulkan,
+        )
+        return 0
+    except Exception as exc:
+        sys.stderr.write(f"{type(exc).__name__}: {exc}\n")
+        sys.stderr.flush()
+        return 1
+    finally:
+        if engine is not None:
+            try:
+                engine.close()
+            except Exception:
+                pass
+
+
+def _parse_trial_load_flags(extra_args: list[str]) -> tuple[int, str, bool]:
+    gpu_index = 0
+    backend = ""
+    allow_non_amd = False
+    i = 0
+    while i < len(extra_args):
+        arg = extra_args[i]
+        if arg == "--allow-non-amd-vulkan":
+            allow_non_amd = True
+            i += 1
+        elif arg == "--gpu-index" and i + 1 < len(extra_args):
+            try:
+                gpu_index = max(0, int(extra_args[i + 1]))
+            except ValueError:
+                gpu_index = 0
+            i += 2
+        elif arg == "--backend" and i + 1 < len(extra_args):
+            backend = str(extra_args[i + 1]).strip().lower()
+            i += 2
+        else:
+            i += 1
+    return (gpu_index, backend, allow_non_amd)
+
+
 if __name__ == "__main__":
     if len(sys.argv) >= 3 and sys.argv[1] == "--probe-devices":
         raise SystemExit(run_device_probe_cli(Path(sys.argv[2])))
+    if len(sys.argv) >= 5 and sys.argv[1] == "--trial-load":
+        _gpu_idx, _backend, _allow_non_amd = _parse_trial_load_flags(sys.argv[5:])
+        raise SystemExit(
+            run_trial_load_cli(
+                Path(sys.argv[2]),
+                Path(sys.argv[3]),
+                Path(sys.argv[4]),
+                gpu_index=_gpu_idx,
+                backend=_backend,
+                allow_non_amd_vulkan=_allow_non_amd,
+            )
+        )
     raise SystemExit(run_worker_stdio_loop())
