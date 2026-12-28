@@ -208,7 +208,7 @@ class PipelineRunner:
         try:
             if run_log_path is not None:
                 job_logger, log_handler = _create_job_logger(
-                    run_log_path, f"jav_sub.job.{job_id}.{run_id}"
+                    run_log_path, f"subsakura.job.{job_id}.{run_id}"
                 )
             # Fast-path export recovery if a verified generation already exists for this job.
             existing_gen_str = str(job.get("generation_dir") or "").strip()
@@ -442,7 +442,7 @@ class PipelineRunner:
                     linger_s=float(snapshot.get("SUBTITLE_LINGER_S", 0.35)),
                     filter_vocalisations=filter_vocalisations,
                 )
-                filter_note = "（已开启纯喘息/语气词过滤）" if filter_vocalisations else ""
+                filter_note = "（已开启语气词过滤）" if filter_vocalisations else ""
                 _log(f"原文断句完成：共规划 {len(cues)} 条字幕单元{filter_note}")
 
             translations: list[str] | None = None

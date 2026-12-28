@@ -182,7 +182,6 @@ class WebRuntime:
         if snap.translation_backend == "llamacpp":
             start_llama_runtime_prefetch(self.paths, snap, self.event_bus)
         self.model_updater.start_background_refresh(check_remote=True)
-        self.updater.start_background_check_if_enabled()
 
     def shutdown(self) -> None:
         with self._queue_cv:
@@ -237,14 +236,8 @@ class WebRuntime:
         if self.store.has_active_jobs():
             return (False, "队列中仍有未结束的任务，请完成或取消后再更新。")
         if self.instance_lock is not None and self.instance_lock.active_peer_count() > 0:
-            return (False, "同目录下还有其他正在运行的 jav-sub 窗口，请先关闭后再升级。")
+            return (False, "同目录下还有其他正在运行的 SubSakura 窗口，请先关闭后再升级。")
         return (True, "")
-
-    def start_software_update(self) -> dict[str, Any]:
-        with self._queue_cv:
-            if self._storage_cleaning:
-                raise AppError("STORAGE_CLEANUP_IN_PROGRESS", "正在清理存储空间，请等待完成后再更新。")
-            return self.updater.start_upgrade()
 
     def start_model_update(self) -> dict[str, Any]:
         with self._queue_cv:
@@ -1114,7 +1107,7 @@ class WebRuntime:
             return (False, "正在封装 MKV 软字幕，请等待完成或取消后再清理。")
         peer_lock = self.instance_lock if self.instance_lock is not None else WorkspaceInstanceLock(self.paths)
         if peer_lock.active_peer_count() > 0:
-            return (False, "同目录下还有其他正在运行的 jav-sub 窗口，请先关闭后再清理。")
+            return (False, "同目录下还有其他正在运行的 SubSakura 窗口，请先关闭后再清理。")
         return (True, "")
 
     def _build_storage_protection(self, snap: Any) -> Any:

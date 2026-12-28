@@ -84,7 +84,7 @@ const batch = [
 ];
 const sumRun = computeJobsSummary(batch);
 assert.equal(sumRun.text, '1 运行中 · 117 排队 · 共 119 项');
-assert.equal(sumRun.windowTitle, '(75% · 2/119) jav-sub');
+assert.equal(sumRun.windowTitle, '(75% · 2/119) SubSakura');
 
 const sumPaused = computeJobsSummary([
   { id: 'd1', status: 'done' },
@@ -92,7 +92,7 @@ const sumPaused = computeJobsSummary([
   { id: 'p2', status: 'paused' },
 ]);
 assert.equal(sumPaused.text, '2 已暂停 · 共 3 项');
-assert.equal(sumPaused.windowTitle, '(2 已暂停) jav-sub');
+assert.equal(sumPaused.windowTitle, '(2 已暂停) SubSakura');
 
 // Transient pausing flag stays true while a running job remains, clearing once it becomes paused.
 applyJobsSnapshot(

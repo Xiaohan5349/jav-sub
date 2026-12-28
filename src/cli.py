@@ -424,7 +424,7 @@ def _add_common_override_args(parser: argparse.ArgumentParser, *, include_asr: b
             "--filter-vocalisations",
             action=argparse.BooleanOptionalAction,
             default=None,
-            help="单次开启或关闭过滤纯喘息与语气词",
+            help="单次开启或关闭过滤语气词",
         )
     parser.add_argument(
         "--set",
@@ -438,8 +438,8 @@ def _add_common_override_args(parser: argparse.ArgumentParser, *, include_asr: b
 
 def _build_parser() -> _JsonFriendlyArgumentParser:
     parser = _JsonFriendlyArgumentParser(
-        prog="jav-sub",
-        description="jav-sub 字幕识别、翻译与自动化命令行",
+        prog="subsakura",
+        description="SubSakura 字幕识别、翻译与自动化命令行",
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
@@ -732,7 +732,7 @@ def _handle_doctor(ws: WorkspacePaths, settings: SettingsManager, args: argparse
     if args.json_output:
         _emit_json(report)
     else:
-        print(f"jav-sub v{report['version']} 环境自检")
+        print(f"SubSakura v{report['version']} 环境自检")
         print(f"  FFmpeg / FFprobe : {'正常' if report['ffmpeg']['ok'] else '缺失'}")
         devs = report["cuda"]["devices"]
         active_backend = str(report["cuda"].get("backend") or "cuda")
@@ -788,7 +788,7 @@ def _handle_config(ws: WorkspacePaths, settings: SettingsManager, args: argparse
     reset_keys: list[str] = []
     if args.action == "set":
         if not args.pairs:
-            return _emit_error("用法: jav-sub config set KEY=VALUE ...", json_output=args.json_output)
+            return _emit_error("用法: subsakura config set KEY=VALUE ...", json_output=args.json_output)
         updates = _parse_set_pairs(args.pairs)
         try:
             with WorkspaceInstanceLock(ws).gate_lock(timeout_s=1.0):
@@ -799,7 +799,7 @@ def _handle_config(ws: WorkspacePaths, settings: SettingsManager, args: argparse
             return _emit_error(str(exc), code="INVALID_CONFIG", json_output=args.json_output)
     elif args.action == "reset":
         if not args.pairs:
-            return _emit_error("用法: jav-sub config reset KEY ...", json_output=args.json_output)
+            return _emit_error("用法: subsakura config reset KEY ...", json_output=args.json_output)
         reset_keys = [k.strip() for k in args.pairs if k.strip()]
         try:
             with WorkspaceInstanceLock(ws).gate_lock(timeout_s=1.0):

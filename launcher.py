@@ -1,4 +1,4 @@
-"""Desktop window, Uvicorn web server, and CLI entrypoint for jav-sub."""
+"""Desktop window, Uvicorn web server, and CLI entrypoint for SubSakura."""
 
 from __future__ import annotations
 
@@ -159,7 +159,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
-        print(f"jav-sub 已启动: {url}", flush=True)
+        print(f"SubSakura 已启动: {url}", flush=True)
     except OSError:
         logging.getLogger(__name__).debug("Stdout unavailable while printing startup URL: %s", url)
 
@@ -189,11 +189,11 @@ def main(argv: list[str] | None = None) -> int:
 
                 class _WindowApi:
                     def set_title(self, title: str) -> None:
-                        cleaned = str(title or "jav-sub").strip() or "jav-sub"
+                        cleaned = str(title or "SubSakura").strip() or "SubSakura"
                         win.set_title(cleaned[:120])
 
                 win = webview.create_window(
-                    "jav-sub",
+                    "SubSakura",
                     url,
                     width=1180,
                     height=780,

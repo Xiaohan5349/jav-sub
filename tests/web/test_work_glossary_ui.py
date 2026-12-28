@@ -639,7 +639,7 @@ def test_queued_cards_keep_their_mode_and_work_when_the_page_switches(
     page.load(with_notice=True)
     page.wait("document.querySelectorAll('.job-card').length === 2")
     tags = {title: tag for title, (tag, _) in page.cards().items()}
-    assert "本地日漫 · 葬送的芙莉莲" in tags["第1话.srt"] and "本地 JAV" in tags["SSIS-588.srt"]
+    assert "本地 ACG · 葬送的芙莉莲" in tags["第1话.srt"] and "本地影视" in tags["SSIS-588.srt"]
     release.set()
     _wait_until_finished(site.rt)
     assert [model for model, _ in site.requests] == ["sakura.gguf", "hy-mt3.gguf"]
@@ -651,12 +651,12 @@ def test_queued_cards_keep_their_mode_and_work_when_the_page_switches(
     site.reply = broken
     submit("第2话.srt")
     page.wait("document.querySelector('.status-pill.failed')")
-    assert "本地 JAV" in page.cards()["第2话.srt"][0]
+    assert "本地影视" in page.cards()["第2话.srt"][0]
     page.click("preset-anime")
     site.reply = lambda _prompt: "译文。"
     page.js("[...document.querySelectorAll('.job-actions button')].find(b => b.textContent === '按当前设置重试').click()")
     page.wait("document.querySelectorAll('.status-pill.done').length === 3")
-    assert "本地日漫 · 葬送的芙莉莲" in page.cards()["第2话.srt"][0] and site.requests[-1][0] == "sakura.gguf"
+    assert "本地 ACG · 葬送的芙莉莲" in page.cards()["第2话.srt"][0] and site.requests[-1][0] == "sakura.gguf"
     assert page.problems == []
 
 

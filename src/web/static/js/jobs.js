@@ -184,15 +184,15 @@ export function computeJobsSummary(jobs) {
   if (paused > 0) parts.push(`${paused} 已暂停`);
   parts.push(`共 ${list.length} 项`);
 
-  let windowTitle = 'jav-sub';
+  let windowTitle = 'SubSakura';
   if (runningJob) {
     const pct = Math.round(Math.max(0, Math.min(100, Number(runningJob.progress || 0))));
     const currentIdx = Math.min(list.length, finished + 1);
-    windowTitle = `(${pct}% · ${currentIdx}/${list.length}) jav-sub`;
+    windowTitle = `(${pct}% · ${currentIdx}/${list.length}) SubSakura`;
   } else if (queued + cancelling > 0) {
-    windowTitle = `(${queued + cancelling} 待处理) jav-sub`;
+    windowTitle = `(${queued + cancelling} 待处理) SubSakura`;
   } else if (paused > 0) {
-    windowTitle = `(${paused} 已暂停) jav-sub`;
+    windowTitle = `(${paused} 已暂停) SubSakura`;
   }
   return { running, cancelling, queued, paused, unfinished, finished, text: parts.join(' · '), windowTitle };
 }
@@ -225,7 +225,7 @@ function isSrtSourceJob(job) {
   return job.job_kind === 'srt' || String(job.video_path || '').toLowerCase().endsWith('.srt');
 }
 
-const PROFILE_LABELS = { jav: '本地 JAV', anime: '本地日漫', local: '本地', api: 'API' };
+const PROFILE_LABELS = { jav: '本地影视', anime: '本地 ACG', local: '本地', api: 'API' };
 
 function formatJobMetaLabel(job) {
   const kindPrefix =

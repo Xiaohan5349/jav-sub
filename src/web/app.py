@@ -1,4 +1,4 @@
-"""FastAPI application factory and REST/SSE routes for jav-sub desktop console."""
+"""FastAPI application factory and REST/SSE routes for SubSakura desktop console."""
 
 from __future__ import annotations
 
@@ -200,7 +200,7 @@ def create_app(
         yield
         runtime.shutdown()
 
-    app = FastAPI(title="jav-sub", version=read_app_version(ws.root), lifespan=lifespan)
+    app = FastAPI(title="SubSakura", version=read_app_version(ws.root), lifespan=lifespan)
     app.state.runtime = runtime
     app.add_middleware(LocalOriginSecurityMiddleware)
 
@@ -224,6 +224,7 @@ def create_app(
         status_map = {
             "UPDATE_IN_PROGRESS": 409,
             "UPDATE_CONFLICT": 409,
+            "UPDATE_DISABLED": 409,
             "NO_UPDATE_AVAILABLE": 409,
             "MISSING_RELEASE_ASSETS": 409,
             "MODEL_UPDATE_IN_PROGRESS": 409,
@@ -842,13 +843,11 @@ def create_app(
     async def api_update_status() -> dict[str, Any]:
         return rt().updater.status()
 
+    # Upstream release packages would overwrite this fork; upstream changes are merged through Git instead.
     @app.post("/api/update/check")
-    async def api_update_check() -> dict[str, Any]:
-        return await asyncio.to_thread(rt().updater.check_for_updates)
-
     @app.post("/api/update/start")
-    async def api_update_start() -> dict[str, Any]:
-        return rt().start_software_update()
+    async def api_update_disabled() -> dict[str, Any]:
+        raise AppError("UPDATE_DISABLED", "已停用在线升级，请通过 Git 同步上游版本。")
 
     @app.post("/api/update/cancel")
     async def api_update_cancel() -> dict[str, Any]:

@@ -367,7 +367,7 @@ class WorkspaceInstanceLock:
                 self._acquired = True
         except Timeout as exc:
             raise RuntimeError(
-                f"另一个 jav-sub 窗口正在清理临时目录，等待 {self.gate_timeout_s:.0f}s 超时，请稍后重试。"
+                f"另一个 SubSakura 窗口正在清理临时目录，等待 {self.gate_timeout_s:.0f}s 超时，请稍后重试。"
             ) from exc
 
     def active_peer_count(self) -> int:
@@ -406,11 +406,11 @@ class WorkspaceInstanceLock:
         try:
             lock.acquire()
         except Timeout as exc:
-            raise RuntimeError("另一个 jav-sub 窗口正在操作工作区，请先关闭后再试。") from exc
+            raise RuntimeError("另一个 SubSakura 窗口正在操作工作区，请先关闭后再试。") from exc
         try:
             self._prune_dead_slots()
             if self.active_peer_count() > 0:
-                raise RuntimeError("检测到其他正在运行的 jav-sub 窗口，请先关闭后再执行存储清理。")
+                raise RuntimeError("检测到其他正在运行的 SubSakura 窗口，请先关闭后再执行存储清理。")
             yield
         finally:
             try:

@@ -781,8 +781,8 @@ export function initSettingsController() {
     const work = works.find((w) => w.id === workSel.value);
     const workLabel = work ? ` · ${work.name.length > 10 ? `${work.name.slice(0, 9)}…` : work.name}` : '';
     const engineLabel = backendSel.value === 'openai' ? 'API'
-      : sakuraModels.includes(localGguf.value) ? `日漫${workLabel}`
-      : !localGguf.value ? 'JAV' : /q8/i.test(localGguf.value) ? '本地 Q8' : '本地';
+      : sakuraModels.includes(localGguf.value) ? `ACG${workLabel}`
+      : !localGguf.value ? '影视' : /q8/i.test(localGguf.value) ? '本地 Q8' : '本地';
     const langMap = { '简体中文': '简中', '繁體中文': '繁中', English: 'EN' };
     const langShort = langMap[targetLangSel.value] || targetLangSel.value || '简中';
     translationSummaryTag.textContent = `${engineLabel} · ${langShort}${suffix}`;
@@ -823,6 +823,7 @@ export function initSettingsController() {
     const hasGlossary = Boolean(glossaryInput.value.trim());
     const termsCustomized = isZh && (male !== DEFAULT_TERM_MALE || female !== DEFAULT_TERM_FEMALE);
     const styleCustomized = resolveStylePreset(normStyle) === 'custom';
+    styleInput.classList.toggle('mask-text', resolveStylePreset(normStyle) !== 'natural');
     btnResetStyle.hidden = !(normStyle !== '' || termsCustomized);
     styleTuneDot.hidden = !(styleCustomized || termsCustomized || hasGlossary);
   }
@@ -846,9 +847,9 @@ export function initSettingsController() {
     }
     animeBtn.disabled = !sakuraModels.length;
     byId('preset-note').textContent = anime
-      ? '日漫默认不过滤语气词。Sakura 仅支持日译中，使用模型自带风格；JAV 的风格、术语和保护在这里不起作用。'
+      ? 'ACG 模式默认不过滤语气词。Sakura 仅支持日译中，使用模型自带风格；影视模式的风格、术语和保护在这里不起作用。'
       : !sakuraModels.length ? '请将 Sakura-14B-Qwen3 v2 GGUF 放入 models/local 后刷新。'
-      : localGguf.value ? '当前使用手动选择的模型。' : 'JAV 默认过滤纯喘息和密集语气词，沿用已保存的术语和风格。';
+      : localGguf.value ? '当前使用手动选择的模型。' : '影视模式默认过滤密集语气词，沿用已保存的术语和风格。';
     byId('translation-style-field').hidden = anime;
     byId('work-field').hidden = !anime;
     byId('local-guards').hidden = backendSel.value !== 'llamacpp' || anime || !isChineseTargetLang(targetLangSel.value);
@@ -973,7 +974,7 @@ export function initSettingsController() {
     try {
       const { data } = await requestJson('/api/jav-candidates', { method: 'POST', body: { glossary: glossaryInput.value } });
       const picked = await review.open({
-        title: 'JAV 通用译法候选',
+        title: '影视通用译法候选',
         note: '从以往误译记录里挑出的少量说法。启用后，同批其他台词的译文也可能跟着变，整体是否更好没有定论，所以默认不用。勾选后追加到你的自定义术语表末尾，你已有的译法不会改动。',
         confirmLabel: '追加到术语表',
         withNotes: false,
@@ -1025,7 +1026,7 @@ export function initSettingsController() {
       }
       syncTranslationSummary();
       showToast(
-        filterVocCheckbox.checked ? '已开启纯喘息 / 语气词过滤' : '已关闭纯喘息 / 语气词过滤',
+        filterVocCheckbox.checked ? '已开启语气词过滤' : '已关闭语气词过滤',
         'ok'
       );
     } catch (err) {

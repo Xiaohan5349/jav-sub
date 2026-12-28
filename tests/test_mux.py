@@ -396,7 +396,7 @@ def test_mkv_mux_safety_boundaries_locking_cancel_and_web_api(
         monkeypatch.setattr(mux_mod.subprocess, "Popen", orig_popen)
     assert spawned_procs and spawned_procs[0].poll() is not None
     assert not prep_cancel.stage_dir.exists()
-    assert not list(media_dir.glob("javsub_mux_*.tmp.mkv"))
+    assert not list(media_dir.glob("subsakura_mux_*.tmp.mkv"))
 
     # 6. SRT-only job is rejected with MUX_UNSUPPORTED_SOURCE.
     srt_file = media_dir / "input.srt"

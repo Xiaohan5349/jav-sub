@@ -761,6 +761,13 @@ textarea {
   box-shadow: none;
 }
 
+/* Explicit wording stays blurred until its field is focused. */
+.mask-text:not(:focus):not(:placeholder-shown) {
+  color: transparent !important;
+  text-shadow: 0 0 9px var(--text-primary);
+  cursor: pointer;
+}
+
 .hint-text {
   margin: 0;
   font-size: 11.5px;

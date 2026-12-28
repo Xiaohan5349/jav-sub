@@ -370,7 +370,7 @@ class SubtitleTranslator:
                 if exc.code != "RUNTIME_MISSING":
                     raise
                 raise AppError(
-                    "SAKURA_UNAVAILABLE", "本机还没有本地翻译的运行库，这里不会自动下载。先完成一次日漫翻译任务，再来补译名。"
+                    "SAKURA_UNAVAILABLE", "本机还没有本地翻译的运行库，这里不会自动下载。先完成一次 ACG 翻译任务，再来补译名。"
                 ) from exc
             finally:
                 self.local_server.shutdown()

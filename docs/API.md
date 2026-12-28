@@ -28,7 +28,7 @@
 - **仅监听本机回环地址**：HTTP 服务仅绑定 `127.0.0.1`，不向局域网或公网暴露。服务端会校验 `Host` 为本机地址（`127.0.0.1` / `localhost` / `::1`），并拒绝跨站 `Origin` 与 `Sec-Fetch-Site` 请求；常规本机脚本或桌面客户端直接发起请求即可。
 - **动态端口发现**：默认首选端口为 `2233`（可通过 `config/config.json` 或进程环境变量 `JAV_SUB_PORT` 指定）。若首选端口被占用，程序会顺延探测至 `首选端口 + 39`，仍被占用时由系统分配空闲端口。服务就绪后会在标准输出打印实际监听地址：
   ```text
-  jav-sub 已启动: http://127.0.0.1:2233
+  SubSakura 已启动: http://127.0.0.1:2233
   ```
   外部程序通过管道拉起 `.\jav-sub-cli.cmd --no-window`（或直接调用 `jav-sub.exe --no-window`）时，建议解析该行获取实际地址，而不是写死 `2233`。
 - **无窗口启动说明**：正常已就绪环境下 `--no-window` 不会打开桌面主窗口；但首次安装依赖或执行 `--reinstall` / `--doctor` 修复环境时仍可能拉起控制台输出进度（可配合 `--yes` 跳过交互确认）。
@@ -100,7 +100,7 @@
 | `--model <模型名或路径>` | 单次覆盖翻译模型（API 对应 `LLM_MODEL_NAME`，本地对应 `LOCAL_TRANSLATION_MODEL_FILE` 或 `LOCAL_TRANSLATION_GGUF_PATH`） |
 | `--style <文本>` | 单次覆盖翻译风格指令 |
 | `--glossary <文本>` / `--glossary-file <路径>` | 单次传入或从 UTF-8 文件加载词汇表 |
-| `--filter-vocalisations` / `--no-filter-vocalisations` | 单次开启或关闭过滤纯喘息与语气词 |
+| `--filter-vocalisations` / `--no-filter-vocalisations` | 单次开启或关闭过滤语气词 |
 | `--strip-punctuation` / `--no-strip-punctuation` | 单次开启或关闭导出 SRT 去除标点（空格替代） |
 | `--set KEY=VALUE`（可重复） | 单次覆盖 `config schema` 中任意配置项 |
 

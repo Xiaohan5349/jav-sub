@@ -16,6 +16,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 import uvicorn
 
@@ -421,11 +422,11 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                     assert zh_label == "繁體中文"
                     seg_zh_label = await _eval("document.querySelector('#mode-segmented [data-mode=\"zh\"]').textContent")
                     assert seg_zh_label == "繁體中文"
-                    assert await _eval("document.getElementById('translation-summary-tag').textContent") == "JAV · 繁中 · 过滤"
+                    assert await _eval("document.getElementById('translation-summary-tag').textContent") == "影视 · 繁中 · 过滤"
 
                     await _eval("document.getElementById('preset-anime').click()")
                     assert await _eval("document.getElementById('local-gguf').value") == "models/local/sakura-test.gguf"
-                    assert await _eval("document.getElementById('translation-summary-tag').textContent") == "日漫 · 繁中"
+                    assert await _eval("document.getElementById('translation-summary-tag').textContent") == "ACG · 繁中"
                     assert await _eval("document.getElementById('translation-style-field').hidden") is True
                     assert await _eval("document.getElementById('local-guards').hidden") is True
                     assert await _eval("document.getElementById('filter-vocalisations').checked") is False
@@ -464,7 +465,7 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                     assert await _eval("Boolean(document.querySelector('#panel-translation .collapsible-body > :first-child #filter-vocalisations'))") is True
                     assert await _eval("(async () => (await (await fetch('/api/settings')).json()).filter_vocalisations)()") is True
                     assert await _eval("document.getElementById('filter-vocalisations').checked") is True
-                    assert await _eval("document.getElementById('translation-summary-tag').textContent") == "JAV · 繁中 · 过滤"
+                    assert await _eval("document.getElementById('translation-summary-tag').textContent") == "影视 · 繁中 · 过滤"
                     await _eval("document.querySelector('#mode-segmented [data-mode=\"ja_only\"]').click()")
                     assert await _eval("document.getElementById('translation-summary-tag').textContent") == "仅日文 · 过滤"
                     assert await _eval("document.getElementById('translation-summary-tag').dataset.on") == "on"
@@ -476,7 +477,7 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                         await asyncio.sleep(0.05)
                     assert await _eval("(async () => (await (await fetch('/api/settings')).json()).filter_vocalisations)()") is False
                     assert await _eval("document.getElementById('filter-vocalisations').checked") is False
-                    assert await _eval("document.getElementById('translation-summary-tag').textContent") == "JAV · 繁中"
+                    assert await _eval("document.getElementById('translation-summary-tag').textContent") == "影视 · 繁中"
 
                     # Verify strip-punctuation switch defaults OFF, persists immediately, and updates summary tag.
                     assert await _eval("document.getElementById('strip-punctuation').checked") is False
@@ -486,14 +487,14 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                             break
                         await asyncio.sleep(0.05)
                     assert await _eval("(async () => (await (await fetch('/api/settings')).json()).strip_punctuation)()") is True
-                    assert await _eval("document.getElementById('translation-summary-tag').textContent") == "JAV · 繁中 · 去标点"
+                    assert await _eval("document.getElementById('translation-summary-tag').textContent") == "影视 · 繁中 · 去标点"
                     await _eval("document.getElementById('strip-punctuation').click()")
                     for _ in range(40):
                         if await _eval("(async () => (await (await fetch('/api/settings')).json()).strip_punctuation)()") is False:
                             break
                         await asyncio.sleep(0.05)
                     assert await _eval("(async () => (await (await fetch('/api/settings')).json()).strip_punctuation)()") is False
-                    assert await _eval("document.getElementById('translation-summary-tag').textContent") == "JAV · 繁中"
+                    assert await _eval("document.getElementById('translation-summary-tag').textContent") == "影视 · 繁中"
 
                     t0 = await _eval("document.documentElement.dataset.theme || 'light'")
                     await _eval("document.getElementById('btn-theme-toggle').click()")
@@ -573,6 +574,15 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                     )
                     assert await _eval("document.getElementById('btn-save-translation').classList.contains('btn-save-dirty')") is True
                     assert await _eval("document.getElementById('api-translation-style').value.includes('色气')") is True
+                    # Explicit wording is blurred until its field is focused; the values themselves are untouched.
+                    await _eval("document.getElementById('btn-toggle-style-tune').click()")
+                    for field in ("api-translation-style", "api-term-male", "api-term-female"):
+                        color = f"getComputedStyle(document.getElementById('{field}')).color"
+                        assert await _eval(color) == "rgba(0, 0, 0, 0)"
+                        await _eval(f"document.getElementById('{field}').focus()")
+                        assert await _eval(color) != "rgba(0, 0, 0, 0)"
+                        await _eval(f"document.getElementById('{field}').blur()")
+                    await _eval("document.getElementById('btn-toggle-style-tune').click()")
                     # Selecting 'custom' while collapsed auto-expands the tune panel; switching back auto-collapses it
                     # even after style textarea blurs without typing (e.g. clicking back into the preset <select>).
                     await _eval(
@@ -770,7 +780,7 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                         await asyncio.sleep(0.1)
                     assert await _eval("document.getElementById('sidebar-model-update').hidden") is True
 
-                    # Open online update modal, check & apply ASR model update, then check & apply app update.
+                    # Open online update modal, check & apply ASR model update, then confirm upstream self-update is off.
                     await _eval("document.getElementById('btn-update-trigger').click()")
                     await asyncio.sleep(0.2)
                     await _eval("document.getElementById('btn-model-check').click()")
@@ -862,22 +872,20 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
 
                     await _eval("document.getElementById('btn-update-trigger').click()")
                     await asyncio.sleep(0.2)
-                    await _eval("document.getElementById('btn-update-check').click()")
-                    for _ in range(40):
-                        can_start = await _eval("!document.getElementById('btn-update-start').hidden")
-                        if can_start:
-                            break
-                        await asyncio.sleep(0.1)
-                    assert await _eval("!document.getElementById('btn-update-start').hidden") is True
-                    await _eval("document.getElementById('btn-update-start').click()")
+                    # The mock release server offers a newer version, but this fork never offers or installs it.
+                    assert await _eval("document.getElementById('update-modal').hidden") is False
+                    for el in ("btn-update-check", "btn-update-start", "update-status-text"):
+                        assert await _eval(f"document.getElementById('{el}').getClientRects().length") == 0
+                    assert await _eval("document.getElementById('update-auto-check').disabled") is False
+                    for action in ("check", "start"):
+                        resp = httpx.post(f"http://127.0.0.1:{app_port}/api/update/{action}", trust_env=False)
+                        assert resp.status_code == 409 and resp.json()["code"] == "UPDATE_DISABLED"
+                    assert not restarted.is_set()
+                    assert not (ws.updates_tmp_dir / "pending-update.json").exists()
 
-                    for _ in range(50):
-                        if restarted.is_set():
-                            break
-                        await asyncio.sleep(0.1)
-                    assert restarted.is_set()
-                    assert (ws.updates_tmp_dir / "pending-update.json").is_file()
-                    assert (ws.updates_tmp_dir / "release-manifest.json").is_file()
+                    # The upstream project name never reaches the page or window title.
+                    assert "SubSakura" in str(await _eval("document.title"))
+                    assert "jav-sub" not in str(await _eval("document.documentElement.outerHTML")).lower()
 
                     assert not exceptions, f"Uncaught JS exceptions: {exceptions}"
                     assert not console_errors, f"Console errors: {console_errors}"

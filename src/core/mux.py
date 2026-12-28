@@ -607,7 +607,7 @@ def run_mkv_mux(
         ffmpeg_exe = find_media_tool("ffmpeg", ws)
 
         # Keep temp file without leading dot so NAS/Samba shares never mark it Hidden.
-        tmp_mkv = dest_mkv.parent / f"javsub_mux_{prepared.mux_id}.tmp.mkv"
+        tmp_mkv = dest_mkv.parent / f"subsakura_mux_{prepared.mux_id}.tmp.mkv"
         cmd = build_mkv_mux_command(ffmpeg_exe, src_video, summary, prepared.tracks, tmp_mkv)
 
         started_t = time.monotonic()
