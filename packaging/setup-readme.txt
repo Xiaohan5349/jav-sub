@@ -63,7 +63,7 @@ https://developer.microsoft.com/en-us/microsoft-edge/webview2/
   jav-sub-cli.cmd --reinstall                     重新安装 .venv 运行环境
   jav-sub-cli.cmd --install-only                  仅完成安装/自检/升级后退出
   jav-sub-cli.cmd run sample-a.mp4 --json         无头命令行生成字幕并输出 JSONL 进度
-  jav-sub-cli.cmd jobs list --json                查看任务（另支持 show/subtitles/reexport/mux/retranslate）
-  jav-sub-cli.cmd models status --json            查看或预下载（prepare）运行库与模型
+  jav-sub-cli.cmd jobs list --json                查看任务（另支持 show/subtitles/reexport/mux/retranslate/retry/delete）
+  jav-sub-cli.cmd models status --json            查看模型状态（另支持 prepare/list-api/check/update）
   jav-sub-cli.cmd storage summary --json          扫描存储占用（清理需 storage clean ... --yes）
-  jav-sub-cli.cmd config schema --json            查询全部配置项（另支持 show/validate/set/reset）
+  jav-sub-cli.cmd config schema --json            查询全部配置项（另支持 show/validate/set/reset/test-proxy）

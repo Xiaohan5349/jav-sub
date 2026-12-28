@@ -996,6 +996,110 @@ class JobStore:
             )
             return self._fetch_job_dict(job_id)
 
+    def mark_export_recovered(
+        self,
+        job_id: str,
+        run_id: str,
+        *,
+        mode: str,
+        output_dir: str,
+        output_srt_path: str,
+        subtitle_cue_count: int,
+    ) -> dict[str, Any] | None:
+        """Transition an `export_failed` job to `done` after rescuing its archive via re-export."""
+        with self._tx():
+            row = self._conn.execute(
+                "SELECT run_id, status FROM jobs WHERE job_id = ?", (job_id,)
+            ).fetchone()
+            if row is None or row["run_id"] != run_id or row["status"] != "export_failed":
+                return None
+            rev = self._bump_revision_in_tx()
+            resolved_out = str(Path(output_srt_path).expanduser().resolve())
+            resolved_out_norm = resolved_out.lower()
+            self._conn.execute(
+                "UPDATE jobs SET status = 'done', stage = 'done', stage_label = '已完成', "
+                "progress_pct = 100.0, mode = ?, output_dir = ?, output_srt_path = ?, "
+                "output_srt_norm = ?, explicit_output_srt = ?, subtitle_cue_count = ?, "
+                "error_code = '', error_message = '', updated_at = ?, revision = ? "
+                "WHERE job_id = ? AND run_id = ? AND status = 'export_failed'",
+                (
+                    mode,
+                    str(output_dir or "").strip(),
+                    resolved_out,
+                    resolved_out_norm,
+                    resolved_out,
+                    int(subtitle_cue_count),
+                    time.time(),
+                    rev,
+                    job_id,
+                    run_id,
+                ),
+            )
+            return self._fetch_job_dict(job_id)
+
+    @staticmethod
+    def _resolve_retry_plan_from_row(
+        row: sqlite3.Row,
+        *,
+        backend: str,
+        target_lang: str,
+        max_workers: int,
+    ) -> dict[str, Any]:
+        explicit_out = str(row["explicit_output_srt"] or "").strip()
+        job_kind = str(row["job_kind"] or "video")
+        is_export_retry = str(row["status"]) == "export_failed"
+        eff_backend = str(row["backend"]) if is_export_retry else backend
+        eff_lang = str(row["target_lang"]) if is_export_retry else target_lang
+        eff_workers = max(1, int(row["max_workers"] if is_export_retry else max_workers))
+        new_srt = (
+            Path(explicit_out).expanduser().resolve()
+            if explicit_out
+            else compute_output_srt_path(
+                Path(row["video_path"]),
+                str(row["output_dir"]),
+                mode=str(row["mode"]),
+                target_lang=eff_lang,
+                job_kind=job_kind,
+            )
+        )
+        return {
+            "is_export_retry": is_export_retry,
+            "backend": eff_backend,
+            "target_lang": eff_lang,
+            "max_workers": eff_workers,
+            "output_srt": new_srt,
+            "output_srt_norm": str(new_srt).lower(),
+            "generation_dir": str(row["generation_dir"] or "") if is_export_retry else "",
+        }
+
+    def plan_retry(
+        self,
+        job_id: str,
+        *,
+        backend: str,
+        target_lang: str,
+        max_workers: int,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """Compute the exact retry target path and conflict status without mutating the database."""
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            if row is None:
+                return (None, None)
+            plan = self._resolve_retry_plan_from_row(
+                row,
+                backend=backend,
+                target_lang=target_lang,
+                max_workers=max_workers,
+            )
+            conflict = self._conn.execute(
+                "SELECT job_id FROM jobs WHERE output_srt_norm = ? AND job_id != ? "
+                f"AND status IN {_ACTIVE_SQL} LIMIT 1",
+                (plan["output_srt_norm"], job_id),
+            ).fetchone()
+            plan["conflict"] = conflict is not None
+            plan["output_path"] = str(plan["output_srt"])
+            return (self._row_to_dict(row), plan)
+
     def prepare_retry(
         self,
         job_id: str,
@@ -1004,6 +1108,9 @@ class JobStore:
         target_lang: str,
         max_workers: int,
         paused: bool | None = False,
+        start_immediately: bool = False,
+        expected_run_id: str = "",
+        allow_done: bool = True,
     ) -> dict[str, Any] | None:
         with self._tx():
             row = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
@@ -1011,23 +1118,20 @@ class JobStore:
                 return None
             if row["status"] in ACTIVE_STATUSES:
                 raise ValueError("任务尚未结束，无需重试")
+            if not allow_done and str(row["status"]) == "done":
+                raise ValueError("任务已完成，无需重试")
+            if expected_run_id and str(row["run_id"]) != expected_run_id:
+                raise ValueError("任务状态已发生变化，请刷新后重试")
 
-            explicit_out = str(row["explicit_output_srt"] or "").strip()
-            job_kind = str(row["job_kind"] or "video")
-            is_export_retry = row["status"] == "export_failed"
-            eff_lang = str(row["target_lang"]) if is_export_retry else target_lang
-            new_srt = (
-                Path(explicit_out).expanduser().resolve()
-                if explicit_out
-                else compute_output_srt_path(
-                    Path(row["video_path"]),
-                    str(row["output_dir"]),
-                    mode=str(row["mode"]),
-                    target_lang=eff_lang,
-                    job_kind=job_kind,
-                )
+            plan = self._resolve_retry_plan_from_row(
+                row,
+                backend=backend,
+                target_lang=target_lang,
+                max_workers=max_workers,
             )
-            new_srt_norm = str(new_srt).lower()
+            is_export_retry = bool(plan["is_export_retry"])
+            new_srt = plan["output_srt"]
+            new_srt_norm = str(plan["output_srt_norm"])
             conflict = self._conn.execute(
                 "SELECT job_id FROM jobs WHERE output_srt_norm = ? AND job_id != ? "
                 f"AND status IN {_ACTIVE_SQL} LIMIT 1",
@@ -1036,9 +1140,17 @@ class JobStore:
             if conflict is not None:
                 raise OutputConflictError(str(new_srt), existing_job_id=str(conflict["job_id"]))
 
-            start_paused = self._is_queue_paused_in_tx() if paused is None else bool(paused)
-            init_status = "paused" if start_paused else "queued"
-            init_label = "已暂停" if start_paused else "排队等待中"
+            if start_immediately:
+                init_status = "running"
+                init_stage = "exporting" if is_export_retry else "probing"
+                init_label = "重新导出字幕" if is_export_retry else "读取媒体信息"
+                init_pct = 96.0 if is_export_retry else 1.0
+            else:
+                start_paused = self._is_queue_paused_in_tx() if paused is None else bool(paused)
+                init_status = "paused" if start_paused else "queued"
+                init_stage = init_status
+                init_label = "已暂停" if start_paused else "排队等待中"
+                init_pct = 96.0 if is_export_retry else 0.0
             next_order = self._next_queue_order_in_tx()
             rev = self._bump_revision_in_tx()
             self._conn.execute(
@@ -1050,13 +1162,13 @@ class JobStore:
                 (
                     uuid.uuid4().hex[:12],
                     init_status,
-                    init_status,
+                    init_stage,
                     init_label,
-                    96.0 if is_export_retry else 0.0,
-                    str(row["backend"]) if is_export_retry else backend,
-                    eff_lang,
-                    max(1, int(row["max_workers"] if is_export_retry else max_workers)),
-                    str(row["generation_dir"] or "") if is_export_retry else "",
+                    init_pct,
+                    str(plan["backend"]),
+                    str(plan["target_lang"]),
+                    int(plan["max_workers"]),
+                    str(plan["generation_dir"]),
                     next_order,
                     str(new_srt),
                     new_srt_norm,

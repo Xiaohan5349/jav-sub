@@ -338,12 +338,22 @@ def write_srt_with_policy(
             )
         strategy = "rename"
 
-    # Always include a unique random nonce so concurrent exports to the same target never share a temp file.
-    # Avoid a leading dot so Linux/Samba NAS shares (`hide dot files`) do not mark exported `.srt` files Hidden.
+    # Use a short ASCII sibling temp name so long multibyte filenames on Linux/SMB NAS shares
+    # stay well below 255-byte NAME_MAX, without a leading dot (avoiding Samba `hide dot files`).
     unique_nonce = uuid.uuid4().hex[:12]
-    tag = f"{run_id}.{unique_nonce}" if run_id else unique_nonce
-    tmp_export = dest.with_name(f"{dest.name}.{tag}.tmp")
-    write_bytes_atomic(tmp_export, raw_bytes)
+    tmp_export = dest.with_name(f"javsub_srt_{unique_nonce}.tmp")
+    fd = os.open(str(tmp_export), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(raw_bytes)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        try:
+            tmp_export.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     try:
         if strategy == "overwrite":
             replace_atomically(tmp_export, dest)

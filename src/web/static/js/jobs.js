@@ -555,6 +555,12 @@ function populateJobActions(
   }
 
   if (job.status === 'failed' || job.status === 'cancelled' || job.status === 'export_failed') {
+    if (job.status === 'export_failed' && job.generation_id && typeof onOpenSaveAs === 'function') {
+      const btnSaveAs = makeBtn('另存到其他文件夹…', 'btn-secondary', () => {
+        onOpenSaveAs(job);
+      });
+      actionsEl.appendChild(btnSaveAs);
+    }
     const retryLabel = job.status === 'export_failed' ? '重试导出' : '重试';
     const btnRetry = makeBtn(retryLabel, 'btn-secondary', async () => {
       try {
@@ -715,7 +721,7 @@ export function renderJobsView(state, onRefreshNeeded, handlers = {}) {
     const isFirstPending = job.id === firstPendingId;
     const srtSrc = isSrtSourceJob(job);
     const audioSrc = isAudioSourceJob(job);
-    const actionKey = `${job.status}:${isFirstPending ? '1' : '0'}:${job.mode || ''}:${job.target_lang || ''}:${job.archive_available ? '1' : '0'}:${job.archive_has_translation ? '1' : '0'}:${srtSrc ? '1' : '0'}:${audioSrc ? '1' : '0'}`;
+    const actionKey = `${job.status}:${isFirstPending ? '1' : '0'}:${job.mode || ''}:${job.target_lang || ''}:${job.archive_available ? '1' : '0'}:${job.archive_has_translation ? '1' : '0'}:${job.generation_id ? '1' : '0'}:${srtSrc ? '1' : '0'}:${audioSrc ? '1' : '0'}`;
     const renderKey = `${titlePath}\u0000${titleText}\u0000${metaLabel}\u0000${job.status}\u0000${pct}\u0000${isIndeterminate ? '1' : '0'}\u0000${barTone}\u0000${isError ? '1' : '0'}\u0000${detailText}\u0000${actionKey}`;
 
     if (card.dataset.renderKey !== renderKey) {

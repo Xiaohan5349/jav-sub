@@ -385,7 +385,7 @@ def create_app(
 
             t0 = time.perf_counter()
             try:
-                with build_sync_http_client(probe_snap, timeout_s=12.0) as client:
+                with build_sync_http_client(probe_snap, timeout_s=12.0, proxy_override=proxy_url) as client:
                     resp = client.get(probe_url)
                     # 200 or 401 on /api/whoami-v2 both prove TLS + HTTP reachability to HuggingFace.
                     if resp.status_code in (200, 401):

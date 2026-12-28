@@ -370,11 +370,15 @@ class PipelineRunner:
                     pct_units = max(0, min(100, int(round(frac * 100.0))))
                     _report_stage(StageId.EXTRACTING_AUDIO.value, pct_units, 100)
 
+                seq_video_read = should_use_sequential_audio_read(media_info, video_path)
+                if not seq_video_read and should_use_sequential_audio_read(media_info):
+                    _log("检测到网络路径（UNC / 映射网络盘），提取音频时跳过顺序视频轨读取以减少网络传输")
+
                 extract_kw: dict[str, Any] = {
                     "paths": self.paths,
                     "dynaudnorm": bool(snapshot.get("AUDIO_DYNAUDNORM", True)),
                     "loudnorm": bool(snapshot.get("AUDIO_LOUDNORM", False)),
-                    "sequential_video_read": should_use_sequential_audio_read(media_info),
+                    "sequential_video_read": seq_video_read,
                     "duration_s": duration_s,
                     "audio_duration_s": audio_dur,
                     "on_progress": _on_extract_progress,

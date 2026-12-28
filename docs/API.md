@@ -113,14 +113,16 @@
 # 查询全部配置项的机器可读 Schema（类型、默认值、范围、枚举、是否敏感）
 .\jav-sub-cli.cmd config schema --json
 
-# 查看、校验、修改或重置 config/config.json 持久化配置
+# 查看、校验、修改、重置或测试代理配置
 .\jav-sub-cli.cmd config show --json
 .\jav-sub-cli.cmd config validate --json
 .\jav-sub-cli.cmd config set TARGET_LANG=繁體中文 SUBTITLE_STRIP_PUNCTUATION=1 --json
 .\jav-sub-cli.cmd config reset ASR_SOURCE_LANG TRANSLATION_STYLE --json
+.\jav-sub-cli.cmd config test-proxy --protocol http --host 127.0.0.1 --port 7890 --json
+.\jav-sub-cli.cmd config test-proxy --protocol http --host 127.0.0.1 --port 7890 --save --json
 ```
 
-### `jobs`：查询任务、读取结构化字幕、重导出与重译
+### `jobs`：查询任务、读取结构化字幕、重导出、重试与删除
 
 ```powershell
 # 列出历史与队列任务（支持按状态筛选与条数限制）
@@ -141,9 +143,17 @@
 
 # 跳过语音识别，按新参数重新翻译已有归档（自动继承归档源语言，未传 --on-exists 时新路径自动编号另存）
 .\jav-sub-cli.cmd jobs retranslate <job_id> --mode zh --target-lang English --json
+
+# 重试失败、导出失败或已取消的任务（导出失败直接复用已有归档；支持 --dry-run 与单次覆盖参数）
+.\jav-sub-cli.cmd jobs retry <job_id> --dry-run --json
+.\jav-sub-cli.cmd jobs retry <job_id> --json
+
+# 删除单条已结束任务记录，或批量清除全部已结束任务记录（不删除已导出字幕与内部归档）
+.\jav-sub-cli.cmd jobs delete <job_id> --json
+.\jav-sub-cli.cmd jobs delete --finished --json
 ```
 
-### `models` 与 `storage`：模型预下载与安全清理
+### `models` 与 `storage`：模型管理、API 探针与安全清理
 
 ```powershell
 # 查看运行库、ASR 与本地翻译模型就绪状态
@@ -151,6 +161,16 @@
 
 # 显式预下载并校验运行库与模型（支持 --backend、--ja-only 与 --set 临时指定自定义模型或 CN_MIRROR_ENABLED=1）
 .\jav-sub-cli.cmd models prepare --json
+
+# 拉取当前配置的 OpenAI 兼容 API 端点可用模型列表（支持 --base-url 与 --set 单次覆盖）
+.\jav-sub-cli.cmd models list-api --json
+
+# 检查 HuggingFace 最新默认语音识别模型权重与本地差异（只读）
+.\jav-sub-cli.cmd models check --json
+
+# 下载、校验并切换默认语音识别模型至最新版本（或加 --bundled 对齐内置推荐版；支持 --dry-run）
+.\jav-sub-cli.cmd models update --dry-run --json
+.\jav-sub-cli.cmd models update --json
 
 # 扫描各存储分类与未在 config/config.json 中启用的模型缓存占用
 .\jav-sub-cli.cmd storage summary --json
@@ -162,8 +182,8 @@
 
 ### `--json` 输出、错误信封与退出码
 
-- **流式 JSONL 命令**（`run`、`jobs retranslate`、`models prepare`，不含 `--dry-run`）：每行输出一条 UTF-8 JSON 事件（`log` / `job` 等），结束时输出一条 `kind: "summary"` 汇总记录；若前置校验或执行中断，输出 `{"kind": "error", "ok": false, "code": "...", "message": "..."}`。
-- **单对象 JSON 命令**（`doctor`、`config`、`jobs list/show/subtitles/reexport/mux`、`models status`、`storage` 以及 `--dry-run`）：输出单个 UTF-8 JSON 对象；参数解析失败或业务校验失败时同样向标准输出返回 `{"ok": false, "code": "...", "message": "..."}`，便于脚本统一解析。
+- **流式 JSONL 命令**（`run`、`jobs retranslate`、`jobs retry`、`models prepare`、`models update`，不含 `--dry-run`）：每行输出一条 UTF-8 JSON 事件（`log` / `job` / `progress` 等），结束时输出一条 `kind: "summary"` 汇总记录；若前置校验或执行中断，输出 `{"kind": "error", "ok": false, "code": "...", "message": "..."}`。
+- **单对象 JSON 命令**（`doctor`、`config`、`jobs list/show/subtitles/reexport/mux/delete`、`models status/list-api/check`、`storage` 以及 `--dry-run`）：输出单个 UTF-8 JSON 对象；参数解析失败或业务校验失败时同样向标准输出返回 `{"ok": false, "code": "...", "message": "..."}`，便于脚本统一解析。
 - 常用退出码：
 
 | 退出码 | 含义 |

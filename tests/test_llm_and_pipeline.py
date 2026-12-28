@@ -3340,3 +3340,715 @@ def test_runner_sequential_audio_progress_and_unexpected_traceback_logging(
     assert res_48h is not None and res_48h.status == "done"
     assert len(seen_48h_paths) == 1 and seen_48h_paths[0].suffix == ".pcm"
     store.close()
+
+
+def test_cli_jobs_retry_delete_proxy_test_and_models_api_check_update(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify new Agent-Native CLI commands: jobs retry/delete, config test-proxy, models list-api/check/update."""
+    import cli as cli_mod
+    from cli import run_cli
+    from core import model_updater as mu_mod
+    from core.errors import AppError, JobCancelledError
+    from core.paths import WorkspacePaths
+    from core.settings import SettingsManager
+    from core.store import JobStore, NewJobRequest
+    from pipeline import publisher as pub_mod
+    from pipeline import runner as runner_mod
+
+    ws = WorkspacePaths(tmp_path / "ws")
+    ws.ensure_runtime_dirs()
+    settings = SettingsManager(ws)
+
+    # --- 1. `config test-proxy`: validation, read-only probe, --save, failure redaction, flag guard ---
+    assert run_cli(["config", "show", "--save", "--json"], paths=ws) == 2
+    assert json.loads(capsys.readouterr().out)["code"] == "INVALID_ARGS"
+
+    assert run_cli(["config", "test-proxy", "--json"], paths=ws) == 2
+    assert json.loads(capsys.readouterr().out)["code"] == "PROXY_NOT_CONFIGURED"
+
+    assert run_cli(["config", "test-proxy", "--host", "127.0.0.1", "--port", "99999", "--json"], paths=ws) == 2
+    assert json.loads(capsys.readouterr().out)["code"] == "INVALID_PROXY"
+
+    class _FakeResp:
+        def __init__(self, status_code: int) -> None:
+            self.status_code = status_code
+
+    class _FakeClient:
+        def __init__(self, outcome: Any) -> None:
+            self._outcome = outcome
+
+        def __enter__(self) -> _FakeClient:
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+        def get(self, url: str) -> _FakeResp:
+            if isinstance(self._outcome, Exception):
+                raise self._outcome
+            return _FakeResp(int(self._outcome))
+
+    seen_proxy_overrides: list[str | None] = []
+
+    def _fake_http_client(_snap: Any, timeout_s: float = 12.0, proxy_override: str | None = None) -> _FakeClient:
+        seen_proxy_overrides.append(proxy_override)
+        return _FakeClient(401)
+
+    # P2-02: JAV_SUB_CLI_PROXY env var must NOT hijack the tested proxy or cause wrong port to be saved.
+    monkeypatch.setenv("JAV_SUB_CLI_PROXY", "http://127.0.0.1:8001")
+    monkeypatch.setattr(cli_mod, "build_sync_http_client", _fake_http_client)
+    assert (
+        run_cli(
+            ["config", "test-proxy", "--protocol", "http", "--host", "127.0.0.1", "--port", "7890", "--json"],
+            paths=ws,
+        )
+        == 0
+    )
+    probe_ok = json.loads(capsys.readouterr().out)
+    assert probe_ok["ok"] is True and probe_ok["saved"] is False and probe_ok["proxy"] == "http://127.0.0.1:7890"
+    assert seen_proxy_overrides[-1] == "http://127.0.0.1:7890"
+    assert settings.reload().raw("PROXY_HOST") == ""
+
+    assert (
+        run_cli(
+            ["config", "test-proxy", "--protocol", "http", "--host", "127.0.0.1", "--port", "7890", "--save", "--json"],
+            paths=ws,
+        )
+        == 0
+    )
+    probe_saved = json.loads(capsys.readouterr().out)
+    assert probe_saved["ok"] is True and probe_saved["saved"] is True
+    assert seen_proxy_overrides[-1] == "http://127.0.0.1:7890"
+    assert settings.reload().raw("PROXY_HOST") == "127.0.0.1"
+    assert settings.reload().raw("PROXY_PORT") == "7890"
+    monkeypatch.delenv("JAV_SUB_CLI_PROXY", raising=False)
+
+    # P2-02b: custom HF_ENDPOINT with credentials must be redacted in `target` output.
+    settings.save({"HF_ENDPOINT": "https://hfuser:hfsecret@hf.example.com"})
+    assert run_cli(["config", "test-proxy", "--json"], paths=ws) == 0
+    probe_hf_redacted = json.loads(capsys.readouterr().out)
+    assert "hfsecret" not in probe_hf_redacted["target"] and "hfuser" not in probe_hf_redacted["target"]
+    settings.reset(["HF_ENDPOINT"])
+
+    monkeypatch.setattr(
+        cli_mod,
+        "build_sync_http_client",
+        lambda _snap, timeout_s=12.0, proxy_override=None: _FakeClient(
+            RuntimeError("proxy failed http://alice:supersecret@127.0.0.1:7890")
+        ),
+    )
+    assert run_cli(["config", "test-proxy", "--json"], paths=ws) == 4
+    probe_fail = json.loads(capsys.readouterr().out)
+    assert probe_fail["ok"] is False and probe_fail["code"] == "PROXY_TEST_FAILED"
+    assert "supersecret" not in probe_fail["message"]
+
+    # --- 2. `models list-api`: missing key, invalid base URL, success, fetch failure ---
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    assert run_cli(["models", "list-api", "--json"], paths=ws) == 2
+    assert json.loads(capsys.readouterr().out)["code"] == "API_KEY_MISSING"
+
+    assert run_cli(["models", "list-api", "--base-url", "ftp://bad-host", "--json"], paths=ws) == 2
+    assert json.loads(capsys.readouterr().out)["code"] == "INVALID_BASE_URL"
+
+    seen_api_calls: list[tuple[str, str]] = []
+
+    def _fake_fetch_models(snap: Any, *, api_key_override: str = "", base_url_override: str = "") -> list[str]:
+        seen_api_calls.append((snap.raw("API_KEY") or api_key_override, base_url_override))
+        return ["deepseek-chat", "gpt-5.4"]
+
+    monkeypatch.setattr(cli_mod, "fetch_available_models", _fake_fetch_models)
+    # P1-03: saved API_KEY for provider A must NOT be sent to a different origin without explicit `--set API_KEY=...`.
+    settings.save({"OPENAI_COMPATIBILITY_BASE_URL": "https://provider-a.example.com/v1", "API_KEY": "sk-saved-a"})
+    assert (
+        run_cli(
+            ["models", "list-api", "--base-url", "https://provider-b.example.com/v1", "--json"],
+            paths=ws,
+        )
+        == 2
+    )
+    cross_err = json.loads(capsys.readouterr().out)
+    assert cross_err["ok"] is False and cross_err["code"] == "API_KEY_MISSING"
+    assert seen_api_calls == []
+
+    # P1-02: empty or invalid saved base URL must STILL block reusing saved API_KEY for an overridden base URL.
+    ws.config_file.write_text(
+        json.dumps({"OPENAI_COMPATIBILITY_BASE_URL": "ftp://invalid-url", "API_KEY": "sk-saved-bad"}),
+        encoding="utf-8",
+    )
+    assert (
+        run_cli(
+            ["models", "list-api", "--base-url", "https://provider-b.example.com/v1", "--json"],
+            paths=ws,
+        )
+        == 2
+    )
+    assert json.loads(capsys.readouterr().out)["code"] == "API_KEY_MISSING"
+    assert seen_api_calls == []
+    settings.reload()
+    settings.save({"OPENAI_COMPATIBILITY_BASE_URL": "", "API_KEY": "sk-saved-empty"})
+    assert (
+        run_cli(
+            ["models", "list-api", "--base-url", "https://provider-b.example.com/v1", "--json"],
+            paths=ws,
+        )
+        == 2
+    )
+    assert json.loads(capsys.readouterr().out)["code"] == "API_KEY_MISSING"
+    assert seen_api_calls == []
+
+    # With explicit `--set API_KEY=...` cross-origin succeeds and redacts URL credentials in output.
+    assert (
+        run_cli(
+            [
+                "models",
+                "list-api",
+                "--base-url",
+                "https://alice:urlsecret@api.example.com/v1",
+                "--set",
+                "API_KEY=sk-test-token",
+                "--json",
+            ],
+            paths=ws,
+        )
+        == 0
+    )
+    api_out = json.loads(capsys.readouterr().out)
+    assert api_out["ok"] is True and api_out["count"] == 2 and api_out["models"] == ["deepseek-chat", "gpt-5.4"]
+    assert "sk-test-token" not in json.dumps(api_out)
+    assert "urlsecret" not in json.dumps(api_out)
+    assert "alice" not in json.dumps(api_out)
+    assert "***@api.example.com" in api_out["base_url"]
+    assert seen_api_calls == [("sk-test-token", "https://alice:urlsecret@api.example.com/v1")]
+    settings.reset(["OPENAI_COMPATIBILITY_BASE_URL", "API_KEY"])
+
+    # --- 3. `models check` & `models update`: dry-run, up-to-date, apply, custom/inflight/cancel guards ---
+    target_spec = mu_mod.AsrModelTargetSpec(
+        repo=mu_mod.DEFAULT_ASR_MODEL_REPO,
+        revision="abcdef1234567890",
+        model_file=mu_mod.DEFAULT_ASR_MODEL_FILE,
+        mmproj_file=mu_mod.DEFAULT_ASR_MMPROJ_FILE,
+        model_sha256="1" * 64,
+        mmproj_sha256="2" * 64,
+        model_bytes=1024,
+        mmproj_bytes=512,
+        source="hf_latest",
+    )
+    avail_state = {
+        "state": "available",
+        "is_custom": False,
+        "update_available": True,
+        "active_revision": "0000000",
+        "active_summary": "当前：本地权重（可更新至 HF abcdef1）",
+        "target_revision": target_spec.revision,
+        "changed_files": ["model", "mmproj"],
+        "download_bytes": 1536,
+        "download_size_label": "1.5 KB",
+        "message": "发现 HF 新版本 (abcdef1)",
+    }
+    monkeypatch.setattr(cli_mod, "check_asr_model_update", lambda *_a, **_kw: (dict(avail_state), target_spec))
+
+    assert run_cli(["models", "check", "--json"], paths=ws) == 0
+    chk = json.loads(capsys.readouterr().out)
+    assert chk["ok"] is True and chk["update_available"] is True and chk["target_revision"] == target_spec.revision
+
+    assert run_cli(["models", "update", "--dry-run", "--json"], paths=ws) == 0
+    upd_dry = json.loads(capsys.readouterr().out)
+    assert upd_dry["ok"] is True and upd_dry["dry_run"] is True and upd_dry["update_available"] is True
+
+    def _fake_apply_update(
+        _ws: Any,
+        _snap: Any,
+        _target: Any,
+        *,
+        cancel_event: Any = None,
+        on_progress: Any = None,
+        before_activate: Any = None,
+        trial_loader: Any = None,
+    ) -> dict[str, Any]:
+        if on_progress is not None:
+            on_progress(50.0, "下载中 50%")
+        if before_activate is not None:
+            before_activate()
+        return {
+            "updated": True,
+            "already_up_to_date": False,
+            "repo": target_spec.repo,
+            "revision": target_spec.revision,
+            "model_path": str(tmp_path / "m.gguf"),
+            "mmproj_path": str(tmp_path / "p.gguf"),
+            "matches_bundled": False,
+            "message": "语音识别模型已更新至 abcdef1，下次任务自动生效",
+        }
+
+    monkeypatch.setattr(cli_mod, "apply_asr_model_update", _fake_apply_update)
+    assert run_cli(["models", "update", "--json"], paths=ws) == 0
+    upd_lines = [json.loads(line) for line in capsys.readouterr().out.strip().splitlines()]
+    assert any(ev.get("kind") == "progress" and ev.get("percent") == 50.0 for ev in upd_lines)
+    assert upd_lines[-1]["kind"] == "summary" and upd_lines[-1]["ok"] is True and upd_lines[-1]["updated"] is True
+
+    # Already up-to-date short-circuits cleanly without download.
+    uptodate_state = {**avail_state, "state": "up_to_date", "update_available": False, "message": "当前已是推荐版本"}
+    monkeypatch.setattr(cli_mod, "check_asr_model_update", lambda *_a, **_kw: (dict(uptodate_state), target_spec))
+    assert run_cli(["models", "update", "--bundled", "--json"], paths=ws) == 0
+    upd_noop = [json.loads(line) for line in capsys.readouterr().out.strip().splitlines()]
+    assert upd_noop[-1]["kind"] == "summary" and upd_noop[-1]["already_up_to_date"] is True
+
+    # Custom ASR config is rejected with exit 2.
+    monkeypatch.setattr(
+        cli_mod,
+        "check_asr_model_update",
+        lambda *_a, **_kw: ({"is_custom": True, "update_available": False, "message": "custom"}, None),
+    )
+    assert run_cli(["models", "update", "--json"], paths=ws) == 2
+    assert json.loads(capsys.readouterr().out)["code"] == "MODEL_CUSTOM_CONFIG"
+
+    # Cancellation returns exit 130.
+    monkeypatch.setattr(cli_mod, "check_asr_model_update", lambda *_a, **_kw: (dict(avail_state), target_spec))
+    monkeypatch.setattr(
+        cli_mod,
+        "apply_asr_model_update",
+        lambda *_a, **_kw: (_ for _ in ()).throw(JobCancelledError("cancelled")),
+    )
+    assert run_cli(["models", "update", "--json"], paths=ws) == 130
+    assert json.loads(capsys.readouterr().out)["code"] == "CANCELLED"
+
+    # --- 4. `jobs retry` & `jobs delete`: failed, export_failed, active/done guards, tmp cleanup ---
+    video_a = tmp_path / "sample-a.mp4"
+    video_a.write_bytes(b"fake-a")
+    video_b = tmp_path / "sample-b.mp4"
+    video_b.write_bytes(b"fake-b")
+    video_c = tmp_path / "sample-c.mp4"
+    video_c.write_bytes(b"fake-c")
+
+    store = JobStore(ws.web_db_path, recover_interrupted=False)
+    try:
+        j_ids, _, _ = store.submit_batch(
+            [
+                NewJobRequest(video_path=video_a, output_dir="", mode="ja_only", target_lang="简体中文", backend="llamacpp"),
+                NewJobRequest(video_path=video_b, output_dir="", mode="ja_only", target_lang="简体中文", backend="llamacpp"),
+                NewJobRequest(video_path=video_c, output_dir="", mode="ja_only", target_lang="简体中文", backend="llamacpp"),
+            ]
+        )
+        jid_fail, jid_exp, jid_active = j_ids
+
+        # Mark jid_fail as failed (and create a retained tmp dir to verify cleanup on delete).
+        st1 = store.start_run(jid_fail)
+        assert st1 is not None
+        store.finish_run(jid_fail, str(st1["run_id"]), status="failed", error_code="PIPELINE_ERROR", error_message="boom")
+        (ws.jobs_tmp_dir / jid_fail).mkdir(parents=True, exist_ok=True)
+        (ws.jobs_tmp_dir / jid_fail / "audio.wav").write_bytes(b"tmp")
+
+        # Mark jid_exp as export_failed with a valid committed generation archive.
+        st2 = store.start_run(jid_exp)
+        assert st2 is not None
+        pub_exp = pub_mod.publish_job_outputs(
+            ws,
+            job_id=jid_exp,
+            run_id=str(st2["run_id"]),
+            video_path=video_b,
+            target_srt_path=tmp_path / "sample-b.ja.srt",
+            mode="ja_only",
+            target_lang="简体中文",
+            cues=[{"start": 0.5, "end": 1.5, "speaker": "S01", "text": "はい"}],
+            translations=None,
+            run_log_path=None,
+        )
+        (tmp_path / "sample-b.ja.srt").unlink(missing_ok=True)
+        store.finish_run(
+            jid_exp,
+            str(st2["run_id"]),
+            status="export_failed",
+            generation_dir=str(pub_exp.generation_dir),
+            error_code="EXPORT_FAILED",
+            error_message="disk full",
+        )
+    finally:
+        store.close()
+
+    # Inflight job blocks `models update` with exit 2.
+    assert run_cli(["models", "update", "--json"], paths=ws) == 2
+    assert json.loads(capsys.readouterr().out)["code"] == "JOBS_INFLIGHT"
+
+    # Active job cannot be retried or deleted.
+    assert run_cli(["jobs", "retry", jid_active, "--dry-run", "--json"], paths=ws) == 2
+    assert json.loads(capsys.readouterr().out)["code"] == "JOB_ACTIVE"
+    assert run_cli(["jobs", "delete", jid_active, "--json"], paths=ws) == 2
+    assert json.loads(capsys.readouterr().out)["code"] == "JOB_ACTIVE"
+
+    # Pause jid_active so it remains an active (non-orphaned) job across CLI sessions.
+    st_pause = JobStore(ws.web_db_path, recover_interrupted=False)
+    try:
+        st_pause.pause_all()
+    finally:
+        st_pause.close()
+
+    # Dry-run on export_failed reports is_export_retry=True without mutating status.
+    assert run_cli(["jobs", "retry", jid_exp, "--dry-run", "--json"], paths=ws) == 0
+    retry_dry = json.loads(capsys.readouterr().out)
+    assert retry_dry["ok"] is True and retry_dry["is_export_retry"] is True and retry_dry["previous_status"] == "export_failed"
+
+    # Real retry on export_failed re-exports directly from committed archive without running ASR/FFmpeg.
+    assert run_cli(["jobs", "retry", jid_exp, "--json"], paths=ws) == 0
+    retry_exp_lines = [json.loads(line) for line in capsys.readouterr().out.strip().splitlines()]
+    assert retry_exp_lines[-1]["kind"] == "summary" and retry_exp_lines[-1]["ok"] is True
+    assert (tmp_path / "sample-b.ja.srt").is_file()
+
+    # Completed job cannot be retried (guides user to reexport/retranslate).
+    assert run_cli(["jobs", "retry", jid_exp, "--dry-run", "--json"], paths=ws) == 2
+    assert json.loads(capsys.readouterr().out)["code"] == "JOB_ALREADY_DONE"
+
+    # Real retry on failed job runs cleanly via PipelineRunner and supports overrides.
+    def _fake_retry_exec(self: Any, job_id: str, **kw: Any) -> runner_mod.JobRunResult:
+        claimed = kw["claimed_job"]
+        assert claimed["status"] == "running"
+        self.store.finish_run(job_id, str(claimed["run_id"]), status="done", subtitle_cue_count=1, duration_s=0.2)
+        return runner_mod.JobRunResult(
+            job_id=job_id,
+            run_id=str(claimed["run_id"]),
+            status="done",
+            srt_path=str(claimed["output_path"]),
+            cue_count=1,
+            duration_s=0.2,
+        )
+
+    monkeypatch.setattr(runner_mod.PipelineRunner, "execute_job", _fake_retry_exec)
+    assert run_cli(["jobs", "retry", jid_fail, "--set", "SUBTITLE_STRIP_PUNCTUATION=1", "--json"], paths=ws) == 0
+    retry_fail_lines = [json.loads(line) for line in capsys.readouterr().out.strip().splitlines()]
+    assert retry_fail_lines[-1]["kind"] == "summary" and retry_fail_lines[-1]["ok"] is True
+
+    # `jobs delete`: argument validation, single delete + tmp cleanup, --finished bulk clear.
+    assert run_cli(["jobs", "delete", "--json"], paths=ws) == 2
+    assert json.loads(capsys.readouterr().out)["code"] == "INVALID_ARGS"
+    assert run_cli(["jobs", "delete", jid_fail, "--finished", "--json"], paths=ws) == 2
+    assert json.loads(capsys.readouterr().out)["code"] == "INVALID_ARGS"
+
+    assert run_cli(["jobs", "delete", jid_fail, "--json"], paths=ws) == 0
+    del_one = json.loads(capsys.readouterr().out)
+    assert del_one["ok"] is True and del_one["deleted"] is True and del_one["job_id"] == jid_fail
+    assert not (ws.jobs_tmp_dir / jid_fail).exists()
+
+    # Deleting again reports JOB_DELETED.
+    assert run_cli(["jobs", "delete", jid_fail, "--json"], paths=ws) == 2
+    assert json.loads(capsys.readouterr().out)["code"] == "JOB_DELETED"
+
+    # Bulk clear removes jid_exp (done) while leaving jid_active (paused) untouched.
+    assert run_cli(["jobs", "delete", "--finished", "--json"], paths=ws) == 0
+    del_fin = json.loads(capsys.readouterr().out)
+    assert del_fin["ok"] is True and del_fin["removed"] == [jid_exp] and del_fin["count"] == 1
+    assert run_cli(["jobs", "show", jid_active, "--json"], paths=ws) == 0
+    assert json.loads(capsys.readouterr().out)["job"]["status"] == "paused"
+
+    # Silence unused import lint if AppError checked via monkeypatch error path.
+    monkeypatch.setattr(
+        cli_mod,
+        "fetch_available_models",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AppError("MODELS_FETCH_FAILED", "HTTP 502")),
+    )
+    assert run_cli(["models", "list-api", "--json"], paths=ws) == 4
+    assert json.loads(capsys.readouterr().out)["code"] == "MODELS_FETCH_FAILED"
+
+    # Also verify `apply_asr_model_update` checks `before_activate` AFTER `ensure_llama_runtime` and BEFORE trial GPU load & manifest write (P2-01).
+    call_order: list[str] = []
+    fake_m = tmp_path / "staged-model.gguf"
+    fake_p = tmp_path / "staged-mmproj.gguf"
+    fake_m.write_bytes(b"m")
+    fake_p.write_bytes(b"p")
+    monkeypatch.setattr(mu_mod, "inspect_local_asr_pair", lambda *_a, **_kw: None)
+    monkeypatch.setattr(mu_mod, "_download_and_stage_pair", lambda *_a, **_kw: (fake_m, fake_p))
+
+    def _fake_ensure_rt(*_a: Any, **_kw: Any) -> Path:
+        call_order.append("ensure_runtime")
+        return tmp_path / "rt"
+
+    monkeypatch.setattr(mu_mod, "ensure_llama_runtime", _fake_ensure_rt)
+    monkeypatch.setattr(
+        mu_mod,
+        "write_active_asr_manifest",
+        lambda *_a, **_kw: call_order.append("manifest"),
+    )
+    upd_res = mu_mod.apply_asr_model_update(
+        ws,
+        settings.current(),
+        target_spec,
+        before_activate=lambda: call_order.append("before_activate"),
+        trial_loader=lambda *_a: call_order.append("trial_load"),
+    )
+    assert upd_res["updated"] is True
+    assert call_order == ["ensure_runtime", "before_activate", "trial_load", "before_activate", "manifest"]
+
+    # P2-01 mutex: holding `acquire_model_update_lock` blocks BOTH `models update` AND first-time `ensure_asr_model_pair`.
+    monkeypatch.setattr(cli_mod, "check_asr_model_update", lambda *_a, **_kw: (dict(avail_state), target_spec))
+    with mu_mod.acquire_model_update_lock(ws, timeout_s=0.2):
+        assert run_cli(["models", "update", "--json"], paths=ws) == 2
+        assert json.loads(capsys.readouterr().out)["code"] == "MODEL_UPDATE_IN_PROGRESS"
+        with pytest.raises(AppError) as exc_first_lock:
+            mu_mod.ensure_asr_model_pair(ws, settings.current())
+        assert exc_first_lock.value.code == "MODEL_UPDATE_IN_PROGRESS"
+
+    # Bundled dry-run missing-local wording says "内置推荐权重", not "HF 最新权重".
+    bundled_state, _ = mu_mod.check_asr_model_update(ws, settings.current(), use_bundled=True)
+    assert "内置推荐权重" in bundled_state["message"] and "HF 最新权重" not in bundled_state["message"]
+
+
+def test_long_filename_short_temp_and_export_failed_cli_reexport_rescue(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Issue #32: keep export sibling temp names short for 255-byte NAS limits and allow reexport rescue on export_failed."""
+    import os
+    from cli import run_cli
+    from core import paths as paths_mod
+    from core.paths import WorkspacePaths
+    from core.store import JobStore, NewJobRequest
+    from pipeline import publisher as pub_mod
+
+    # 1. `write_srt_with_policy` uses a short ASCII sibling temp name (never appending suffixes to a 240-byte filename).
+    long_stem = "あ" * 80  # 240 UTF-8 bytes; `<stem>.srt` is 244 UTF-8 bytes (legal on Linux/SMB 255-byte NAME_MAX).
+    dest_srt = tmp_path / f"{long_stem}.srt"
+    created_temp_names: list[str] = []
+    real_os_open = os.open
+
+    def _spy_os_open(path: Any, flags: int, mode: int = 0o777) -> int:
+        p = Path(path)
+        if p.parent == tmp_path and p.name.endswith(".tmp"):
+            created_temp_names.append(p.name)
+        return real_os_open(path, flags, mode)
+
+    monkeypatch.setattr(os, "open", _spy_os_open)
+    actual = pub_mod.write_srt_with_policy(
+        b"1\n00:00:00,500 --> 00:00:01,500\nhello\n",
+        dest_srt,
+        on_exists="overwrite",
+        run_id="recover",
+    )
+    assert actual == dest_srt.resolve()
+    assert dest_srt.is_file()
+    assert len(created_temp_names) == 1
+    assert created_temp_names[0].startswith("javsub_srt_")
+    assert not created_temp_names[0].startswith(".")
+    assert len(created_temp_names[0].encode("utf-8")) <= 32
+
+    # 2. `write_bytes_atomic` falls back to short `javsub_tmp_` prefix when target name > 200 UTF-8 bytes.
+    atomic_target = tmp_path / f"{long_stem}.json"
+    seen_prefixes: list[str] = []
+    real_mkstemp = paths_mod.tempfile.mkstemp
+
+    def _spy_mkstemp(*a: Any, **kw: Any) -> Any:
+        seen_prefixes.append(str(kw.get("prefix", "")))
+        return real_mkstemp(*a, **kw)
+
+    monkeypatch.setattr(paths_mod.tempfile, "mkstemp", _spy_mkstemp)
+    paths_mod.write_bytes_atomic(atomic_target, b"{}")
+    assert atomic_target.read_bytes() == b"{}"
+    assert seen_prefixes == ["javsub_tmp_"]
+
+    # 3. CLI `jobs reexport` rescues an `export_failed` job into another directory and marks it `done`.
+    ws = WorkspacePaths(tmp_path / "ws_rescue")
+    ws.ensure_runtime_dirs()
+    vid = tmp_path / "sample-a.mp4"
+    vid.write_bytes(b"fake-video")
+    rescue_dir = tmp_path / "rescue_out"
+    rescue_dir.mkdir()
+
+    store = JobStore(ws.web_db_path, recover_interrupted=False)
+    try:
+        jids, _, _ = store.submit_batch(
+            [NewJobRequest(video_path=vid, output_dir="", mode="zh", target_lang="简体中文", backend="llamacpp")]
+        )
+        jid = jids[0]
+        started = store.start_run(jid)
+        assert started is not None
+        pub = pub_mod.publish_job_outputs(
+            ws,
+            job_id=jid,
+            run_id=str(started["run_id"]),
+            video_path=vid,
+            target_srt_path=tmp_path / "sample-a.srt",
+            mode="zh",
+            target_lang="简体中文",
+            cues=[{"start": 0.5, "end": 1.5, "speaker": "S01", "text": "はい"}],
+            translations=["好的"],
+            run_log_path=None,
+        )
+        (tmp_path / "sample-a.srt").unlink(missing_ok=True)
+        store.finish_run(
+            jid,
+            str(started["run_id"]),
+            status="export_failed",
+            generation_dir=str(pub.generation_dir),
+            error_code="EXPORT_FAILED",
+            error_message="path too long",
+        )
+    finally:
+        store.close()
+
+    assert run_cli(["jobs", "reexport", jid, "--output-dir", str(rescue_dir), "--json"], paths=ws) == 0
+    rex = json.loads(capsys.readouterr().out)
+    assert rex["ok"] is True and rex["recovered"] is True
+    assert Path(rex["output_path"]).parent == rescue_dir.resolve()
+    assert Path(rex["output_path"]).is_file()
+
+    assert run_cli(["jobs", "show", jid, "--json"], paths=ws) == 0
+    shown = json.loads(capsys.readouterr().out)["job"]
+    assert shown["status"] == "done" and shown["archive_available"] is True
+    assert Path(shown["output_path"]) == Path(rex["output_path"])
+
+    # 4. P1-01: `export_failed` job created with `on_exists=skip` MUST NOT overwrite existing subtitle on reexport.
+    vid_skip = tmp_path / "sample-skip.mp4"
+    vid_skip.write_bytes(b"fake-skip")
+    existing_srt = tmp_path / "sample-skip.srt"
+    existing_srt.write_text("1\n00:00:00,500 --> 00:00:01,500\nORIGINAL_KEEP\n", encoding="utf-8")
+    st_skip = JobStore(ws.web_db_path, recover_interrupted=False)
+    try:
+        s_ids, _, _ = st_skip.submit_batch(
+            [
+                NewJobRequest(
+                    video_path=vid_skip,
+                    output_dir="",
+                    mode="zh",
+                    target_lang="简体中文",
+                    backend="llamacpp",
+                    on_exists="skip",
+                )
+            ]
+        )
+        jid_skip = s_ids[0]
+        st_run = st_skip.start_run(jid_skip)
+        assert st_run is not None
+        pub_skip = pub_mod.publish_job_outputs(
+            ws,
+            job_id=jid_skip,
+            run_id=str(st_run["run_id"]),
+            video_path=vid_skip,
+            target_srt_path=existing_srt,
+            mode="zh",
+            target_lang="简体中文",
+            cues=[{"start": 0.5, "end": 1.5, "speaker": "S01", "text": "はい"}],
+            translations=["新译文"],
+            run_log_path=None,
+            on_exists="skip",
+        )
+        assert pub_skip.export_error
+        st_skip.finish_run(
+            jid_skip,
+            str(st_run["run_id"]),
+            status="export_failed",
+            generation_dir=str(pub_skip.generation_dir),
+            error_code="TARGET_EXISTS",
+            error_message=pub_skip.export_error,
+        )
+    finally:
+        st_skip.close()
+
+    assert run_cli(["jobs", "reexport", jid_skip, "--json"], paths=ws) == 2
+    assert json.loads(capsys.readouterr().out)["code"] == "TARGET_EXISTS"
+    assert "ORIGINAL_KEEP" in existing_srt.read_text(encoding="utf-8")
+
+    # Explicit `--on-exists overwrite` IS allowed to overwrite and recover.
+    assert run_cli(["jobs", "reexport", jid_skip, "--on-exists", "overwrite", "--json"], paths=ws) == 0
+    rex_ow = json.loads(capsys.readouterr().out)
+    assert rex_ow["ok"] is True and rex_ow["recovered"] is True
+    assert "新译文" in existing_srt.read_text(encoding="utf-8")
+
+    # 5. P1-02: `prepare_retry(..., expected_run_id=..., allow_done=False)` rejects concurrent recovery to `done`.
+    st_race = JobStore(ws.web_db_path, recover_interrupted=False)
+    try:
+        r_ids, _, _ = st_race.submit_batch(
+            [NewJobRequest(video_path=vid, output_dir="", mode="zh", target_lang="简体中文", backend="llamacpp")]
+        )
+        jid_race = r_ids[0]
+        r_start = st_race.start_run(jid_race)
+        assert r_start is not None
+        orig_rid = str(r_start["run_id"])
+        st_race.finish_run(
+            jid_race,
+            orig_rid,
+            status="export_failed",
+            generation_dir=str(pub.generation_dir),
+            error_code="EXPORT_FAILED",
+            error_message="temp error",
+        )
+        recovered = st_race.mark_export_recovered(
+            jid_race,
+            orig_rid,
+            mode="zh",
+            output_dir=str(rescue_dir),
+            output_srt_path=str(rescue_dir / "raced.srt"),
+            subtitle_cue_count=1,
+        )
+        assert recovered is not None and recovered["status"] == "done"
+        with pytest.raises(ValueError, match="已完成"):
+            st_race.prepare_retry(
+                jid_race,
+                backend="llamacpp",
+                target_lang="简体中文",
+                max_workers=4,
+                start_immediately=True,
+                expected_run_id=orig_rid,
+                allow_done=False,
+            )
+        after_race, _, _, _ = st_race.get_job(jid_race)
+        assert after_race is not None and after_race["status"] == "done" and after_race["generation_dir"] == str(pub.generation_dir)
+
+        # 6. P2-03: `jobs retry --dry-run` honors DB `explicit_output_srt` even when it equaled the original default name.
+        srt_in = tmp_path / "sample-p203.ja.srt"
+        srt_in.write_text("1\n00:00:00,500 --> 00:00:01,500\nテスト\n", encoding="utf-8")
+        default_zh = (tmp_path / "sample-p203.zh.srt").resolve()
+        p_ids, _, _ = st_race.submit_batch(
+            [
+                NewJobRequest(
+                    video_path=srt_in,
+                    output_dir="",
+                    mode="zh",
+                    target_lang="简体中文",
+                    backend="llamacpp",
+                    job_kind="srt",
+                    explicit_output_srt=str(default_zh),
+                )
+            ]
+        )
+        jid_p203 = p_ids[0]
+        p_start = st_race.start_run(jid_p203)
+        assert p_start is not None
+        st_race.finish_run(jid_p203, str(p_start["run_id"]), status="failed", error_code="PIPELINE_ERROR", error_message="err")
+    finally:
+        st_race.close()
+
+    assert run_cli(["jobs", "retry", jid_p203, "--target-lang", "English", "--dry-run", "--json"], paths=ws) == 0
+    dry_p203 = json.loads(capsys.readouterr().out)
+    assert Path(dry_p203["output_path"]) == default_zh
+
+    # 7. CLI `jobs reexport --output` rescuing `export_failed` clears stale original `output_dir`.
+    stale_dir = tmp_path / "stale_orig_dir"
+    stale_dir.mkdir()
+    alt_out_file = tmp_path / "alt_rescue_dir" / "rescued-explicit.srt"
+    alt_out_file.parent.mkdir()
+    st_out = JobStore(ws.web_db_path, recover_interrupted=False)
+    try:
+        o_ids, _, _ = st_out.submit_batch(
+            [NewJobRequest(video_path=vid, output_dir=str(stale_dir), mode="zh", target_lang="简体中文", backend="llamacpp")]
+        )
+        jid_out = o_ids[0]
+        o_start = st_out.start_run(jid_out)
+        assert o_start is not None
+        st_out.finish_run(
+            jid_out,
+            str(o_start["run_id"]),
+            status="export_failed",
+            generation_dir=str(pub.generation_dir),
+            error_code="EXPORT_FAILED",
+            error_message="stale dir gone",
+        )
+    finally:
+        st_out.close()
+
+    assert run_cli(["jobs", "reexport", jid_out, "--output", str(alt_out_file), "--json"], paths=ws) == 0
+    rex_out = json.loads(capsys.readouterr().out)
+    assert rex_out["ok"] is True and rex_out["recovered"] is True and alt_out_file.is_file()
+    assert run_cli(["jobs", "show", jid_out, "--json"], paths=ws) == 0
+    shown_out = json.loads(capsys.readouterr().out)["job"]
+    assert shown_out["status"] == "done" and shown_out["output_dir"] == "" and Path(shown_out["output_path"]) == alt_out_file.resolve()

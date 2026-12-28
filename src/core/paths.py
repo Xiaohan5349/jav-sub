@@ -266,8 +266,12 @@ def replace_atomically(src: Path, dst: Path) -> None:
 def write_bytes_atomic(path: Path, data: bytes) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
+    # Keep sibling temp name well below POSIX/SMB 255-byte NAME_MAX even for long multibyte titles.
+    prefix = f"{target.name}."
+    if len(prefix.encode("utf-8")) > 200:
+        prefix = "javsub_tmp_"
     fd, tmp_name = tempfile.mkstemp(
-        prefix=f"{target.name}.",
+        prefix=prefix,
         suffix=".tmp",
         dir=str(target.parent),
     )

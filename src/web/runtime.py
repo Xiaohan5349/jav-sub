@@ -494,8 +494,8 @@ class WebRuntime:
             job, _, _, _ = self.store.get_job(job_id)
             if job is None:
                 raise KeyError(job_id)
-            if job["status"] != "done":
-                raise AppError("JOB_NOT_DONE", "仅已完成的任务支持从归档重新导出字幕。")
+            if job["status"] not in ("done", "export_failed"):
+                raise AppError("JOB_NOT_DONE", "仅已完成或导出失败的任务支持从归档重新导出字幕。")
             gen_str = str(job.get("generation_dir") or "").strip()
             if not gen_str:
                 raise AppError("CORRUPT_GENERATION", "该任务未关联内部归档，无法重新导出。")
@@ -517,6 +517,8 @@ class WebRuntime:
             if is_srt_src:
                 protected_inputs.add(str(orig_video).lower())
 
+            orig_on_exists = str(job.get("on_exists") or "overwrite")
+            is_export_failed = job["status"] == "export_failed"
             if out_dir_clean:
                 target_srt = compute_output_srt_path(
                     orig_video,
@@ -525,12 +527,12 @@ class WebRuntime:
                     target_lang=orig_lang,
                     job_kind="srt" if is_srt_src else "video",
                 )
-                export_policy = "rename"
+                export_policy = "skip" if (is_export_failed and orig_on_exists == "skip") else "rename"
             elif mode == orig_mode or (
                 not is_srt_src and mode in ("zh", "bilingual") and orig_mode in ("zh", "bilingual")
             ):
                 target_srt = orig_out
-                export_policy = "overwrite"
+                export_policy = orig_on_exists if is_export_failed else "overwrite"
             else:
                 target_srt = compute_output_srt_path(
                     orig_video,
@@ -539,7 +541,11 @@ class WebRuntime:
                     target_lang=orig_lang,
                     job_kind="srt" if is_srt_src else "video",
                 )
-                export_policy = "overwrite" if str(target_srt).lower() == str(orig_out).lower() else "rename"
+                same_dest = str(target_srt).lower() == str(orig_out).lower()
+                if is_export_failed:
+                    export_policy = orig_on_exists if same_dest else ("skip" if orig_on_exists == "skip" else "rename")
+                else:
+                    export_policy = "overwrite" if same_dest else "rename"
 
             active_outs = self.store.active_output_srt_norms()
             if str(target_srt.resolve()).lower() in active_outs:
@@ -556,6 +562,31 @@ class WebRuntime:
                 strip_punctuation=self.settings.current().strip_punctuation,
                 forbidden_dir=self.paths.outputs_dir,
             )
+            recovered = False
+            if job["status"] == "export_failed":
+                updated = self.store.mark_export_recovered(
+                    job_id,
+                    str(job["run_id"]),
+                    mode=mode,
+                    output_dir=out_dir_clean or str(job.get("output_dir") or ""),
+                    output_srt_path=str(exported_path),
+                    subtitle_cue_count=cue_count,
+                )
+                if updated is not None:
+                    recovered = True
+                    self.event_bus.publish(
+                        AppEvent(
+                            kind="job",
+                            job_id=job_id,
+                            run_id=str(updated["run_id"]),
+                            stage="done",
+                            label="已完成",
+                            percent=100.0,
+                            revision=int(updated["revision"]),
+                            epoch=self.store.epoch,
+                            extra={"job": updated},
+                        )
+                    )
             return {
                 "ok": True,
                 "job_id": job_id,
@@ -563,6 +594,7 @@ class WebRuntime:
                 "output_path": str(exported_path),
                 "output_name": exported_path.name,
                 "cue_count": cue_count,
+                "recovered": recovered,
             }
 
     def is_mux_running(self) -> bool:
@@ -925,6 +957,7 @@ class WebRuntime:
                 target_lang=snap.target_lang,
                 max_workers=int(snap.get("TRANSLATION_MAX_WORKERS", 4)),
                 paused=force_paused,
+                allow_done=False,
             )
             if updated is None:
                 raise KeyError(job_id)

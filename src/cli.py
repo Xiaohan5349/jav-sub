@@ -4,14 +4,24 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import signal
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
-from core.errors import AppError, JobCancelledError, OutputConflictError, classify_job_error
+from core.errors import (
+    AppError,
+    JobCancelledError,
+    OutputConflictError,
+    classify_job_error,
+    redact_sensitive_text,
+    redact_url_credentials,
+)
 from core.events import EventBus
 from core.gpu import (
     DEFAULT_MIN_PHYSICAL_VRAM_MB,
@@ -19,9 +29,11 @@ from core.gpu import (
     supports_cuda13,
 )
 from core.hub import (
+    build_sync_http_client,
     check_gguf_ready,
     check_llama_runtime_ready,
     ensure_llama_runtime,
+    format_network_error,
     resolve_gguf_files,
     runtime_spec_for_backend,
     select_runtime_spec,
@@ -36,16 +48,28 @@ from core.mux import (
     run_mkv_mux,
     validate_mux_inputs,
 )
-from core.model_updater import ensure_asr_model_pair, inspect_local_asr_pair, is_custom_asr_model
+from core.model_updater import (
+    acquire_model_update_lock,
+    apply_asr_model_update,
+    check_asr_model_update,
+    ensure_asr_model_pair,
+    inspect_local_asr_pair,
+    is_custom_asr_model,
+)
 from core.paths import WorkspaceInstanceLock, WorkspacePaths, default_paths, read_app_version
 from core.settings import (
     SPEC_BY_KEY,
+    VALID_PROXY_PROTOCOLS,
     VALID_SUBTITLE_MODES,
     VALID_TRANSLATION_BACKENDS,
     ConfigSnapshot,
     SettingsManager,
+    build_proxy_url,
     mask_secret,
+    normalize_base_url,
     settings_schema_list,
+    validate_proxy_host,
+    validate_proxy_port,
 )
 from core.storage import (
     STORAGE_CATEGORIES,
@@ -55,12 +79,14 @@ from core.storage import (
     validate_cleanup_selection,
 )
 from core.store import (
+    ACTIVE_STATUSES,
     JobStore,
     NewJobRequest,
     compute_output_srt_path,
     compute_unique_output_srt_path,
     plan_batch_outputs,
 )
+from llm.transport import fetch_available_models
 from pipeline.publisher import (
     build_job_subtitles_payload,
     reexport_from_generation,
@@ -100,9 +126,9 @@ def _argv_uses_stream(argv: list[str]) -> bool:
         return False
     if positionals[0] in _STREAMING_FIRST_TOKENS:
         return True
-    if len(positionals) >= 2 and positionals[0] == "jobs" and positionals[1] == "retranslate":
+    if len(positionals) >= 2 and positionals[0] == "jobs" and positionals[1] in ("retranslate", "retry"):
         return True
-    if len(positionals) >= 2 and positionals[0] == "models" and positionals[1] == "prepare":
+    if len(positionals) >= 2 and positionals[0] == "models" and positionals[1] in ("prepare", "update"):
         return True
     return False
 
@@ -411,7 +437,7 @@ def _add_common_override_args(parser: argparse.ArgumentParser, *, include_asr: b
         "--asr-lang",
         dest="source_lang",
         default="",
-        help="覆盖源视频语音语言（如 ja / en / ru / ko / auto，默认按日语优化）",
+        help="覆盖源音视频语音语言（如 ja / en / ru / ko / auto，默认按日语优化）",
     )
     parser.add_argument("--target-lang", default="", help="覆盖目标语言")
     parser.add_argument("--max-workers", type=int, default=0, help="API 并发请求数")
@@ -476,18 +502,22 @@ def _build_parser() -> _JsonFriendlyArgumentParser:
     p_doc.add_argument("--json", action="store_true", dest="json_output", help="输出 JSON 诊断结果")
 
     # --- config ---
-    p_cfg = sub.add_parser("config", help="查看、校验、修改、重置或查询持久化配置 Schema")
+    p_cfg = sub.add_parser("config", help="查看、校验、修改、重置、测试代理或查询持久化配置 Schema")
     p_cfg.add_argument(
         "action",
-        choices=("show", "validate", "set", "reset", "schema"),
+        choices=("show", "validate", "set", "reset", "schema", "test-proxy"),
         nargs="?",
         default="show",
     )
     p_cfg.add_argument("pairs", nargs="*", help="KEY=VALUE（用于 set）或 KEY 列表（用于 reset）")
+    p_cfg.add_argument("--protocol", default="", help="代理协议（仅 test-proxy，默认读取配置：http / socks5h）")
+    p_cfg.add_argument("--host", default="", help="代理主机地址（仅 test-proxy，默认读取配置）")
+    p_cfg.add_argument("--port", default="", help="代理端口（仅 test-proxy，默认读取配置）")
+    p_cfg.add_argument("--save", action="store_true", help="代理连通测试成功后写入 config/config.json（仅 test-proxy）")
     p_cfg.add_argument("--json", action="store_true", dest="json_output", help="输出 JSON 格式")
 
     # --- jobs ---
-    p_jobs = sub.add_parser("jobs", help="查询任务历史、读取结构化字幕、重导出或重译")
+    p_jobs = sub.add_parser("jobs", help="查询任务历史、读取结构化字幕、重导出、封装、重译、重试或删除")
     jobs_sub = p_jobs.add_subparsers(dest="jobs_action", required=True)
 
     p_jl = jobs_sub.add_parser("list", help="列出历史与当前队列任务")
@@ -562,8 +592,19 @@ def _build_parser() -> _JsonFriendlyArgumentParser:
     p_jrt.add_argument("--dry-run", action="store_true", help="仅预演重译目标路径与生效参数，不执行推理")
     p_jrt.add_argument("--json", action="store_true", dest="json_output", help="输出结构化 JSONL 事件")
 
+    p_jretry = jobs_sub.add_parser("retry", help="重试失败、导出失败或已取消的任务（导出失败直接复用已有归档）")
+    p_jretry.add_argument("job_id", help="要重试的任务 ID")
+    _add_common_override_args(p_jretry, include_asr=True)
+    p_jretry.add_argument("--dry-run", action="store_true", help="仅预演重试目标路径与生效参数，不执行任务")
+    p_jretry.add_argument("--json", action="store_true", dest="json_output", help="输出结构化 JSONL 事件（--dry-run 输出单个 JSON）")
+
+    p_jdel = jobs_sub.add_parser("delete", help="删除已结束任务记录（不删除已导出字幕或内部归档）")
+    p_jdel.add_argument("job_id", nargs="?", default="", help="要删除的单个任务 ID（与 --finished 二选一）")
+    p_jdel.add_argument("--finished", action="store_true", help="批量清除全部已结束任务记录")
+    p_jdel.add_argument("--json", action="store_true", dest="json_output", help="输出 JSON 格式")
+
     # --- models ---
-    p_models = sub.add_parser("models", help="查看或预下载本地推理运行库与模型权重")
+    p_models = sub.add_parser("models", help="查看、预下载、检查/更新本地模型，或拉取远程 API 可用模型列表")
     models_sub = p_models.add_subparsers(dest="models_action", required=True)
 
     p_ms = models_sub.add_parser("status", help="查看 GPU 运行库、ASR 与本地翻译模型就绪状态")
@@ -581,6 +622,42 @@ def _build_parser() -> _JsonFriendlyArgumentParser:
         help="单次覆盖模型仓库/文件名等配置项（可重复使用，不改写 config.json）",
     )
     p_mp.add_argument("--json", action="store_true", dest="json_output", help="输出 JSONL 进度与汇总")
+
+    p_mapi = models_sub.add_parser("list-api", help="拉取当前配置的 OpenAI 兼容 API 端点可用模型列表")
+    p_mapi.add_argument("--base-url", default="", help="单次覆盖 OpenAI 兼容 API Base URL")
+    p_mapi.add_argument(
+        "--set",
+        action="append",
+        default=[],
+        dest="set_pairs",
+        metavar="KEY=VALUE",
+        help="单次覆盖 API / 代理相关配置项（可重复使用，不改写 config.json）",
+    )
+    p_mapi.add_argument("--json", action="store_true", dest="json_output", help="输出 JSON 格式")
+
+    p_mc = models_sub.add_parser("check", help="检查 HuggingFace 最新默认语音识别模型权重与本地差异")
+    p_mc.add_argument(
+        "--set",
+        action="append",
+        default=[],
+        dest="set_pairs",
+        metavar="KEY=VALUE",
+        help="单次覆盖镜像/代理配置项（可重复使用，不改写 config.json）",
+    )
+    p_mc.add_argument("--json", action="store_true", dest="json_output", help="输出 JSON 格式")
+
+    p_mu = models_sub.add_parser("update", help="下载、校验并切换默认语音识别模型至最新版本（或内置推荐版）")
+    p_mu.add_argument("--bundled", action="store_true", help="切换到当前程序内置推荐版本，不联网查询 HF 最新提交")
+    p_mu.add_argument(
+        "--set",
+        action="append",
+        default=[],
+        dest="set_pairs",
+        metavar="KEY=VALUE",
+        help="单次覆盖镜像/代理配置项（可重复使用，不改写 config.json）",
+    )
+    p_mu.add_argument("--dry-run", action="store_true", help="仅检查更新状态与预计下载大小，不执行下载")
+    p_mu.add_argument("--json", action="store_true", dest="json_output", help="输出 JSONL 进度与汇总（--dry-run 输出单个 JSON）")
 
     # --- storage ---
     p_storage = sub.add_parser("storage", help="扫描工作区存储占用或按白名单安全清理")
@@ -779,7 +856,113 @@ def _handle_doctor(ws: WorkspacePaths, settings: SettingsManager, args: argparse
     return 0 if report["ok"] else 3
 
 
+def _cleanup_job_tmp_dir(ws: WorkspacePaths, job_id: str) -> None:
+    cleaned = str(job_id or "").strip()
+    if not cleaned:
+        return
+    base = ws.jobs_tmp_dir.resolve()
+    target = (base / cleaned).resolve()
+    if target != base and target.is_relative_to(base):
+        shutil.rmtree(target, ignore_errors=True)
+
+
+def _handle_config_test_proxy(ws: WorkspacePaths, settings: SettingsManager, args: argparse.Namespace) -> int:
+    if args.pairs:
+        return _emit_error(
+            "config test-proxy 请使用 --protocol / --host / --port 指定代理参数，不要传位置参数。",
+            code="INVALID_ARGS",
+            json_output=args.json_output,
+        )
+    snap = settings.current()
+    proto = (args.protocol or str(snap.get("PROXY_PROTOCOL") or "http")).strip().lower()
+    if proto not in VALID_PROXY_PROTOCOLS:
+        return _emit_error(
+            f"不支持的代理协议：{proto}（允许取值：{', '.join(VALID_PROXY_PROTOCOLS)}）",
+            code="INVALID_PROXY",
+            json_output=args.json_output,
+        )
+    raw_host = args.host if args.host else snap.raw("PROXY_HOST")
+    raw_port = args.port if args.port else snap.raw("PROXY_PORT")
+    try:
+        host = validate_proxy_host(raw_host)
+        port = validate_proxy_port(raw_port)
+    except ValueError as exc:
+        return _emit_error(str(exc), code="INVALID_PROXY", json_output=args.json_output)
+    if not host or not port:
+        return _emit_error(
+            "请先配置代理，或通过 --host / --port 指定代理地址与端口。",
+            code="PROXY_NOT_CONFIGURED",
+            json_output=args.json_output,
+        )
+
+    probe_snap = snap.with_overrides(
+        PROXY_PROTOCOL=proto,
+        PROXY_HOST=host,
+        PROXY_PORT=port,
+    )
+    probe_url = probe_snap.hf_endpoint + "/api/whoami-v2"
+    proxy_url = build_proxy_url(proto, host, port)
+
+    t0 = time.perf_counter()
+    ok = False
+    latency_ms: int | None = None
+    try:
+        with build_sync_http_client(probe_snap, timeout_s=12.0, proxy_override=proxy_url) as client:
+            resp = client.get(probe_url)
+            if resp.status_code in (200, 401):
+                latency_ms = int((time.perf_counter() - t0) * 1000)
+                ok = True
+                detail = f"连接成功 ({latency_ms} ms)"
+            else:
+                detail = f"远端返回 HTTP {resp.status_code}"
+    except Exception as exc:
+        detail = redact_sensitive_text(str(exc))[:180]
+
+    saved = False
+    if ok and args.save:
+        try:
+            with WorkspaceInstanceLock(ws).gate_lock(timeout_s=1.0):
+                settings.save({"PROXY_PROTOCOL": proto, "PROXY_HOST": host, "PROXY_PORT": port})
+            saved = True
+        except RuntimeError as exc:
+            return _emit_error(str(exc), code="WORKSPACE_BUSY", json_output=args.json_output)
+        except ValueError as exc:
+            return _emit_error(str(exc), code="INVALID_CONFIG", json_output=args.json_output)
+
+    safe_target = redact_sensitive_text(redact_url_credentials(probe_url))
+    payload: dict[str, Any] = {
+        "ok": ok,
+        "proxy": proxy_url,
+        "target": safe_target,
+        "latency_ms": latency_ms,
+        "saved": saved,
+        "message": detail,
+    }
+    if not ok:
+        payload["code"] = "PROXY_TEST_FAILED"
+
+    if args.json_output:
+        _emit_json(payload)
+    else:
+        if ok:
+            suffix = "（已保存至 config/config.json）" if saved else ""
+            print(f"代理测试通过：{proxy_url} -> {detail}{suffix}")
+        else:
+            print(f"代理测试失败：{proxy_url} -> {detail}", file=sys.stderr)
+    return 0 if ok else 4
+
+
 def _handle_config(ws: WorkspacePaths, settings: SettingsManager, args: argparse.Namespace) -> int:
+    has_proxy_flags = bool(args.protocol or args.host or args.port or args.save)
+    if args.action != "test-proxy" and has_proxy_flags:
+        return _emit_error(
+            "--protocol / --host / --port / --save 仅支持用于 config test-proxy。",
+            code="INVALID_ARGS",
+            json_output=args.json_output,
+        )
+    if args.action == "test-proxy":
+        return _handle_config_test_proxy(ws, settings, args)
+
     if args.action == "schema":
         schema_items = settings_schema_list()
         if args.json_output:
@@ -890,9 +1073,61 @@ def _handle_jobs(ws: WorkspacePaths, settings: SettingsManager, args: argparse.N
     action = args.jobs_action
     if action == "retranslate":
         return _handle_jobs_retranslate(ws, settings, args)
+    if action == "retry":
+        return _handle_jobs_retry(ws, settings, args)
 
     store = JobStore(ws.web_db_path, recover_interrupted=False)
     try:
+        if action == "delete":
+            target_id = str(args.job_id or "").strip()
+            clear_all = bool(args.finished)
+            if bool(target_id) == clear_all:
+                return _emit_error(
+                    "请指定单个 job_id，或使用 --finished 批量清除已结束任务（二者不可同时使用）。",
+                    code="INVALID_ARGS",
+                    json_output=args.json_output,
+                )
+            try:
+                with WorkspaceInstanceLock(ws).gate_lock(timeout_s=1.0):
+                    if clear_all:
+                        removed, rev = store.clear_finished_jobs()
+                        for jid in removed:
+                            _cleanup_job_tmp_dir(ws, jid)
+                        payload = {
+                            "ok": True,
+                            "removed": removed,
+                            "count": len(removed),
+                            "revision": rev,
+                        }
+                        if args.json_output:
+                            _emit_json(payload)
+                        else:
+                            print(f"已清除 {len(removed)} 条已结束任务记录。")
+                        return 0
+
+                    job, err_rc = _load_job_or_error(store, target_id, json_output=args.json_output)
+                    if job is None:
+                        return err_rc
+                    try:
+                        deleted, rev = store.delete_job(target_id)
+                    except ValueError as exc:
+                        return _emit_error(str(exc), code="JOB_ACTIVE", json_output=args.json_output)
+                    if deleted:
+                        _cleanup_job_tmp_dir(ws, target_id)
+                    payload = {
+                        "ok": True,
+                        "job_id": target_id,
+                        "deleted": bool(deleted),
+                        "revision": rev,
+                    }
+                    if args.json_output:
+                        _emit_json(payload)
+                    else:
+                        print(f"已删除任务记录：{target_id}")
+                    return 0
+            except RuntimeError as exc:
+                return _emit_error(str(exc), code="WORKSPACE_BUSY", json_output=args.json_output)
+
         if action == "list":
             jobs, epoch, rev = store.list_jobs()
             wanted_statuses = {s.lower() for s in _split_csv_arg(args.status)}
@@ -1147,7 +1382,7 @@ def _handle_jobs(ws: WorkspacePaths, settings: SettingsManager, args: argparse.N
         )
         if dir_rc != 0:
             return dir_rc
-        if job.get("status") != "done":
+        if job.get("status") not in ("done", "export_failed"):
             return _emit_error(
                 f"任务尚未完成（当前状态：{job.get('status')}），无法重新导出。",
                 code="JOB_NOT_DONE",
@@ -1221,7 +1456,16 @@ def _handle_jobs(ws: WorkspacePaths, settings: SettingsManager, args: argparse.N
             orig_out_str
             and str(target_srt).lower() == str(Path(orig_out_str).expanduser().resolve()).lower()
         )
-        eff_on_exists = args.on_exists or ("overwrite" if same_target_as_orig else "rename")
+        if args.on_exists:
+            eff_on_exists = args.on_exists
+        elif job.get("status") == "export_failed":
+            orig_policy = str(job.get("on_exists") or "overwrite")
+            if same_target_as_orig:
+                eff_on_exists = orig_policy
+            else:
+                eff_on_exists = "skip" if orig_policy == "skip" else "rename"
+        else:
+            eff_on_exists = "overwrite" if same_target_as_orig else "rename"
 
         reserved_outs = store.active_output_srt_norms()
         if str(target_srt).lower() in reserved_outs and eff_on_exists == "overwrite":
@@ -1237,6 +1481,7 @@ def _handle_jobs(ws: WorkspacePaths, settings: SettingsManager, args: argparse.N
             if args.strip_punctuation is not None
             else snap.strip_punctuation
         )
+        recovered = False
         try:
             with WorkspaceInstanceLock(ws).gate_lock(timeout_s=1.0):
                 actual_dest, cue_count = reexport_from_generation(
@@ -1250,6 +1495,17 @@ def _handle_jobs(ws: WorkspacePaths, settings: SettingsManager, args: argparse.N
                     strip_punctuation=strip_punct,
                     forbidden_dir=ws.outputs_dir,
                 )
+                if job.get("status") == "export_failed":
+                    eff_out_dir = args.output_dir or ("" if args.output else str(job.get("output_dir") or ""))
+                    updated = store.mark_export_recovered(
+                        str(job["job_id"]),
+                        str(job["run_id"]),
+                        mode=mode,
+                        output_dir=eff_out_dir,
+                        output_srt_path=str(actual_dest),
+                        subtitle_cue_count=cue_count,
+                    )
+                    recovered = updated is not None
         except AppError as exc:
             rc = (
                 2
@@ -1274,6 +1530,7 @@ def _handle_jobs(ws: WorkspacePaths, settings: SettingsManager, args: argparse.N
             "output_path": str(actual_dest),
             "cue_count": cue_count,
             "strip_punctuation": strip_punct,
+            "recovered": recovered,
         }
         if args.json_output:
             _emit_json(out_payload)
@@ -1530,6 +1787,190 @@ def _handle_jobs_retranslate(ws: WorkspacePaths, settings: SettingsManager, args
     )
 
 
+def _handle_jobs_retry(ws: WorkspacePaths, settings: SettingsManager, args: argparse.Namespace) -> int:
+    stream = not bool(args.dry_run)
+    snap = settings.current()
+    backend, overrides, eff_snap = _resolve_effective_backend_and_overrides(args, ws, snap)
+    target_lang = args.target_lang or eff_snap.target_lang
+    workers = args.max_workers if args.max_workers > 0 else int(eff_snap.get("TRANSLATION_MAX_WORKERS", 4))
+
+    def _validate_retryable(store: JobStore) -> tuple[dict[str, Any] | None, int]:
+        src_job, err_rc = _load_job_or_error(
+            store,
+            args.job_id,
+            json_output=args.json_output,
+            stream=stream,
+        )
+        if src_job is None:
+            return (None, err_rc)
+        status = str(src_job.get("status") or "")
+        if status in ACTIVE_STATUSES:
+            rc = _emit_error(
+                f"任务尚未结束（当前状态：{status}），无法重试。",
+                code="JOB_ACTIVE",
+                json_output=args.json_output,
+                stream=stream,
+            )
+            return (None, rc)
+        if status == "done":
+            rc = _emit_error(
+                "任务已完成，如需重新导出或重译请使用 jobs reexport 或 jobs retranslate。",
+                code="JOB_ALREADY_DONE",
+                json_output=args.json_output,
+                stream=stream,
+            )
+            return (None, rc)
+        return (src_job, 0)
+
+    if args.dry_run:
+        ro_store = JobStore(ws.web_db_path, recover_interrupted=False)
+        try:
+            src_job, err_rc = _validate_retryable(ro_store)
+            if err_rc != 0 or src_job is None:
+                return err_rc
+            _, plan = ro_store.plan_retry(
+                args.job_id,
+                backend=backend,
+                target_lang=target_lang,
+                max_workers=workers,
+            )
+            if plan is None:
+                return _emit_error(
+                    f"找不到任务 ID：{args.job_id}",
+                    code="JOB_NOT_FOUND",
+                    json_output=args.json_output,
+                    stream=False,
+                )
+            is_export_retry = bool(plan["is_export_retry"])
+            eff_backend = str(plan["backend"])
+            eff_lang = str(plan["target_lang"])
+            eff_workers = int(plan["max_workers"])
+            orig_mode = str(src_job.get("mode") or "zh")
+            expected_srt = str(plan["output_path"])
+            has_conflict = bool(plan["conflict"])
+        finally:
+            ro_store.close()
+
+        plan_payload = {
+            "ok": not has_conflict,
+            "dry_run": True,
+            "job_id": str(src_job["job_id"]),
+            "previous_status": str(src_job["status"]),
+            "is_export_retry": is_export_retry,
+            "mode": orig_mode,
+            "backend": eff_backend,
+            "target_lang": eff_lang,
+            "max_workers": eff_workers,
+            "output_path": expected_srt,
+            "conflict": has_conflict,
+            "overrides": _mask_overrides_for_output(overrides),
+        }
+        if args.json_output:
+            _emit_json(plan_payload)
+        else:
+            kind_note = "复用已有归档重新导出" if is_export_retry else f"{eff_backend} / {eff_lang}"
+            conflict_note = " [CONFLICT]" if has_conflict else ""
+            print(f"[DRY-RUN] 重试任务 {src_job['job_id']} ({kind_note}): -> {expected_srt}{conflict_note}")
+        return 0 if not has_conflict else 2
+
+    bus = EventBus()
+    if args.json_output:
+        bus.subscribe_sync(
+            lambda ev: print(json.dumps(ev.to_dict(), ensure_ascii=False), flush=True)
+        )
+    else:
+        bus.subscribe_sync(
+            lambda ev: print(ev.message, flush=True) if ev.kind == "log" and ev.message else None
+        )
+
+    instance_lock = WorkspaceInstanceLock(ws)
+    store: JobStore | None = None
+    runner: PipelineRunner | None = None
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    exit_code = 0
+    try:
+        try:
+            instance_lock.acquire()
+        except RuntimeError as exc:
+            return _emit_error(str(exc), code="WORKSPACE_BUSY", json_output=args.json_output, stream=True)
+        store = JobStore(
+            ws.web_db_path,
+            recover_interrupted=instance_lock.active_peer_count() == 0,
+        )
+        src_job, err_rc = _validate_retryable(store)
+        if err_rc != 0 or src_job is None:
+            return err_rc
+        try:
+            claimed = store.prepare_retry(
+                args.job_id,
+                backend=backend,
+                target_lang=target_lang,
+                max_workers=workers,
+                paused=False,
+                start_immediately=True,
+                expected_run_id=str(src_job["run_id"]),
+                allow_done=False,
+            )
+        except OutputConflictError as exc:
+            return _emit_error(
+                f"输出路径与队列中未结束任务冲突：{exc.output_srt_path}。",
+                code="OUTPUT_CONFLICT",
+                json_output=args.json_output,
+                stream=True,
+            )
+        except ValueError as exc:
+            msg = str(exc)
+            code = (
+                "JOB_ALREADY_DONE"
+                if "已完成" in msg
+                else ("JOB_STATE_CHANGED" if "发生变化" in msg else "JOB_ACTIVE")
+            )
+            return _emit_error(msg, code=code, json_output=args.json_output, stream=True)
+        if claimed is None:
+            return _emit_error(
+                f"找不到任务 ID：{args.job_id}",
+                code="JOB_NOT_FOUND",
+                json_output=args.json_output,
+                stream=True,
+            )
+
+        runner = PipelineRunner(ws, settings, store, event_bus=bus)
+        cancel_ev = threading.Event()
+        signal.signal(signal.SIGINT, lambda *_a: cancel_ev.set())
+        exec_kw: dict[str, Any] = {
+            "cancel_event": cancel_ev,
+            "claimed_job": claimed,
+        }
+        if overrides:
+            exec_kw["snapshot_overrides"] = overrides
+        res = runner.execute_job(str(claimed["job_id"]), **exec_kw)
+        results: list[dict[str, Any]] = []
+        if res is not None:
+            results.append(res.__dict__)
+            if res.status == "cancelled":
+                exit_code = 130
+            elif res.status != "done":
+                exit_code = 4
+        if args.json_output:
+            _emit_json({"kind": "summary", "ok": exit_code == 0, "results": results}, stream=True)
+    finally:
+        signal.signal(signal.SIGINT, prev_sigint)
+        failed_ids: set[str] = set()
+        can_sweep = False
+        if runner is not None:
+            runner.shutdown()
+        if store is not None:
+            try:
+                failed_ids = store.failed_job_ids()
+                can_sweep = True
+            except Exception:
+                pass
+            store.close()
+        instance_lock.release(preserve_job_ids=failed_ids, sweep_tmp=can_sweep)
+
+    return exit_code
+
+
 def _handle_models(ws: WorkspacePaths, settings: SettingsManager, args: argparse.Namespace) -> int:
     snap = settings.current()
     if args.models_action == "status":
@@ -1547,6 +1988,218 @@ def _handle_models(ws: WorkspacePaths, settings: SettingsManager, args: argparse
             print(f"ASR 模型        : {'已就绪' if asr['ready'] else '未下载'} ({asr['repo']} / {asr['model_file']})")
             print(f"本地翻译模型    : {'已就绪' if llm['ready'] else '未下载'} ({llm['repo']} / {llm['model_file']})")
         return 0
+
+    if args.models_action == "list-api":
+        overrides = _parse_set_pairs(args.set_pairs) if args.set_pairs else {}
+        eff_snap = snap.with_overrides(**overrides)
+        raw_base = args.base_url.strip() or eff_snap.raw("OPENAI_COMPATIBILITY_BASE_URL")
+        try:
+            normalized_base = normalize_base_url(raw_base)
+            target_parts = urlsplit(normalized_base)
+            target_origin = (
+                target_parts.scheme.lower(),
+                (target_parts.hostname or "").lower(),
+                target_parts.port or (443 if target_parts.scheme.lower() == "https" else 80),
+            )
+            url_overridden = bool(args.base_url.strip() or ("OPENAI_COMPATIBILITY_BASE_URL" in overrides))
+            orig_base_raw = snap.raw("OPENAI_COMPATIBILITY_BASE_URL").strip()
+            orig_origin: tuple[str, str, int] | None = None
+            if orig_base_raw:
+                try:
+                    orig_parts = urlsplit(normalize_base_url(orig_base_raw))
+                    orig_origin = (
+                        orig_parts.scheme.lower(),
+                        (orig_parts.hostname or "").lower(),
+                        orig_parts.port or (443 if orig_parts.scheme.lower() == "https" else 80),
+                    )
+                except ValueError:
+                    orig_origin = None
+            explicit_key = str(overrides.get("API_KEY") or "").strip()
+            if url_overridden and not explicit_key and (orig_origin is None or target_origin != orig_origin):
+                raise AppError(
+                    "API_KEY_MISSING",
+                    "目标 API 地址与当前已保存配置来源不同或无法确认同源，请通过 --set API_KEY=... 显式提供目标端点的 API Key。",
+                )
+            env_key = "" if eff_snap.raw("API_KEY").strip() else os.getenv("OPENAI_API_KEY", "").strip()
+            models = fetch_available_models(
+                eff_snap,
+                api_key_override=env_key,
+                base_url_override=args.base_url,
+            )
+        except ValueError as exc:
+            return _emit_error(str(exc), code="INVALID_BASE_URL", json_output=args.json_output)
+        except AppError as exc:
+            rc = 2 if exc.code == "API_KEY_MISSING" else 4
+            return _emit_error(exc.user_message, code=exc.code, json_output=args.json_output, exit_code=rc)
+
+        safe_base = redact_sensitive_text(redact_url_credentials(normalized_base))
+        payload = {
+            "ok": True,
+            "base_url": safe_base,
+            "count": len(models),
+            "models": models,
+        }
+        if args.json_output:
+            _emit_json(payload)
+        else:
+            if not models:
+                print(f"API 端点 {safe_base} 未返回可用模型。")
+            else:
+                print(f"共获取 {len(models)} 个可用模型（{safe_base}）：")
+                for m in models:
+                    print(f"  {m}")
+        return 0
+
+    if args.models_action == "check":
+        overrides = _parse_set_pairs(args.set_pairs) if args.set_pairs else {}
+        eff_snap = snap.with_overrides(**overrides)
+        try:
+            state, _target = check_asr_model_update(ws, eff_snap)
+        except Exception as exc:
+            msg, detail = format_network_error(exc, action="检查模型更新")
+            if args.json_output:
+                _emit_json({"ok": False, "code": "MODEL_CHECK_FAILED", "message": msg, "detail": detail})
+            else:
+                print(f"{msg}（{detail}）" if detail else msg, file=sys.stderr)
+            return 4
+
+        payload = {"ok": True, **state}
+        if args.json_output:
+            _emit_json(payload)
+        else:
+            print(state.get("active_summary") or "语音识别模型状态")
+            print(state.get("message") or "")
+            if state.get("update_available"):
+                print(f"可更新至：{state.get('target_revision', '')[:7]}（预计下载 {state.get('download_size_label', '')}）")
+        return 0
+
+    if args.models_action == "update":
+        stream = not bool(args.dry_run)
+        overrides = _parse_set_pairs(args.set_pairs) if args.set_pairs else {}
+        eff_snap = snap.with_overrides(**overrides)
+        try:
+            state, target = check_asr_model_update(ws, eff_snap, use_bundled=bool(args.bundled))
+        except Exception as exc:
+            msg, detail = format_network_error(exc, action="检查模型更新")
+            full_msg = f"{msg}（{detail}）" if detail else msg
+            return _emit_error(
+                full_msg,
+                code="MODEL_CHECK_FAILED",
+                json_output=args.json_output,
+                stream=stream,
+                exit_code=4,
+            )
+
+        if state.get("is_custom") or target is None:
+            return _emit_error(
+                "当前使用自定义语音模型路径或仓库，不支持在线覆盖更新。",
+                code="MODEL_CUSTOM_CONFIG",
+                json_output=args.json_output,
+                stream=stream,
+            )
+
+        if args.dry_run:
+            plan = {
+                "ok": True,
+                "dry_run": True,
+                "target_source": target.source,
+                "update_available": bool(state.get("update_available")),
+                "active_revision": str(state.get("active_revision") or ""),
+                "target_revision": target.revision,
+                "changed_files": list(state.get("changed_files") or []),
+                "download_bytes": int(state.get("download_bytes") or 0),
+                "download_size_label": str(state.get("download_size_label") or ""),
+                "message": str(state.get("message") or ""),
+            }
+            if args.json_output:
+                _emit_json(plan)
+            else:
+                print(f"[DRY-RUN] {plan['message']}")
+            return 0
+
+        if not state.get("update_available"):
+            summary = {
+                "kind": "summary",
+                "ok": True,
+                "updated": False,
+                "already_up_to_date": True,
+                "repo": target.repo,
+                "revision": str(state.get("active_revision") or target.revision),
+                "message": str(state.get("message") or "当前已是最新版本"),
+            }
+            if args.json_output:
+                _emit_json(summary, stream=True)
+            else:
+                print(summary["message"])
+            return 0
+
+        def _check_no_inflight_jobs() -> None:
+            st = JobStore(ws.web_db_path, recover_interrupted=False)
+            try:
+                if st.has_inflight_jobs():
+                    raise AppError("JOBS_INFLIGHT", "当前队列存在运行中或排队中的任务，无法更新语音识别模型。")
+            finally:
+                st.close()
+
+        def _emit_progress(pct: float, msg: str) -> None:
+            if args.json_output:
+                _emit_json({"kind": "progress", "percent": round(float(pct), 1), "message": msg}, stream=True)
+            elif msg:
+                print(f"[{pct:5.1f}%] {msg}", flush=True)
+
+        instance_lock = WorkspaceInstanceLock(ws)
+        cancel_ev = threading.Event()
+        prev_sigint = signal.getsignal(signal.SIGINT)
+        try:
+            try:
+                instance_lock.acquire()
+            except RuntimeError as exc:
+                return _emit_error(str(exc), code="WORKSPACE_BUSY", json_output=args.json_output, stream=True)
+            with acquire_model_update_lock(ws, timeout_s=0.2):
+                _check_no_inflight_jobs()
+                signal.signal(signal.SIGINT, lambda *_a: cancel_ev.set())
+                result = apply_asr_model_update(
+                    ws,
+                    eff_snap,
+                    target,
+                    cancel_event=cancel_ev,
+                    on_progress=_emit_progress,
+                    before_activate=_check_no_inflight_jobs,
+                )
+            summary = {"kind": "summary", "ok": True, **result}
+            if args.json_output:
+                _emit_json(summary, stream=True)
+            else:
+                print(result["message"])
+            return 0
+        except JobCancelledError:
+            return _emit_error(
+                "已取消模型更新，继续使用本地已有权重。",
+                code="CANCELLED",
+                json_output=args.json_output,
+                stream=True,
+                exit_code=130,
+            )
+        except AppError as exc:
+            rc = (
+                2
+                if exc.code
+                in ("MODEL_CUSTOM_CONFIG", "JOBS_INFLIGHT", "MODEL_UPDATE_BLOCKED", "MODEL_UPDATE_IN_PROGRESS")
+                else 4
+            )
+            return _emit_error(
+                exc.user_message,
+                code=exc.code,
+                json_output=args.json_output,
+                stream=True,
+                exit_code=rc,
+            )
+        except BaseException as exc:
+            code, user_msg = classify_job_error(exc)
+            return _emit_error(user_msg, code=code, json_output=args.json_output, stream=True, exit_code=4)
+        finally:
+            signal.signal(signal.SIGINT, prev_sigint)
+            instance_lock.release(sweep_tmp=False)
 
     # action == "prepare"
     overrides = _parse_set_pairs(args.set_pairs) if args.set_pairs else {}

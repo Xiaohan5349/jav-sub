@@ -1497,6 +1497,115 @@ def test_large_batch_folder_scan_offloop_submit_and_coalesced_sse(
             assert r_sub_audio.status_code == 200
             assert len(r_sub_audio.json()["ids"]) == 1
 
+            # Issue #32: Web API `/reexport` rescues an `export_failed` job to another folder and flips it to `done`.
+            from core.store import NewJobRequest
+            from pipeline import publisher as pub_mod
+
+            rt = app.state.runtime
+            rescue_src = tmp_path / "sample-rescue.mp4"
+            rescue_src.write_bytes(b"fake")
+            rescue_dir = tmp_path / "rescue_folder"
+            rescue_dir.mkdir()
+            r_jids, _, _ = rt.store.submit_batch(
+                [NewJobRequest(video_path=rescue_src, output_dir="", mode="zh", target_lang="简体中文", backend="llamacpp")]
+            )
+            r_jid = r_jids[0]
+            r_started = rt.store.start_run(r_jid)
+            assert r_started is not None
+            r_pub = pub_mod.publish_job_outputs(
+                ws,
+                job_id=r_jid,
+                run_id=str(r_started["run_id"]),
+                video_path=rescue_src,
+                target_srt_path=tmp_path / "sample-rescue.srt",
+                mode="zh",
+                target_lang="简体中文",
+                cues=[{"start": 0.5, "end": 1.5, "speaker": "S01", "text": "はい"}],
+                translations=["好的"],
+                run_log_path=None,
+            )
+            (tmp_path / "sample-rescue.srt").unlink(missing_ok=True)
+            rt.store.finish_run(
+                r_jid,
+                str(r_started["run_id"]),
+                status="export_failed",
+                generation_dir=str(r_pub.generation_dir),
+                error_code="EXPORT_FAILED",
+                error_message="nas filename too long",
+            )
+
+            before_rescue = (await client.get(f"/api/jobs/{r_jid}")).json()
+            assert before_rescue["status"] == "export_failed"
+            assert before_rescue["generation_id"] == r_pub.generation_dir.name
+            assert before_rescue["archive_available"] is False
+
+            r_rescue = await client.post(
+                f"/api/jobs/{r_jid}/reexport",
+                json={"mode": "zh", "output_dir": str(rescue_dir)},
+            )
+            assert r_rescue.status_code == 200
+            rescue_body = r_rescue.json()
+            assert rescue_body["ok"] is True and rescue_body["recovered"] is True
+            assert Path(rescue_body["output_path"]).parent == rescue_dir.resolve()
+            assert Path(rescue_body["output_path"]).is_file()
+
+            after_rescue = (await client.get(f"/api/jobs/{r_jid}")).json()
+            assert after_rescue["status"] == "done" and after_rescue["archive_available"] is True
+            assert Path(after_rescue["output_path"]) == Path(rescue_body["output_path"])
+            assert (await client.get(f"/api/jobs/{r_jid}/subtitles")).status_code == 200
+
+            # P1-01 (round 2): Web `/retry` must reject an already-recovered `done` job with HTTP 409 and preserve archive.
+            r_late_retry = await client.post(f"/api/jobs/{r_jid}/retry")
+            assert r_late_retry.status_code == 409
+            after_late_retry = (await client.get(f"/api/jobs/{r_jid}")).json()
+            assert after_late_retry["status"] == "done" and after_late_retry["archive_available"] is True
+
+            # P1-01 Web: `export_failed` job created with `on_exists=skip` must NOT overwrite existing subtitle on `/reexport`.
+            skip_src = tmp_path / "sample-web-skip.mp4"
+            skip_src.write_bytes(b"fake")
+            skip_existing = tmp_path / "sample-web-skip.srt"
+            skip_existing.write_text("1\n00:00:00,500 --> 00:00:01,500\nWEB_KEEP\n", encoding="utf-8")
+            sk_jids, _, _ = rt.store.submit_batch(
+                [
+                    NewJobRequest(
+                        video_path=skip_src,
+                        output_dir="",
+                        mode="zh",
+                        target_lang="简体中文",
+                        backend="llamacpp",
+                        on_exists="skip",
+                    )
+                ]
+            )
+            sk_jid = sk_jids[0]
+            sk_started = rt.store.start_run(sk_jid)
+            assert sk_started is not None
+            sk_pub = pub_mod.publish_job_outputs(
+                ws,
+                job_id=sk_jid,
+                run_id=str(sk_started["run_id"]),
+                video_path=skip_src,
+                target_srt_path=skip_existing,
+                mode="zh",
+                target_lang="简体中文",
+                cues=[{"start": 0.5, "end": 1.5, "speaker": "S01", "text": "はい"}],
+                translations=["不应覆盖"],
+                run_log_path=None,
+                on_exists="skip",
+            )
+            rt.store.finish_run(
+                sk_jid,
+                str(sk_started["run_id"]),
+                status="export_failed",
+                generation_dir=str(sk_pub.generation_dir),
+                error_code="TARGET_EXISTS",
+                error_message=sk_pub.export_error,
+            )
+            r_skip_re = await client.post(f"/api/jobs/{sk_jid}/reexport", json={"mode": "zh", "output_dir": ""})
+            assert r_skip_re.status_code == 409
+            assert r_skip_re.json()["code"] == "TARGET_EXISTS"
+            assert "WEB_KEEP" in skip_existing.read_text(encoding="utf-8")
+
         assert is_file_tids and all(tid != loop_tid for tid in is_file_tids)
 
     try:

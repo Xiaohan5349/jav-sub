@@ -190,8 +190,9 @@ def build_sync_http_client(
     *,
     timeout_s: float = 60.0,
     follow_redirects: bool = True,
+    proxy_override: str | None = None,
 ) -> httpx.Client:
-    proxy = snapshot.proxy_url or None
+    proxy = (proxy_override if proxy_override is not None else snapshot.proxy_url) or None
     return httpx.Client(
         proxy=proxy,
         timeout=httpx.Timeout(timeout_s, connect=min(20.0, timeout_s)),

@@ -7,11 +7,14 @@ import logging
 import re
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 from urllib.parse import quote
+
+from filelock import FileLock, Timeout
 
 from asr.moss_spec import (
     DEFAULT_ASR_MMPROJ_BYTES,
@@ -690,27 +693,31 @@ def ensure_asr_model_pair(
         return AsrModelPairInfo(repo, model_file, mmproj_file, m_path, p_path, m_sha, p_sha, installed_via="custom", is_custom=True)
 
     bundled = get_bundled_asr_spec()
-    m_path, p_path = _download_and_stage_pair(
-        paths,
-        snapshot,
-        bundled,
-        cancel_event=cancel_event,
-        on_status=on_status,
-    )
-    sup = (bundled.model_sha256, bundled.mmproj_sha256)
-    write_active_asr_manifest(
-        paths,
-        repo=bundled.repo,
-        revision=bundled.revision,
-        model_file=bundled.model_file,
-        mmproj_file=bundled.mmproj_file,
-        model_path=m_path,
-        mmproj_path=p_path,
-        model_sha256=bundled.model_sha256,
-        mmproj_sha256=bundled.mmproj_sha256,
-        installed_via="bundled",
-        superseded_bundled_pair=sup,
-    )
+    with acquire_model_update_lock(paths, timeout_s=0.2):
+        existing_after_lock = inspect_local_asr_pair(paths, snapshot, allow_compute_hash=False)
+        if existing_after_lock is not None:
+            return existing_after_lock
+        m_path, p_path = _download_and_stage_pair(
+            paths,
+            snapshot,
+            bundled,
+            cancel_event=cancel_event,
+            on_status=on_status,
+        )
+        sup = (bundled.model_sha256, bundled.mmproj_sha256)
+        write_active_asr_manifest(
+            paths,
+            repo=bundled.repo,
+            revision=bundled.revision,
+            model_file=bundled.model_file,
+            mmproj_file=bundled.mmproj_file,
+            model_path=m_path,
+            mmproj_path=p_path,
+            model_sha256=bundled.model_sha256,
+            mmproj_sha256=bundled.mmproj_sha256,
+            installed_via="bundled",
+            superseded_bundled_pair=sup,
+        )
     return AsrModelPairInfo(
         bundled.repo,
         bundled.model_file,
@@ -778,6 +785,7 @@ def fetch_hf_asr_latest(
 def _remote_missing_local_state(remote: AsrModelTargetSpec) -> dict[str, Any]:
     total_bytes = remote.model_bytes + remote.mmproj_bytes
     size_label = format_byte_size(total_bytes)
+    label = "内置推荐权重" if remote.source == "bundled" else "HF 最新权重"
     return _make_state(
         target=remote,
         state="available",
@@ -786,10 +794,32 @@ def _remote_missing_local_state(remote: AsrModelTargetSpec) -> dict[str, Any]:
         changed_files=["model", "mmproj"],
         download_bytes=total_bytes,
         download_size_label=size_label,
-        message=f"HF 最新权重 ({remote.revision[:7]})，共约 {size_label}，可直接下载",
+        message=f"{label} ({remote.revision[:7]})，共约 {size_label}，可直接下载",
         active_summary="当前：尚未下载",
         can_update=True,
     )
+
+
+@contextmanager
+def acquire_model_update_lock(paths: WorkspacePaths, *, timeout_s: float = 0.2) -> Iterator[None]:
+    """Cross-process mutex preventing concurrent ASR model weight updates in the same workspace."""
+    lock_path = paths.web_cache_dir / "model-update.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock = FileLock(str(lock_path), timeout=max(0.05, float(timeout_s)))
+    try:
+        lock.acquire()
+    except Timeout as exc:
+        raise AppError(
+            "MODEL_UPDATE_IN_PROGRESS",
+            "另一个进程正在更新语音识别模型，请等待完成后再试。",
+        ) from exc
+    try:
+        yield
+    finally:
+        try:
+            lock.release()
+        except OSError:
+            pass
 
 
 class AsrModelUpdateManager:
@@ -884,8 +914,8 @@ class AsrModelUpdateManager:
                 self._bg_refreshing = False
                 self._bg_check_remote = False
 
+    @staticmethod
     def _evaluate_against_target(
-        self,
         active: AsrModelPairInfo,
         target: AsrModelTargetSpec,
         dismissed_pairs: set[str],
@@ -1165,48 +1195,52 @@ class AsrModelUpdateManager:
     def _run_update_worker(self, target: AsrModelTargetSpec, snap: ConfigSnapshot, cancel_ev: threading.Event) -> None:
         bundled = get_bundled_asr_spec()
         try:
-            existing = inspect_local_asr_pair(self.paths, snap, allow_compute_hash=True)
+            with acquire_model_update_lock(self.paths, timeout_s=0.2):
+                existing = inspect_local_asr_pair(self.paths, snap, allow_compute_hash=True)
 
-            def _on_prog(pct: float, msg: str) -> None:
-                with self._lock:
-                    self._state.update(state="downloading", progress=pct, message=msg)
-                self._emit()
+                def _on_prog(pct: float, msg: str) -> None:
+                    with self._lock:
+                        self._state.update(state="downloading", progress=pct, message=msg)
+                    self._emit()
 
-            m_path, p_path = _download_and_stage_pair(
-                self.paths, snap, target, existing_pair=existing, cancel_event=cancel_ev, on_progress=_on_prog
-            )
-            if cancel_ev.is_set():
-                raise JobCancelledError("模型更新已取消")
-
-            matches_bundled = (target.model_sha256, target.mmproj_sha256) == (bundled.model_sha256, bundled.mmproj_sha256)
-            if not matches_bundled:
-                with self._lock:
-                    self._state.update(state="verifying", progress=99.0, message="正在校验新权重与本地推理运行库兼容性...")
-                self._emit()
-                ok, reason = self._can_apply()
-                if not ok:
-                    raise AppError("MODEL_UPDATE_BLOCKED", reason)
-                runtime_dir = ensure_llama_runtime(self.paths, snap, require_ggml_dlls=True, cancel_event=cancel_ev)
-                with self.gpu.lease("asr", cancel_event=cancel_ev, timeout_s=60.0):
-                    if self._evict_asr_worker is not None:
-                        self._evict_asr_worker()
-                    self._trial_loader(runtime_dir, m_path, p_path)
+                m_path, p_path = _download_and_stage_pair(
+                    self.paths, snap, target, existing_pair=existing, cancel_event=cancel_ev, on_progress=_on_prog
+                )
                 if cancel_ev.is_set():
                     raise JobCancelledError("模型更新已取消")
 
-            write_active_asr_manifest(
-                self.paths,
-                repo=target.repo,
-                revision=target.revision,
-                model_file=target.model_file,
-                mmproj_file=target.mmproj_file,
-                model_path=m_path,
-                mmproj_path=p_path,
-                model_sha256=target.model_sha256,
-                mmproj_sha256=target.mmproj_sha256,
-                installed_via="bundled" if matches_bundled else "hf_manual",
-                superseded_bundled_pair=(bundled.model_sha256, bundled.mmproj_sha256),
-            )
+                matches_bundled = (target.model_sha256, target.mmproj_sha256) == (bundled.model_sha256, bundled.mmproj_sha256)
+                if not matches_bundled:
+                    with self._lock:
+                        self._state.update(state="verifying", progress=99.0, message="正在校验新权重与本地推理运行库兼容性...")
+                    self._emit()
+                    runtime_dir = ensure_llama_runtime(self.paths, snap, require_ggml_dlls=True, cancel_event=cancel_ev)
+                    ok, reason = self._can_apply()
+                    if not ok:
+                        raise AppError("MODEL_UPDATE_BLOCKED", reason)
+                    with self.gpu.lease("asr", cancel_event=cancel_ev, timeout_s=60.0):
+                        if self._evict_asr_worker is not None:
+                            self._evict_asr_worker()
+                        self._trial_loader(runtime_dir, m_path, p_path)
+                    if cancel_ev.is_set():
+                        raise JobCancelledError("模型更新已取消")
+
+                ok, reason = self._can_apply()
+                if not ok:
+                    raise AppError("MODEL_UPDATE_BLOCKED", reason)
+                write_active_asr_manifest(
+                    self.paths,
+                    repo=target.repo,
+                    revision=target.revision,
+                    model_file=target.model_file,
+                    mmproj_file=target.mmproj_file,
+                    model_path=m_path,
+                    mmproj_path=p_path,
+                    model_sha256=target.model_sha256,
+                    mmproj_sha256=target.mmproj_sha256,
+                    installed_via="bundled" if matches_bundled else "hf_manual",
+                    superseded_bundled_pair=(bundled.model_sha256, bundled.mmproj_sha256),
+                )
             with self._lock:
                 self._check_seq += 1
                 self._set_candidate_locked(None, False)
@@ -1231,3 +1265,148 @@ class AsrModelUpdateManager:
             with self._lock:
                 self._updating = False
                 self._cancel_event = None
+
+
+def check_asr_model_update(
+    paths: WorkspacePaths,
+    snap: ConfigSnapshot,
+    *,
+    use_bundled: bool = False,
+) -> tuple[dict[str, Any], AsrModelTargetSpec | None]:
+    """Synchronously evaluate local ASR weights against HF latest (or bundled) target."""
+    if is_custom_asr_model(snap):
+        active = inspect_local_asr_pair(paths, snap, allow_compute_hash=True)
+        state = _make_state(
+            active=active,
+            is_custom=True,
+            active_installed_via="custom",
+            message="当前使用自定义语音识别模型，已跳过自动版本提示。",
+            active_summary="当前：自定义本地模型",
+        )
+        return (state, None)
+
+    bundled = get_bundled_asr_spec()
+    target = (
+        bundled
+        if use_bundled
+        else fetch_hf_asr_latest(
+            snap,
+            repo_id=bundled.repo,
+            model_file=bundled.model_file,
+            mmproj_file=bundled.mmproj_file,
+        )
+    )
+    active = inspect_local_asr_pair(paths, snap, allow_compute_hash=True)
+    if active is None:
+        return (_remote_missing_local_state(target), target)
+    evaluated = AsrModelUpdateManager._evaluate_against_target(
+        active,
+        target,
+        read_dismissed_asr_pairs(paths),
+        explicit_remote=True,
+    )
+    return (evaluated, target)
+
+
+def apply_asr_model_update(
+    paths: WorkspacePaths,
+    snap: ConfigSnapshot,
+    target: AsrModelTargetSpec,
+    *,
+    cancel_event: threading.Event | None = None,
+    on_progress: Callable[[float, str], None] | None = None,
+    before_activate: Callable[[], None] | None = None,
+    trial_loader: Callable[[Path, Path, Path], None] | None = None,
+) -> dict[str, Any]:
+    """Synchronously download, verify, and activate an ASR model pair for headless CLI use."""
+    if is_custom_asr_model(snap):
+        raise AppError("MODEL_CUSTOM_CONFIG", "当前使用自定义语音模型路径或仓库，不支持在线覆盖更新。")
+
+    bundled = get_bundled_asr_spec()
+    matches_bundled = (target.model_sha256, target.mmproj_sha256) == (
+        bundled.model_sha256,
+        bundled.mmproj_sha256,
+    )
+    existing = inspect_local_asr_pair(paths, snap, allow_compute_hash=True)
+    if (
+        existing is not None
+        and existing.model_sha256 == target.model_sha256
+        and existing.mmproj_sha256 == target.mmproj_sha256
+    ):
+        rev = existing.revision or target.revision
+        return {
+            "updated": False,
+            "already_up_to_date": True,
+            "repo": target.repo,
+            "revision": rev,
+            "model_path": str(existing.model_path),
+            "mmproj_path": str(existing.mmproj_path),
+            "matches_bundled": matches_bundled,
+            "message": "当前已是推荐版本" if matches_bundled else f"当前已是最新版本 ({rev[:7]})",
+        }
+
+    m_path, p_path = _download_and_stage_pair(
+        paths,
+        snap,
+        target,
+        existing_pair=existing,
+        cancel_event=cancel_event,
+        on_progress=on_progress,
+    )
+    if cancel_event is not None and cancel_event.is_set():
+        raise JobCancelledError("模型更新已取消")
+
+    if not matches_bundled:
+        if on_progress is not None:
+            on_progress(99.0, "正在校验新权重与本地推理运行库兼容性...")
+        runtime_dir = ensure_llama_runtime(
+            paths,
+            snap,
+            require_ggml_dlls=True,
+            cancel_event=cancel_event,
+        )
+        if before_activate is not None:
+            before_activate()
+        if trial_loader is not None:
+            trial_loader(runtime_dir, m_path, p_path)
+        else:
+            from asr.moss_ggml_engine import MossGgmlEngine
+
+            engine = MossGgmlEngine(
+                runtime_dir=runtime_dir,
+                model_path=m_path,
+                mmproj_path=p_path,
+                gpu_device_index=0,
+                allow_non_amd_vulkan=allow_all_vulkan_discrete_devices(snap),
+            )
+            engine.close()
+        if cancel_event is not None and cancel_event.is_set():
+            raise JobCancelledError("模型更新已取消")
+
+    if before_activate is not None:
+        before_activate()
+
+    write_active_asr_manifest(
+        paths,
+        repo=target.repo,
+        revision=target.revision,
+        model_file=target.model_file,
+        mmproj_file=target.mmproj_file,
+        model_path=m_path,
+        mmproj_path=p_path,
+        model_sha256=target.model_sha256,
+        mmproj_sha256=target.mmproj_sha256,
+        installed_via="bundled" if matches_bundled else "hf_manual",
+        superseded_bundled_pair=(bundled.model_sha256, bundled.mmproj_sha256),
+    )
+    rev_short = target.revision[:7]
+    return {
+        "updated": True,
+        "already_up_to_date": False,
+        "repo": target.repo,
+        "revision": target.revision,
+        "model_path": str(m_path),
+        "mmproj_path": str(p_path),
+        "matches_bundled": matches_bundled,
+        "message": f"语音识别模型已更新至 {rev_short}，下次任务自动生效",
+    }

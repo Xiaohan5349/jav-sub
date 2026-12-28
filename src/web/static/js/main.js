@@ -304,7 +304,7 @@ function initConflictModal() {
   };
 }
 
-function initReexportModal() {
+function initReexportModal(onRecovered = null) {
   const modal = byId('reexport-modal');
   const btnClose = byId('btn-reexport-close');
   const btnCancel = byId('btn-reexport-cancel');
@@ -382,6 +382,9 @@ function initReexportModal() {
       showToast(`已另存字幕 -> ${data.output_name || data.output_path}`, 'ok');
       busy = false;
       close();
+      if (data && data.recovered && typeof onRecovered === 'function') {
+        onRecovered();
+      }
     } catch (err) {
       showToast(err.message, 'error');
     } finally {
@@ -395,7 +398,10 @@ function initReexportModal() {
     open(job) {
       activeJob = job;
       titleEl.textContent = job.video_name || job.id;
-      const hasTr = Boolean(job.archive_has_translation);
+      const hasTr =
+        job.status === 'export_failed'
+          ? job.mode !== 'ja_only'
+          : Boolean(job.archive_has_translation);
       const langLabel = job.target_lang || '简体中文';
       const btnZh = segEl.querySelector('[data-mode="zh"]');
       const btnBi = segEl.querySelector('[data-mode="bilingual"]');
@@ -1555,7 +1561,9 @@ async function bootstrapApp() {
   initUpdateModal();
   const storageCtrl = createStorageController();
   const conflictModal = initConflictModal();
-  const reexportModal = initReexportModal();
+  const reexportModal = initReexportModal(() => {
+    refreshJobs().catch(() => {});
+  });
   const muxModal = initMuxModal();
 
   const settingsCtrl = initSettingsController();

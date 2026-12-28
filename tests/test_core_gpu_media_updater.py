@@ -3266,3 +3266,107 @@ def test_direct_audio_input_extensions_probe_fallback_mux_guard_and_ffmpeg(
         )
         assert media_mod.is_valid_16k_wav(out_wav)
         assert media_mod.get_wav_duration(out_wav) == pytest.approx(1.2, abs=0.25)
+
+
+def test_network_media_path_matrix_and_runner_sequential_read_forwarding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #33: disable sequential video-track read on UNC/mapped network drives while keeping local HDD/extended paths."""
+    import numpy as np
+    from core import media as media_mod
+    from core.events import EventBus
+    from core.media import AudioStreamInfo, MediaProbeInfo
+    from core.paths import WorkspacePaths
+    from core.settings import SettingsManager
+    from core.store import JobStore, NewJobRequest
+    from pipeline import runner as runner_mod
+
+    mp4_info = MediaProbeInfo(
+        duration_s=120.0,
+        audio_streams=(AudioStreamInfo(stream_index=1, audio_ordinal=0, language="jpn", duration_s=120.0),),
+        selected_audio=AudioStreamInfo(stream_index=1, audio_ordinal=0, language="jpn", duration_s=120.0),
+        format_name="mov,mp4,m4a,3gp,3g2,mj2",
+        has_video_stream=True,
+    )
+    mkv_info = MediaProbeInfo(
+        duration_s=120.0,
+        audio_streams=mp4_info.audio_streams,
+        selected_audio=mp4_info.selected_audio,
+        format_name="matroska,webm",
+        has_video_stream=True,
+    )
+    audio_only_info = MediaProbeInfo(
+        duration_s=120.0,
+        audio_streams=mp4_info.audio_streams,
+        selected_audio=mp4_info.selected_audio,
+        format_name="mov,mp4,m4a,3gp,3g2,mj2",
+        has_video_stream=False,
+    )
+
+    drive_map = {"D:\\": 3, "Z:\\": 4}  # 3 = DRIVE_FIXED, 4 = DRIVE_REMOTE
+    monkeypatch.setattr(media_mod, "_get_windows_drive_type", lambda root: drive_map.get(root.upper(), 3))
+
+    assert media_mod.is_network_media_path(r"D:\media\sample-a.mp4") is False
+    assert media_mod.is_network_media_path(r"\\?\D:\media\sample-a.mp4") is False
+    assert media_mod.is_network_media_path(r"\\nas\share\sample-a.mp4") is True
+    assert media_mod.is_network_media_path(r"\\?\UNC\nas\share\sample-a.mp4") is True
+    assert media_mod.is_network_media_path(r"Z:\cloud\sample-a.mp4") is True
+    assert media_mod.is_network_media_path(r"\\?\Z:\cloud\sample-a.mp4") is True
+
+    assert media_mod.should_use_sequential_audio_read(mp4_info, r"D:\media\sample-a.mp4") is True
+    assert media_mod.should_use_sequential_audio_read(mp4_info, r"\\?\D:\media\sample-a.mp4") is True
+    assert media_mod.should_use_sequential_audio_read(mp4_info, r"\\nas\share\sample-a.mp4") is False
+    assert media_mod.should_use_sequential_audio_read(mp4_info, r"\\?\UNC\nas\share\sample-a.mp4") is False
+    assert media_mod.should_use_sequential_audio_read(mp4_info, r"Z:\cloud\sample-a.mp4") is False
+    assert media_mod.should_use_sequential_audio_read(mkv_info, r"D:\media\sample-a.mkv") is False
+    assert media_mod.should_use_sequential_audio_read(audio_only_info, r"D:\media\sample-a.m4a") is False
+
+    # Drive query failure (returns None) falls back to preserving existing local behavior.
+    monkeypatch.setattr(media_mod, "_get_windows_drive_type", lambda _root: None)
+    assert media_mod.is_network_media_path(r"Z:\cloud\sample-a.mp4") is False
+    assert media_mod.should_use_sequential_audio_read(mp4_info, r"Z:\cloud\sample-a.mp4") is True
+
+    # PipelineRunner forwards `video_path` into `should_use_sequential_audio_read` and logs network policy.
+    ws = WorkspacePaths(tmp_path / "ws_net_read")
+    ws.ensure_runtime_dirs()
+    settings = SettingsManager(ws)
+    bus = EventBus()
+    store = JobStore(ws.web_db_path, recover_interrupted=False)
+    vid = tmp_path / "sample-net.mp4"
+    vid.write_bytes(b"fake-net-mp4")
+
+    seen_seq_flags: list[bool] = []
+    monkeypatch.setattr(media_mod, "is_network_media_path", lambda p: Path(p).name == "sample-net.mp4")
+    monkeypatch.setattr(runner_mod, "probe_media_info", lambda *_a, **_kw: mp4_info)
+
+    def _fake_extract(_v: Path, out_wav: Path, **kw: Any) -> Path:
+        seen_seq_flags.append(bool(kw.get("sequential_video_read")))
+        out_wav.parent.mkdir(parents=True, exist_ok=True)
+        import wave
+
+        with wave.open(str(out_wav), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(np.zeros(16000 * 2, dtype="<i2").tobytes())
+        return out_wav
+
+    monkeypatch.setattr(runner_mod, "extract_audio_16k_wav", _fake_extract)
+    runner = runner_mod.PipelineRunner(ws, settings, store, event_bus=bus)
+    monkeypatch.setattr(
+        runner.asr_worker,
+        "transcribe_chunks",
+        lambda *_a, **_kw: [{"start": 0.2, "end": 1.2, "speaker": "S01", "text": "はい"}],
+    )
+    try:
+        jids, _, _ = store.submit_batch(
+            [NewJobRequest(video_path=vid, output_dir="", mode="ja_only", target_lang="简体中文", backend="llamacpp")]
+        )
+        res = runner.execute_job(jids[0])
+        assert res is not None and res.status == "done"
+        assert seen_seq_flags == [False]
+        run_log = ws.job_logs_dir / jids[0] / f"{vid.stem}.run.log"
+        assert "跳过顺序视频轨读取" in run_log.read_text(encoding="utf-8")
+    finally:
+        store.close()

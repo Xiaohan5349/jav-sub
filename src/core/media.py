@@ -118,12 +118,56 @@ _SEQUENTIAL_VIDEO_FALLBACK_PATTERNS: tuple[str, ...] = (
 )
 
 
-def should_use_sequential_audio_read(media_info: MediaProbeInfo) -> bool:
-    """Enable sequential video consumption for MP4/MOV-family containers with a real video track."""
+_DRIVE_REMOTE = 4
+
+
+def _get_windows_drive_type(root_path: str) -> int | None:
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+
+        return int(ctypes.windll.kernel32.GetDriveTypeW(root_path))
+    except Exception:
+        return None
+
+
+def is_network_media_path(path: Path | str | None) -> bool:
+    """Return True for UNC shares (incl. `\\\\?\\UNC\\...`) and Windows mapped network drives (`DRIVE_REMOTE`)."""
+    if path is None:
+        return False
+    raw = os.fspath(path).strip()
+    if not raw:
+        return False
+    norm_slash = raw.replace("/", "\\")
+    lower = norm_slash.lower()
+    if lower.startswith("\\\\?\\unc\\"):
+        return True
+    if norm_slash.startswith("\\\\?\\") or norm_slash.startswith("\\\\.\\"):
+        inner = norm_slash[4:]
+        if len(inner) >= 2 and inner[0].isalpha() and inner[1] == ":":
+            return _get_windows_drive_type(f"{inner[:2]}\\") == _DRIVE_REMOTE
+        return False
+    if norm_slash.startswith("\\\\"):
+        return True
+    if len(norm_slash) >= 2 and norm_slash[0].isalpha() and norm_slash[1] == ":":
+        return _get_windows_drive_type(f"{norm_slash[:2]}\\") == _DRIVE_REMOTE
+    return False
+
+
+def should_use_sequential_audio_read(
+    media_info: MediaProbeInfo,
+    video_path: Path | str | None = None,
+) -> bool:
+    """Enable sequential video consumption for local MP4/MOV-family containers with a real video track."""
     if not media_info.has_video_stream:
         return False
     tokens = {tok.strip().lower() for tok in media_info.format_name.split(",") if tok.strip()}
-    return bool(tokens & _SEQUENTIAL_READ_FORMAT_TOKENS)
+    if not (tokens & _SEQUENTIAL_READ_FORMAT_TOKENS):
+        return False
+    if video_path is not None and is_network_media_path(video_path):
+        return False
+    return True
 
 
 def _effective_pcm_estimate_bytes(
