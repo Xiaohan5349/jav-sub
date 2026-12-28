@@ -1316,6 +1316,7 @@ def _strip_trailing_tight_repeats(segments: list[dict[str, Any]]) -> list[dict[s
         curr = segments[run_start]
         if (
             prev["text"] == tail_text
+            and prev.get("speaker") == curr.get("speaker")
             and abs(float(curr["start"]) - float(prev["end"])) <= 0.15
         ):
             run_start -= 1
@@ -1332,7 +1333,9 @@ def _extract_segments_from_decode(
     *,
     loop_detected: bool,
 ) -> list[dict[str, Any]]:
-    segments = parse_moss_transcript(out.text, duration_s=duration_s)
+    segments = parse_moss_transcript(
+        out.text, duration_s=duration_s, repair_tail=loop_detected or bool(out.truncated_at_cap)
+    )
     if (
         not segments
         and out.text.strip()

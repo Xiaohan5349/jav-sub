@@ -38,6 +38,9 @@ _BRACKET_TOKEN_RE = re.compile(r"\[+([^\[\]\r\n]*?)\]+")
 _TRUNCATED_TRAILING_TS_RE = re.compile(
     r"\[\s*\d+(?::\d{1,2}){0,2}(?:\.\d*)?\s*$"
 )
+_TRUNCATED_TRAILING_SPEAKER_RE = re.compile(
+    rf"\[{_TIMESTAMP_PATTERN}s?\]\s*\[{_SPEAKER_ID_PATTERN}\s*\Z", re.IGNORECASE
+)
 _ACOUSTIC_EVENT_WORDS = (
     r"laughter|laugh|music|bgm|applause|cough|sigh|noise|breath|cry|gasp|silence|inaudible|chuckle|giggle|sob|scream|groan|moan|kiss"
     r"|音楽|笑い|笑|拍手|咳|ため息|泣き声|泣く|悲鳴|呼吸|息|雑音|無音|歓声|効果音|くしゃみ|いびき|うめき声"
@@ -336,8 +339,12 @@ def parse_moss_transcript(
     raw_text: str,
     *,
     duration_s: float | None = None,
+    repair_tail: bool = False,
 ) -> list[dict[str, Any]]:
     """Parse MOSS `[start][S01]text[end]` output via a single-pass structural scanner."""
+    # An unfinished speaker header otherwise becomes dialogue and clears the preceding end time.
+    if repair_tail and _TRUNCATED_TRAILING_SPEAKER_RE.search(raw_text):
+        raw_text = raw_text.rstrip() + "]"
     tokens = _scan_moss_tokens(raw_text)
     if not tokens:
         return []

@@ -13,6 +13,56 @@ from llm.prompt import FormatRetryError, parse_sakura_reply, sakura_messages
 from llm.vram import inspect_gguf_geometry
 
 
+@pytest.mark.parametrize("loop", [True, False])
+def test_broken_speaker_tail_preserves_end_for_recovery(loop):
+    from asr.worker import _extract_segments_from_decode
+
+    raw = "[0.18][S01]こんにちは[0.74][2.94][S02]うん[3.10][3.12][S02"
+    out = SimpleNamespace(text=raw, truncated_at_cap=not loop)
+    rows = _extract_segments_from_decode(out, 14.25, loop_detected=loop)
+    assert out.text == raw
+    assert [(s["start"], s["end"], s["text"]) for s in rows] == [
+        (0.18, 0.74, "こんにちは"), (2.94, 3.1, "うん"),
+    ]
+    chunk = SimpleNamespace(start_s=0, start_frame=0, duration_s=14.25)
+    result = dict(segments=rows, degraded_ranges=[dict(start=0, end=14.25, empty=False)])
+    retry = [
+        dict(start=1, end=3, text="重なっている"),
+        dict(start=6.98, end=8.74, text="行きましょう"),
+        dict(start=8.84, end=12.82, text="分かりました"),
+        dict(start=13, end=15, text="範囲外です"),
+    ]
+    recover_short_ranges(chunk, result, 120, lambda a, b: dict(segments=retry), lambda _: None)
+    assert [(s["start"], s["end"]) for s in result["segments"]] == [
+        (0.18, 0.74), (2.94, 3.1), (7.98, 9.74), (9.84, 13.82),
+    ]
+
+
+@pytest.mark.parametrize("speakers, count", [("1111", 1), ("1212", 4)])
+def test_loop_tail_only_collapses_same_speaker(speakers, count):
+    from asr.worker import _extract_segments_from_decode
+
+    raw = "".join(f"[{i}][S0{speaker}]うん[{i+1}]" for i, speaker in enumerate(speakers))
+    out = SimpleNamespace(text=raw + "[4.1][S02", truncated_at_cap=False)
+    rows = _extract_segments_from_decode(out, 14.25, loop_detected=True)
+    assert len(rows) == count
+    assert rows[-1]["end"] == count
+
+
+def test_repair_does_not_invent_missing_time_or_speech():
+    from asr.worker import _extract_segments_from_decode
+
+    out = SimpleNamespace(text="[1][S01]こんにちは[S02", truncated_at_cap=True)
+    rows = _extract_segments_from_decode(out, 14.25, loop_detected=False)
+    assert rows[0]["end"] == 14.25
+    out.text = "[3.12][S02"
+    assert not _extract_segments_from_decode(out, 14.25, loop_detected=False)
+    chunk = SimpleNamespace(start_s=0, start_frame=0, duration_s=14.25)
+    result = dict(segments=[], degraded_ranges=[dict(start=0, end=14.25, empty=True)])
+    recover_short_ranges(chunk, result, 120, lambda a, b: dict(segments=[]), pytest.fail)
+    assert not result["segments"]
+
+
 def test_retry_keeps_prefix_and_uses_local_time():
     chunk = SimpleNamespace(start_s=0, start_frame=0, duration_s=15)
     prefix = dict(start=0, end=2, text="はい")
