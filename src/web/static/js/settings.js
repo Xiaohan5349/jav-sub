@@ -153,30 +153,34 @@ function updateReadinessPanelVisibility() {
 }
 
 /**
- * The notice card can change at any moment, even while the mouse button is down. Call this before the change and
- * the returned function after it: the sidebar scrolls instead of moving the open settings or the heading under the pointer.
- * The card above does not move while the pointer is on it.
+ * The notice card can come, change or go at any moment, even while the mouse button is down, and the file tile gives up
+ * spare height for it. Call this before the change: under a pointer the sidebar keeps its layout until the pointer
+ * leaves. A card that is there keeps its place and height, one that was not there yet appears below all others.
  */
-function keepOpenSettingsInPlace() {
-  const scroller = document.querySelector('.sidebar-scroll');
-  const panel = scroller.querySelector('#section-source:not(:hover) ~ section details:is([open], :hover, :active)');
-  const top = panel?.getBoundingClientRect().top;
-  if (!panel || top >= scroller.getBoundingClientRect().bottom) return () => {};
-  const setReach = (height) => scroller.style.setProperty('--reach', height);
-  return () => {
-    setReach('200%'); // Otherwise a window in which all cards fit has nothing to scroll.
-    scroller.scrollTop += panel.getBoundingClientRect().top - top;
-    const { scrollTop, clientHeight } = scroller;
-    // Keep only the room in use. It gets smaller with the window but never larger.
-    setReach(`min(100% + ${scrollTop}px, ${clientHeight + scrollTop}px)`);
-  };
+function keepSidebarStill() {
+  const sidebar = document.querySelector('.sidebar-scroll');
+  if (!sidebar.matches(':hover') || sidebar.classList.contains('is-held')) return;
+  const files = byId('section-source');
+  files.style.minHeight = `${files.getBoundingClientRect().height}px`;
+  sidebar.classList.add('is-held');
+  const notice = byId('panel-model-requirements');
+  sidebar.classList.add(notice.hidden ? 'has-late-notice' : 'has-fixed-notice');
+  if (!notice.hidden) notice.style.height = `${notice.getBoundingClientRect().height}px`;
+  sidebar.addEventListener(
+    'pointerleave',
+    () => {
+      files.style.minHeight = '';
+      notice.style.height = '';
+      sidebar.classList.remove('is-held', 'has-late-notice', 'has-fixed-notice');
+    },
+    { once: true }
+  );
 }
 
 export function syncModelUpdatePanel(modelUpdateState) {
-  const settle = keepOpenSettingsInPlace();
+  keepSidebarStill();
   latestSidebarModelUpdate = modelUpdateState || null;
   updateReadinessPanelVisibility();
-  settle();
 }
 
 export async function refreshModelRequirements(probeCuda = false) {
@@ -187,7 +191,7 @@ export async function refreshModelRequirements(probeCuda = false) {
     const { data } = await requestJson(`/api/model-requirements?probe_cuda=${probeCuda ? 'true' : 'false'}`);
     const missing = (data.items || []).filter((it) => !it.ready);
     const cudaWarn = (data.cuda && data.cuda.warning) || '';
-    const settle = keepOpenSettingsInPlace();
+    keepSidebarStill();
     notice.textContent = '';
     if (cudaWarn) {
       const warnDiv = document.createElement('div');
@@ -210,7 +214,6 @@ export async function refreshModelRequirements(probeCuda = false) {
       latestSidebarModelUpdate = data.asr_model_update;
     }
     updateReadinessPanelVisibility();
-    settle();
   } catch {
     // Non-blocking readiness check
   }
@@ -681,7 +684,49 @@ function initWorkDialog({ review, sidebarSel, listWorks, reloadSettings, flushSe
   };
 }
 
+/** All settings open over the job lists, from the translation tile or from the proxy entry. */
+function initSettingsPanel() {
+  const panel = byId('panel-translation');
+  const openers = [byId('btn-open-translation'), byId('btn-open-proxy')];
+  let opener = openers[0];
+
+  function setOpen(open) {
+    panel.hidden = !open;
+    for (const btn of openers) btn.setAttribute('aria-expanded', String(open));
+  }
+  function close() {
+    setOpen(false);
+    opener.focus();
+  }
+
+  openers[0].addEventListener('click', () => {
+    if (!panel.hidden) {
+      close();
+      return;
+    }
+    [opener] = openers;
+    setOpen(true);
+    panel.querySelector('.settings-body').scrollTop = 0;
+    byId('btn-close-translation').focus();
+  });
+  openers[1].addEventListener('click', () => {
+    if (panel.hidden) [, opener] = openers;
+    setOpen(true);
+    byId('panel-proxy').scrollIntoView({ block: 'nearest' });
+    byId('proxy-enabled').focus({ preventScroll: true });
+  });
+  byId('btn-close-translation').addEventListener('click', close);
+  // Capturing: runs before dialogs and menus close themselves, so one press closes only what is on top.
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'Escape' || ev.isComposing || panel.hidden) return;
+    const onTop = '.modal-backdrop:not([hidden]), .job-more-menu, .ctx-paste-menu, #api-model-list:not([hidden])';
+    if (document.querySelector(onTop)) return;
+    close();
+  }, true);
+}
+
 export function initSettingsController() {
+  initSettingsPanel();
   const backendSel = byId('translation-backend');
   const openaiBox = byId('openai-backend-fields');
   const llamaBox = byId('llamacpp-backend-fields');
@@ -706,6 +751,7 @@ export function initSettingsController() {
   const termFemaleInput = byId('api-term-female');
   const glossaryInput = byId('api-glossary');
   const btnSave = byId('btn-save-translation');
+  const btnSaveQuick = byId('btn-save-quick');
   const translationSummaryTag = byId('translation-summary-tag');
   const modeSel = byId('r-mode');
   const filterVocCheckbox = byId('filter-vocalisations');
@@ -730,6 +776,7 @@ export function initSettingsController() {
     const isApi = backendSel.value === 'openai';
     openaiBox.hidden = !isApi;
     llamaBox.hidden = isApi;
+    byId('local-presets').hidden = isApi;
     syncTranslationSummary();
   }
 
@@ -737,7 +784,9 @@ export function initSettingsController() {
     const hasDirty = dirtyFields.size > 0;
     btnSave.classList.toggle('btn-save-dirty', hasDirty);
     btnSave.textContent = hasDirty ? '保存翻译设置（未保存）' : '保存翻译设置';
+    btnSaveQuick.hidden = !hasDirty;
     syncWorkNote();
+    syncTranslationSummary();
   }
 
   function renderWorks(data) {
@@ -765,10 +814,28 @@ export function initSettingsController() {
           : `已保存。新任务${picked ? `使用「${picked.name}」的 ${picked.count} 条术语` : '不带术语'}，已入队的任务不变。`;
   }
 
+  /** The short list under the mode buttons: what a new task would use. */
+  function syncSummaryList(filterOn, stripOn) {
+    const work = works.find((w) => w.id === workSel.value);
+    const terms = formatGlossaryForTextarea(glossaryInput.value).split('\n').filter((line) => line.trim()).length;
+    const jaOnly = modeSel.value === 'ja_only';
+    const [label, value] = backendSel.value === 'openai'
+      ? ['翻译引擎', modelInput.value.trim() ? `API · ${modelInput.value.trim()}` : 'API 服务']
+      : sakuraModels.includes(localGguf.value)
+        ? ['词表', work ? `${work.name}（${work.count} 条）` : '不使用词表']
+        : ['自定义术语', terms ? `${terms} 条` : '无'];
+    byId('summary-engine-label').textContent = label;
+    byId('summary-engine').textContent = value;
+    byId('summary-engine').title = value;
+    byId('summary-target').textContent = `${jaOnly ? '仅日文，不翻译' : targetLangSel.value}${stripOn ? '，去标点' : ''}`;
+    byId('summary-filter').textContent = filterOn ? '开' : '关';
+  }
+
   function syncTranslationSummary() {
     if (!translationSummaryTag) return;
     const filterOn = Boolean(filterVocCheckbox && filterVocCheckbox.checked);
     const stripOn = Boolean(stripPunctCheckbox && stripPunctCheckbox.checked);
+    syncSummaryList(filterOn, stripOn);
     const flags = [];
     if (filterOn) flags.push('过滤');
     if (stripOn) flags.push('去标点');
@@ -846,6 +913,7 @@ export function initSettingsController() {
       button.classList.toggle('btn-secondary', !active);
     }
     animeBtn.disabled = !sakuraModels.length;
+    animeBtn.title = sakuraModels.length ? '' : '请将 Sakura-14B-Qwen3 v2 GGUF 放入 models/local 后刷新。';
     byId('preset-note').textContent = anime
       ? 'ACG 模式默认不过滤语气词。Sakura 仅支持日译中，使用模型自带风格；影视模式的风格、术语和保护在这里不起作用。'
       : !sakuraModels.length ? '请将 Sakura-14B-Qwen3 v2 GGUF 放入 models/local 后刷新。'
@@ -1172,6 +1240,7 @@ export function initSettingsController() {
     if (notify) showToast('翻译设置已保存', 'ok');
   }
 
+  btnSaveQuick.addEventListener('click', () => btnSave.click());
   btnSave.addEventListener('click', async () => {
     btnSave.disabled = true;
     try {

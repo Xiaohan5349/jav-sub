@@ -224,10 +224,10 @@ class Page:
         self.wait(f"!window.isOldPage && {_el('conn-dot')}?.classList.contains('connected')")
         if with_notice:
             self.wait_for_notice()
-        self.js(f"{_el('panel-translation')}.open = true")
+        self.js(f"{_el('btn-open-translation')}.click()")
 
     def wait_for_notice(self) -> None:
-        """An empty workspace lacks components. The sidebar says so once they are checked, which moves its cards."""
+        """An empty workspace lacks components. The sidebar says so once they are checked."""
         self.wait(f"!{_el('panel-model-requirements')}.hidden")
 
     def resize(self, width: int, height: int) -> None:
@@ -247,6 +247,13 @@ class Page:
     def click(self, element_id: str) -> None:
         """A real mouse click at once, which fails when anything lies on top. `element.click()` would not notice."""
         self.mouse(*self.find(element_id), "mousePressed", "mouseReleased")
+
+    def open_job_menu(self, button: str) -> None:
+        """Scrolling closes the menu, also when the event for it comes a frame after the click."""
+        self.find(button)
+        self.js("new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => done())))")
+        self.click(button)
+        self.wait(_el(".job-more-menu"))
 
     def mouse(self, x: float, y: float, *events: str) -> None:
         for event in events:
@@ -321,14 +328,20 @@ class Page:
 
     def cards(self) -> dict[str, tuple[str, str]]:
         found = self.js(
-            "[...document.querySelectorAll('.job-card')].map(c => ['.job-title', '.job-meta-tag', '.status-pill']"
-            ".map(s => c.querySelector(s).textContent))"
+            "[...document.querySelectorAll('.job-card')].map(c => [c.querySelector('.job-title').textContent,"
+            # Only what the row has room for, wherever the row itself is scrolled to.
+            " (m => [...m.children].filter(s => s.offsetWidth && s.getBoundingClientRect().left + 8"
+            " < m.getBoundingClientRect().right).map(s => s.textContent).join(' · '))(c.querySelector('.job-meta-tag')),"
+            " c.querySelector('.status-pill').textContent])"
         )
         return {title: (tag, status) for title, tag, status in found}
 
 
-def _el(element_id: str) -> str:
-    return f"document.getElementById('{element_id}')"
+def _el(element: str) -> str:
+    """An element by its id, or by a selector for what has none."""
+    if element.replace("-", "").isalnum():
+        return f"document.getElementById('{element}')"
+    return f"document.querySelector({json.dumps(element)})"
 
 
 @pytest.fixture(scope="module")
@@ -547,11 +560,11 @@ def test_the_first_click_works_when_the_component_notice_arrives_meanwhile(
         assert answer.wait(timeout=20.0)
         return check(**kwargs)
 
-    def click(element_id: str, *, folded: bool = False) -> tuple[float, float]:
+    def click(element_id: str, *, close_settings: bool = False) -> tuple[float, float]:
         answer.clear()
         page.load()
-        if folded:
-            page.js(f"{_el(element_id)}.open = false")
+        if close_settings:
+            page.click("btn-close-translation")
         x, y = page.find(element_id)
         page.mouse(x, y, "mouseMoved", "mousePressed")
         assert page.js(f"{_el('panel-model-requirements')}.hidden")
@@ -565,47 +578,192 @@ def test_the_first_click_works_when_the_component_notice_arrives_meanwhile(
     page.resize(*size)
     click("drop-zone")
     page.wait(f"!{_el('btn-submit')}.disabled")
-    click("panel-translation", folded=True)
-    assert page.js(f"{_el('panel-translation')}.open"), "the first click missed the folded translation heading"
+    for opener in ("btn-open-translation", "btn-open-proxy"):
+        click(opener, close_settings=True)
+        assert not page.js(f"{_el('panel-translation')}.hidden"), f"the first click missed {opener}"
     x, y = click("preset-anime")
     assert page.js(f"{_el('preset-anime')}.getAttribute('aria-pressed')") == "true"
-    # 日漫 has fewer settings than JAV, which does not move the button either. The notice is on screen.
+    # ACG has other settings than 影视, which does not move the button either.
     assert page.js(f"{_el('preset-anime')}.contains(document.elementFromPoint({x}, {y}))")
-    assert page.js(
-        f"{_el('panel-model-requirements')}.getBoundingClientRect().bottom"
-        " > document.querySelector('.sidebar-scroll').getBoundingClientRect().top + 20"
-    )
 
 
 @pytest.mark.e2e
-def test_the_sidebar_scrolls_for_a_notice_only_to_keep_visible_settings_in_place(page: Page) -> None:
-    side, settings = "document.querySelector('.sidebar-scroll')", _el("panel-translation")
+@pytest.mark.parametrize("size", [(735, 463), (924, 580), (1164, 741), (3072, 1650)])
+def test_the_first_click_works_when_a_notice_that_is_there_changes(page: Page, size: tuple[int, int]) -> None:
+    update = "{show_sidebar_notice: true, can_update: true, notice_summary: '语音识别模型有新版本可用。'.repeat(4)}"
 
+    def change(state: str) -> None:
+        page.js(f"import('/js/settings.js').then((m) => m.syncModelUpdatePanel({state}))")
+
+    page.resize(*size)
+    page.click("btn-close-translation")
+    # The notice grows, shrinks, and goes away.
+    for before, after in (("null", update), (update, "null"), (update, "gone")):
+        page.mouse(size[0] - 5, 5, "mouseMoved")
+        change(before)
+        x, y = page.find("btn-open-proxy")
+        page.mouse(x, y, "mouseMoved", "mousePressed")
+        if after == "gone":
+            change("null")
+            page.js(f"{_el('panel-model-requirements')}.hidden = true")
+        else:
+            change(after)
+        page.mouse(x, y, "mouseReleased")
+        assert not page.js(f"{_el('panel-translation')}.hidden"), f"the click missed after {before} -> {after}"
+        page.click("btn-close-translation")
+
+
+@pytest.mark.e2e
+def test_the_sidebar_makes_room_for_a_notice_once_the_pointer_has_left(page: Page) -> None:
     def model_update(state: str) -> None:
         page.js(f"import('/js/settings.js').then((m) => m.syncModelUpdatePanel({state}))")
 
+    def top(element_id: str) -> float:
+        return page.js(f"{_el(element_id)}.getBoundingClientRect().top")
+
+    page.resize(1164, 741)  # The default window.
     page.mouse(900, 5, "mouseMoved")
-    model_update("{show_sidebar_notice: true}")
-    # The settings were still closed when the first notice came, and are below the visible part now.
-    assert page.js(f"{side}.scrollTop") == 0
-
     model_update("null")
-    page.resize(3072, 1650)  # Everything fits here, so scrolling needs extra room.
-    top = page.js(f"{settings}.getBoundingClientRect().top")
+    page.js(f"{_el('panel-model-requirements')}.hidden = true")
+    parts = ("preset-anime", "btn-open-proxy")
+    page.mouse(*page.find("preset-anime"), "mouseMoved")
+    before = [top(part) for part in parts]
     model_update("{show_sidebar_notice: true}")
-    assert page.js(f"{side}.scrollTop") > 20
-    assert abs(page.js(f"{settings}.getBoundingClientRect().top") - top) < 1
+    assert [top(part) for part in parts] == before
+    assert top("panel-model-requirements") > before[1]
 
-    page.resize(924, 580)
-    page.js(f"{side}.scrollTop = {side}.scrollHeight")
-    space = f"{side}.getBoundingClientRect().bottom - {side}.lastElementChild.getBoundingClientRect().bottom"
-    assert round(page.js(space)) == 16, "the extra room is left as empty space"
-    model_update("null")
-    page.resize(3072, 1650)
-    assert page.js(f"{side}.scrollTop") == 0, "everything fits again, but the top is hidden"
-    model_update("{show_sidebar_notice: true}")
-    page.js(f"{settings}.open = false")
-    assert page.js(f"{side}.scrollTop") == 0
+    page.mouse(900, 5, "mouseMoved")
+    page.wait(f"{_el('panel-model-requirements')}.getBoundingClientRect().top < {_el('btn-open-proxy')}.getBoundingClientRect().top")
+    side = "document.querySelector('.sidebar-scroll').getBoundingClientRect()"
+    assert page.js(f"{_el('panel-model-requirements')}.getBoundingClientRect().top + 60 < {side}.bottom")
+
+
+@pytest.mark.e2e
+def test_escape_closes_only_what_is_on_top_of_the_settings(page: Page) -> None:
+    def escape() -> None:
+        for event in ("keyDown", "keyUp"):
+            page.call("Input.dispatchKeyEvent", type=event, key="Escape", code="Escape", windowsVirtualKeyCode=27)
+
+    page.click("preset-anime")
+    page.open_works()
+    name = page.find("work-name")
+    for event in ("mousePressed", "mouseReleased"):
+        page.call("Input.dispatchMouseEvent", type=event, x=name[0], y=name[1], button="right", clickCount=1)
+    page.wait(_el(".ctx-paste-menu"))
+    escape()
+    assert page.js(f"!{_el('.ctx-paste-menu')} && !{_el('work-modal')}.hidden")
+    escape()
+    assert page.js(f"{_el('work-modal')}.hidden && !{_el('panel-translation')}.hidden")
+    # The list of API models opens below its field.
+    page.enter("translation-backend", "openai", "change")
+    page.js(
+        "import('/js/dom.js').then((dom) => dom.createModelCombobox("
+        f"{_el('api-model')}, {_el('api-model-list')}).setOptions(['test-1', 'test-2']))"
+    )
+    page.click("api-model")
+    page.wait(f"!{_el('api-model-list')}.hidden")
+    escape()
+    assert page.js(f"{_el('api-model-list')}.hidden && !{_el('panel-translation')}.hidden")
+    page.enter("translation-backend", "llamacpp", "change")
+    page.click("preset-anime")
+    escape()
+    assert page.js(f"{_el('panel-translation')}.hidden && document.activeElement === {_el('btn-open-translation')}")
+    # The mode was changed next to the closed panel, where it can be saved as well.
+    page.click("btn-save-quick")
+    page.wait(f"{_el('btn-save-quick')}.hidden")
+    assert page.text("btn-save-translation") == "保存翻译设置"
+
+
+@pytest.mark.e2e
+def test_the_settings_open_at_the_part_that_was_asked_for(page: Page) -> None:
+    page.click("btn-close-translation")
+    page.click("btn-open-proxy")
+    page.click("btn-close-translation")
+    page.click("btn-open-translation")
+    assert page.js(f"{_el('.settings-body')}.scrollTop") == 0
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize("log_open", [True, False])
+@pytest.mark.parametrize("size", [(735, 463), (924, 580), (1164, 741)])
+def test_every_job_can_be_read_and_used(page: Page, size: tuple[int, int], log_open: bool) -> None:
+    """With everything above the lists that takes room: a current job and the message about a stuck GPU process."""
+    page.resize(*size)
+    page.click("btn-close-translation")
+    if not log_open:
+        page.click("btn-log-toggle")
+    job = {"mode": "zh", "target_lang": "简体中文", "revision": 1, "options": {"profile": "jav", "model": "m.gguf"}}
+    jobs = [
+        {**job, "id": "a", "status": "running", "progress": 39, "stage": "asr_transcribing"},
+        {**job, "id": "b", "status": "running", "progress": 70, "stage": "translating", "stage_label": "翻译 7/9"},
+        {**job, "id": "c", "status": "queued", "progress": 52},
+        {**job, "id": "d", "status": "paused", "progress": 44},
+        {**job, "id": "e", "status": "failed", "progress": 73, "error": "模型没有启动，请检查显存占用后重试。" * 3},
+        {**job, "id": "f", "status": "export_failed", "progress": 96, "error": "无法写入"},
+        {**job, "id": "g", "status": "cancelled", "progress": 60},
+    ]
+    page.js(
+        "Promise.all([import('/js/jobs.js'), import('/js/dom.js')]).then(([m]) => {"
+        " const state = m.createJobsState(); let revision = 1;"
+        " window.show = (jobs) => { m.applyJobsSnapshot(state, jobs, 1, ++revision); m.renderJobsView(state, () => {},"
+        " { onRetryWithCurrent: (job) => { window.retried = job.id; } }); };"
+        " m.renderGpuBanner({ stuck: true, message: '上一个 GPU 进程尚未释放显存，请点击「重试清理」后重试。' }, () => {}); })"
+    )
+    page.js(f"window.show({json.dumps(jobs)})")
+    for card, (tag, _) in page.cards().items():
+        assert tag == "简体中文 · 本地影视", f"{card} has no room for its mode"
+    line = {j["id"]: page.js(f"{_el(f'''[data-job-id={j['id']}] .job-line''')}?.innerText") for j in jobs[1:]}
+    assert [f"{j['progress']}%" in line[j["id"]] for j in jobs[1:]] == [True] * 6, line
+    assert "翻译 7/9" in line["b"]
+    for wanted in "bcdefg":
+        page.find(f"[data-job-id={wanted}] .job-actions button:last-child")  # Fails when it cannot be scrolled to.
+    assert page.js("document.documentElement.scrollHeight <= innerHeight && scrollY === 0")
+
+    # A menu does not outlive the state it was opened for.
+    if size[0] < 1090:
+        page.open_job_menu("[data-job-id=e] .job-more-btn")
+        page.js(f"window.show({json.dumps([{**j, 'revision': 2, 'status': 'queued'} if j['id'] == 'e' else j for j in jobs])})")
+        assert page.js(f"!{_el('.job-more-menu')}")
+        page.js(f"window.show({json.dumps([{**j, 'revision': 3} for j in jobs])})")
+        page.open_job_menu("[data-job-id=e] .job-more-btn")
+        page.click("[data-menu-action=retry-current]")
+    else:
+        page.click("[data-job-id=e] .job-retry-current")
+    assert page.js("window.retried") == "e"
+
+    # The overview never runs into the counts next to it, however many jobs there are.
+    many = [{**job, "id": f"j{i}", "status": ("done", "failed")[i % 2]} for i in range(120)]
+    for shown in (many, [*many, {**job, "id": "a", "status": "running"}], [jobs[0], *({**job, "id": str(i), "status": "queued"} for i in range(39))]):
+        page.js(f"window.show({json.dumps([{**j, 'revision': 9} for j in shown])})")
+        assert page.js(
+            "(() => { const right = document.getElementById('job-bars').getBoundingClientRect().right;"
+            " return [...document.querySelectorAll('#job-bars i')].every(b => !b.offsetWidth"
+            " || b.getBoundingClientRect().right <= right + 1) || !document.getElementById('job-bars').clientWidth; })()"
+        ), f"{len(shown)} jobs"
+
+
+@pytest.mark.e2e
+def test_the_log_keeps_following_while_it_is_collapsed(page: Page) -> None:
+    page.click("btn-close-translation")
+    page.js("import('/js/dom.js').then((dom) => { window.log = (n) => { while (n--) dom.appendLogLine(`第 ${n} 行`); }; })")
+    left = "(e => e.scrollHeight - e.scrollTop - e.clientHeight)(document.getElementById('log-scroll'))"
+    for lines in (0, 60):  # Collapsed while empty, and while full.
+        page.click("log-clear")
+        page.js(f"window.log({lines})")
+        page.click("btn-log-toggle")
+        page.js("window.log(100)")
+        page.click("btn-log-toggle")
+        assert page.js(left) < 2
+        page.js("window.log(1)")
+        assert page.js(left) < 2
+
+    # Someone reading further up is not pulled down.
+    page.js(f"new Promise((done) => {{ {_el('log-scroll')}.scrollTop = 200; requestAnimationFrame(() => requestAnimationFrame(done)); }})")
+    page.js("window.log(1)")
+    page.click("btn-log-toggle")
+    page.js("window.log(20)")
+    page.click("btn-log-toggle")
+    assert page.js(f"{_el('log-scroll')}.scrollTop") == 200
 
 
 @pytest.mark.e2e
@@ -654,7 +812,9 @@ def test_queued_cards_keep_their_mode_and_work_when_the_page_switches(
     assert "本地影视" in page.cards()["第2话.srt"][0]
     page.click("preset-anime")
     site.reply = lambda _prompt: "译文。"
-    page.js("[...document.querySelectorAll('.job-actions button')].find(b => b.textContent === '按当前设置重试').click()")
+    page.click("btn-close-translation")
+    page.open_job_menu(".job-retry-more")
+    page.click("[data-menu-action=retry-current]")
     page.wait("document.querySelectorAll('.status-pill.done').length === 3")
     assert "本地 ACG · 葬送的芙莉莲" in page.cards()["第2话.srt"][0] and site.requests[-1][0] == "sakura.gguf"
     assert page.problems == []

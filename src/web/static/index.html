@@ -11,21 +11,40 @@
 
 <body>
   <div class="app-shell">
-    <!-- Left Full-Height Anchored macOS Sidebar -->
-    <aside class="sidebar">
-      <div class="sidebar-header">
-        <img class="brand-icon" src="/assets/images/icon.png" alt="" aria-hidden="true">
-        <div class="brand-copy">
-          <span class="brand-name">SubSakura</span>
-          <span class="brand-subtitle">樱轨 · 日语字幕识别与翻译</span>
-        </div>
+    <header class="app-bar">
+      <img class="brand-icon" src="/assets/images/icon.png" alt="" aria-hidden="true">
+      <span class="brand-name">SubSakura</span>
+      <span class="brand-subtitle">樱轨 · 日语字幕识别与翻译</span>
+      <div class="toolbar-right">
+        <button class="icon-btn toolbar-icon-btn" id="btn-storage-trigger" type="button" title="存储与清理" aria-label="存储与清理">
+          <svg class="icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+            <ellipse cx="12" cy="5" rx="9" ry="3"></ellipse>
+            <path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"></path>
+            <path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"></path>
+          </svg>
+        </button>
+        <button class="icon-btn toolbar-icon-btn" id="btn-theme-toggle" type="button" title="切换浅色 / 深色外观" aria-label="切换浅色或深色外观">
+          <svg class="icon-sm" id="icon-theme-sun" viewBox="0 0 24 24" aria-hidden="true" hidden>
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+          </svg>
+          <svg class="icon-sm" id="icon-theme-moon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+          </svg>
+        </button>
+        <button class="version-pill" id="btn-update-trigger" type="button" title="版本信息与模型更新">v--</button>
+        <span class="conn-pill" title="本地服务连接状态">
+          <span class="conn-indicator" id="conn-dot"></span>
+        </span>
       </div>
+    </header>
 
+    <aside class="sidebar">
       <div class="sidebar-scroll">
-        <!-- 1. Video & Subtitle Output -->
-        <section class="group-card" id="section-source">
-          <div class="group-header">
-            <span class="group-title">视频与字幕</span>
+        <!-- 1. Files To Process -->
+        <section class="tile" id="section-source">
+          <div class="tile-header">
+            <h2 class="tile-title">视频与字幕</h2>
             <button class="pill-action" id="btn-add-folder" type="button">
               <svg class="icon-xs" viewBox="0 0 24 24" aria-hidden="true">
                 <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
@@ -43,7 +62,7 @@
               </svg>
             </div>
             <div class="drop-title">选择视频或日文 SRT，或拖入此处</div>
-            <div class="drop-meta">支持多选 · mp4/mkv/avi/mov/ts/m2ts/wmv · srt</div>
+            <div class="drop-meta"><span>支持多选</span><span>mp4/mkv/avi/mov/ts/m2ts/wmv · srt</span></div>
           </div>
 
           <div class="pending-box" id="pending-files-box" hidden>
@@ -53,7 +72,10 @@
             </div>
             <ul class="pending-list" id="pending-files-list"></ul>
           </div>
+        </section>
 
+        <!-- 2. Subtitle Output -->
+        <section class="tile">
           <div class="field">
             <span class="field-label">字幕输出</span>
             <div class="segmented" id="mode-segmented" role="tablist" aria-label="字幕输出模式">
@@ -77,10 +99,38 @@
           </label>
         </section>
 
+        <!-- 3. Translation Mode; everything else is in #panel-translation -->
+        <section class="tile" id="section-translation">
+          <div class="tile-header">
+            <h2 class="tile-title">翻译设置</h2>
+            <span class="tile-header-actions">
+              <button class="link-btn" id="btn-save-quick" type="button" title="保存翻译设置。直接开始任务也会先保存。" hidden>保存</button>
+              <button class="icon-btn" id="btn-open-translation" type="button" title="全部翻译设置" aria-label="全部翻译设置" aria-expanded="false" aria-controls="panel-translation">
+                <svg class="icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M14 4h6v6M20 4l-8 8M10 20H4v-6M4 20l8-8"></path>
+                </svg>
+              </button>
+            </span>
+          </div>
+          <div class="local-presets" id="local-presets" role="group" aria-label="本地翻译模式">
+            <button type="button" class="btn btn-secondary" id="preset-jav" disabled aria-pressed="false">影视</button>
+            <button type="button" class="btn btn-secondary" id="preset-anime" disabled aria-pressed="false">ACG</button>
+          </div>
+          <span class="badge-tag" id="translation-summary-tag">本地 · 简中</span>
+          <dl class="summary-list">
+            <dt id="summary-engine-label">词表</dt>
+            <dd id="summary-engine"></dd>
+            <dt>译文</dt>
+            <dd id="summary-target"></dd>
+            <dt>过滤语气词</dt>
+            <dd id="summary-filter"></dd>
+          </dl>
+        </section>
+
         <!-- Environment & Model Readiness Notice -->
-        <section class="group-card readiness-card" id="panel-model-requirements" hidden>
-          <div class="group-header">
-            <span class="group-title">运行环境</span>
+        <section class="tile readiness-card" id="panel-model-requirements" hidden>
+          <div class="tile-header">
+            <h2 class="tile-title">运行环境</h2>
             <span class="badge-tag badge-accent" id="model-update-badge" hidden>模型可更新</span>
           </div>
           <div class="readiness-body" id="model-requirements-notice"></div>
@@ -97,79 +147,90 @@
           </div>
         </section>
 
-        <!-- Network Proxy -->
-        <section class="group-card">
-          <details class="collapsible" id="panel-proxy">
-            <summary class="card-summary">
-              <span class="summary-label">
-                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
-                  <circle cx="12" cy="12" r="9"></circle>
-                  <path d="M3.6 9h16.8M3.6 15h16.8"></path>
-                  <path d="M12 3a14.5 14.5 0 0 1 0 18 14.5 14.5 0 0 1 0-18"></path>
-                </svg>
-                <span>网络代理</span>
-              </span>
-              <span class="summary-right">
-                <span class="badge-tag" id="proxy-status-tag" data-on="off">未启用</span>
-                <span class="chevron" aria-hidden="true"></span>
-              </span>
-            </summary>
-            <div class="collapsible-body">
-              <div class="switch-row">
-                <span>启用代理</span>
-                <label class="switch">
-                  <input type="checkbox" id="proxy-enabled">
-                  <span class="switch-track"></span>
-                </label>
-              </div>
-              <div class="proxy-row" id="proxy-fields">
-                <label class="field">
-                  <span class="field-label">协议</span>
-                  <select id="proxy-protocol">
-                    <option value="http">http</option>
-                    <option value="https">https</option>
-                    <option value="socks5">socks5</option>
-                  </select>
-                </label>
-                <label class="field">
-                  <span class="field-label">主机</span>
-                  <input type="text" id="proxy-host" placeholder="127.0.0.1">
-                </label>
-                <label class="field">
-                  <span class="field-label">端口</span>
-                  <input type="text" id="proxy-port" inputmode="numeric" placeholder="7890">
-                </label>
-              </div>
-              <div class="proxy-test-row">
-                <button class="btn btn-secondary btn-sm" id="btn-proxy-test" type="button" disabled>测试连接</button>
-                <span class="test-feedback" id="proxy-test-result"></span>
-              </div>
-              <p class="hint-text">用于模型下载与 API 请求，点击「测试连接」验证连通性。</p>
-            </div>
-          </details>
+        <button class="tile proxy-entry" id="btn-open-proxy" type="button" aria-expanded="false" aria-controls="panel-translation">
+          <svg class="icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="12" cy="12" r="9"></circle>
+            <path d="M3.6 9h16.8M3.6 15h16.8"></path>
+            <path d="M12 3a14.5 14.5 0 0 1 0 18 14.5 14.5 0 0 1 0-18"></path>
+          </svg>
+          <span>网络代理</span>
+          <span class="badge-tag" id="proxy-status-tag" data-on="off">未启用</span>
+        </button>
+      </div>
+
+      <button class="btn btn-submit" id="btn-submit" type="button" disabled>开始任务</button>
+    </aside>
+
+    <main class="content-pane">
+      <div class="gpu-banner" id="gpu-alert" role="alert" hidden></div>
+
+      <!-- Tiles are placed by grid areas in style.css; jobs.js sets is-empty and no-current. -->
+      <div class="workspace is-empty" id="job-area">
+        <div class="tile empty-placeholder" id="empty-state">
+          <div class="empty-icon-wrap">
+            <svg class="empty-svg" viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="3" y="5" width="18" height="14" rx="3"></rect>
+              <line x1="7" y1="15" x2="17" y2="15"></line>
+            </svg>
+          </div>
+          <div class="empty-title">暂无任务</div>
+          <div class="empty-desc">在左侧添加视频或日文 SRT 并点击「开始任务」，自动完成识别、翻译与字幕排版</div>
+        </div>
+
+        <div class="current-slot" id="job-current"></div>
+
+        <section class="tile batch-tile">
+          <h1 class="tile-title">任务列表</h1>
+          <div class="batch-bars" id="job-bars" aria-hidden="true"></div>
+          <div class="batch-meta" id="job-area-header" hidden>
+            <span class="batch-summary" id="jobs-summary-text"></span>
+            <button class="btn btn-secondary btn-sm" id="btn-toggle-pause-all" type="button" hidden>全部暂停</button>
+            <button class="btn btn-ghost btn-sm" id="btn-clear-done" type="button">清理已结束</button>
+          </div>
         </section>
 
-        <!-- 2. Translation Settings -->
-        <section class="group-card" id="section-translation">
-          <details class="collapsible" id="panel-translation">
-            <summary class="card-summary">
-              <span class="summary-label">
-                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
-                  <path d="m5 8 6 6"></path>
-                  <path d="m4 14 6-6 2-3"></path>
-                  <path d="M2 5h12"></path>
-                  <path d="M7 2h1"></path>
-                  <path d="m22 22-5-10-5 10"></path>
-                  <path d="M14 18h6"></path>
-                </svg>
-                <span>翻译设置</span>
-              </span>
-              <span class="summary-right">
-                <span class="badge-tag" id="translation-summary-tag">本地 · 简中</span>
-                <span class="chevron" aria-hidden="true"></span>
-              </span>
-            </summary>
-            <div class="collapsible-body">
+        <section class="tile list-tile waiting-tile">
+          <div class="tile-header">
+            <h2 class="tile-title">待处理</h2>
+            <span class="tile-count" id="job-waiting-count"></span>
+          </div>
+          <ul class="job-list" id="job-waiting" data-empty="没有排队的任务"></ul>
+        </section>
+
+        <section class="tile list-tile finished-tile">
+          <div class="tile-header">
+            <h2 class="tile-title">已结束</h2>
+            <span class="tile-count" id="job-finished-count"></span>
+          </div>
+          <ul class="job-list" id="job-finished" data-empty="还没有结束的任务"></ul>
+        </section>
+
+        <section class="tile log-pane" id="log-pane">
+          <div class="tile-header">
+            <button class="log-toggle-btn" id="btn-log-toggle" type="button" aria-expanded="true">
+              <span class="chevron log-chevron" aria-hidden="true"></span>
+              <span class="tile-title">运行日志</span>
+            </button>
+            <div class="log-actions">
+              <button class="link-btn" id="log-copy-all" type="button">复制</button>
+              <button class="link-btn" id="log-clear" type="button">清空</button>
+            </div>
+          </div>
+          <div class="log-viewport" id="log-scroll"></div>
+        </section>
+
+        <!-- Opens over the job lists; the current job stays in view above it. -->
+        <section class="tile settings-panel" id="panel-translation" role="region" aria-labelledby="settings-panel-title" hidden>
+          <div class="tile-header">
+            <h2 class="settings-title" id="settings-panel-title">翻译设置</h2>
+            <button class="icon-btn" id="btn-close-translation" type="button" title="收起设置" aria-label="收起设置">
+              <svg class="icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M18 6 6 18M6 6l12 12"></path>
+              </svg>
+            </button>
+          </div>
+          <div class="settings-body">
+            <div class="stack-fields">
               <div class="switch-row" title="开启后在分句与初始时间分配后、翻译与排版前自动移除连续语气词刷屏及密集段内的孤立单音节，保留疑问句、笑声、有实义的词与正常应答（对仅日文模式同样生效）">
                 <span>过滤语气词</span>
                 <label class="switch">
@@ -195,17 +256,10 @@
               </label>
 
               <div id="llamacpp-backend-fields" class="stack-fields">
-                <div class="field">
-                  <span class="field-label">本地翻译模式</span>
-                  <div class="local-presets" role="group" aria-label="本地翻译模式">
-                    <button type="button" class="btn btn-secondary" id="preset-jav" disabled aria-pressed="false">影视</button>
-                    <button type="button" class="btn btn-secondary" id="preset-anime" disabled aria-pressed="false">ACG</button>
-                  </div>
-                  <span class="saved-meta" id="preset-note"></span>
-                </div>
                 <label class="field">
                   <span class="field-label">本地翻译模型</span>
                   <select id="local-gguf"></select>
+                  <span class="hint-text" id="preset-note"></span>
                 </label>
                 <div class="field" id="work-field" hidden>
                   <label class="field-label" for="anime-work">当前作品词表</label>
@@ -255,7 +309,9 @@
                   <input type="number" id="t-translation-max-workers" value="4" min="1" max="64">
                 </label>
               </div>
+            </div>
 
+            <div class="stack-fields">
               <label class="field">
                 <span class="field-label">目标语言</span>
                 <select id="api-target-lang">
@@ -287,24 +343,6 @@
                 </div>
               </div>
 
-              <div id="local-guards" class="stack-fields" hidden>
-                <label class="switch-row">
-                  <span>精简制止语保护</span>
-                  <span class="switch">
-                    <input type="checkbox" id="stop-phrase-guard" checked>
-                    <span class="switch-track"></span>
-                  </span>
-                </label>
-                <span class="saved-meta">仅对独立的「やめて」等短句提示译法，优先使用你的术语表。</span>
-                <label class="switch-row">
-                  <span>亲密情境回退到忠实口语</span>
-                  <span class="switch">
-                    <input type="checkbox" id="spicy-fallback" checked>
-                    <span class="switch-track"></span>
-                  </span>
-                </label>
-                <span class="saved-meta">仅在亲密情境风格批译失败转单句或返修时生效，正常翻译保留原风格。</span>
-              </div>
               <div class="tune-panel" id="translation-tune-panel" hidden>
                 <div class="field">
                   <div class="field-label-row">
@@ -344,84 +382,66 @@
                 </div>
               </div>
 
-              <button class="btn btn-secondary btn-block" id="btn-save-translation" type="button">保存翻译设置</button>
+              <div id="local-guards" class="stack-fields" hidden>
+                <label class="switch-row">
+                  <span>精简制止语保护</span>
+                  <span class="switch">
+                    <input type="checkbox" id="stop-phrase-guard" checked>
+                    <span class="switch-track"></span>
+                  </span>
+                </label>
+                <span class="saved-meta">仅对独立的「やめて」等短句提示译法，优先使用你的术语表。</span>
+                <label class="switch-row">
+                  <span>亲密情境回退到忠实口语</span>
+                  <span class="switch">
+                    <input type="checkbox" id="spicy-fallback" checked>
+                    <span class="switch-track"></span>
+                  </span>
+                </label>
+                <span class="saved-meta">仅在亲密情境风格批译失败转单句或返修时生效，正常翻译保留原风格。</span>
+              </div>
             </div>
-          </details>
+
+            <section class="proxy-box" id="panel-proxy">
+              <h3 class="tile-title">网络代理</h3>
+              <div class="switch-row">
+                <span>启用代理</span>
+                <label class="switch">
+                  <input type="checkbox" id="proxy-enabled">
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+              <div class="proxy-row" id="proxy-fields">
+                <label class="field">
+                  <span class="field-label">协议</span>
+                  <select id="proxy-protocol">
+                    <option value="http">http</option>
+                    <option value="https">https</option>
+                    <option value="socks5">socks5</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span class="field-label">主机</span>
+                  <input type="text" id="proxy-host" placeholder="127.0.0.1">
+                </label>
+                <label class="field">
+                  <span class="field-label">端口</span>
+                  <input type="text" id="proxy-port" inputmode="numeric" placeholder="7890">
+                </label>
+              </div>
+              <div class="proxy-test-row">
+                <button class="btn btn-secondary btn-sm" id="btn-proxy-test" type="button" disabled>测试连接</button>
+                <span class="test-feedback" id="proxy-test-result"></span>
+              </div>
+              <p class="hint-text">用于模型下载与 API 请求，点击「测试连接」验证连通性。</p>
+
+            </section>
+          </div>
+          <div class="settings-footer">
+            <button class="btn btn-secondary" id="btn-save-translation" type="button">保存翻译设置</button>
+          </div>
         </section>
       </div>
-
-      <!-- 3. Anchored Bottom Primary CTA -->
-      <div class="sidebar-footer">
-        <button class="btn btn-primary btn-block" id="btn-submit" type="button" disabled>开始任务</button>
-      </div>
-    </aside>
-
-    <!-- Right Main Workspace -->
-    <main class="content-pane">
-      <header class="workspace-toolbar">
-        <div class="toolbar-left">
-          <h1 class="workspace-title">任务列表</h1>
-          <div class="toolbar-meta" id="job-area-header" hidden>
-            <span class="summary-pill" id="jobs-summary-text"></span>
-            <button class="btn btn-secondary btn-sm" id="btn-toggle-pause-all" type="button" hidden>全部暂停</button>
-            <button class="btn btn-ghost btn-sm" id="btn-clear-done" type="button">清理已结束</button>
-          </div>
-        </div>
-
-        <div class="toolbar-right">
-          <button class="icon-btn toolbar-icon-btn" id="btn-storage-trigger" type="button" title="存储与清理" aria-label="存储与清理">
-            <svg class="icon-sm" viewBox="0 0 24 24" aria-hidden="true">
-              <ellipse cx="12" cy="5" rx="9" ry="3"></ellipse>
-              <path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"></path>
-              <path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"></path>
-            </svg>
-          </button>
-          <button class="icon-btn toolbar-icon-btn" id="btn-theme-toggle" type="button" title="切换浅色 / 深色外观" aria-label="切换浅色或深色外观">
-            <svg class="icon-sm" id="icon-theme-sun" viewBox="0 0 24 24" aria-hidden="true" hidden>
-              <circle cx="12" cy="12" r="4"></circle>
-              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
-            </svg>
-            <svg class="icon-sm" id="icon-theme-moon" viewBox="0 0 24 24" aria-hidden="true">
-              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
-            </svg>
-          </button>
-          <button class="version-pill" id="btn-update-trigger" type="button" title="版本信息与模型更新">v--</button>
-          <span class="conn-pill" title="本地服务连接状态">
-            <span class="conn-indicator" id="conn-dot"></span>
-          </span>
-        </div>
-      </header>
-
-      <div class="jobs-pane" id="job-area">
-        <div class="gpu-banner" id="gpu-alert" hidden></div>
-
-        <div class="job-list" id="job-list"></div>
-
-        <div class="empty-placeholder" id="empty-state">
-          <div class="empty-icon-wrap">
-            <svg class="empty-svg" viewBox="0 0 24 24" aria-hidden="true">
-              <rect x="3" y="5" width="18" height="14" rx="3"></rect>
-              <line x1="7" y1="15" x2="17" y2="15"></line>
-            </svg>
-          </div>
-          <div class="empty-title">暂无任务</div>
-          <div class="empty-desc">在左侧添加视频或日文 SRT 并点击「开始任务」，自动完成识别、翻译与字幕排版</div>
-        </div>
-      </div>
-
-      <section class="log-pane" id="log-pane">
-        <div class="log-toolbar">
-          <button class="log-toggle-btn" id="btn-log-toggle" type="button" aria-expanded="true">
-            <span class="chevron log-chevron" aria-hidden="true"></span>
-            <span class="log-heading">运行日志</span>
-          </button>
-          <div class="log-actions">
-            <button class="link-btn" id="log-copy-all" type="button">复制</button>
-            <button class="link-btn" id="log-clear" type="button">清空</button>
-          </div>
-        </div>
-        <div class="log-viewport" id="log-scroll"></div>
-      </section>
     </main>
   </div>
 

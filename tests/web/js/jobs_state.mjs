@@ -12,6 +12,7 @@ const {
   applyJobEvent,
   sortJobsForDisplay,
   computeJobsSummary,
+  stageGroups,
   hasUnfinishedJobs,
 } = await import('../../../src/web/static/js/jobs.js');
 
@@ -83,7 +84,7 @@ const batch = [
   ...Array.from({ length: 117 }, (_, i) => ({ id: `q${i}`, status: 'queued' })),
 ];
 const sumRun = computeJobsSummary(batch);
-assert.equal(sumRun.text, '1 运行中 · 117 排队 · 共 119 项');
+assert.deepEqual(sumRun.parts, ['1 运行中', '117 排队', '共 119 项']);
 assert.equal(sumRun.windowTitle, '(75% · 2/119) SubSakura');
 
 const sumPaused = computeJobsSummary([
@@ -91,7 +92,7 @@ const sumPaused = computeJobsSummary([
   { id: 'p1', status: 'paused' },
   { id: 'p2', status: 'paused' },
 ]);
-assert.equal(sumPaused.text, '2 已暂停 · 共 3 项');
+assert.deepEqual(sumPaused.parts, ['2 已暂停', '共 3 项']);
 assert.equal(sumPaused.windowTitle, '(2 已暂停) SubSakura');
 
 // Transient pausing flag stays true while a running job remains, clearing once it becomes paused.
@@ -111,4 +112,26 @@ applyJobEvent(state, { epoch: 200, revision: 11, job: { id: 'p2', status: 'pause
 assert.equal(state.pausing, true);
 applyJobEvent(state, { epoch: 200, revision: 12, job: { id: 'r1', status: 'paused', revision: 12 } });
 assert.equal(state.pausing, false);
+
+// Progress events carry the units shown next to the stage bar; the next stage starts without the old ones.
+applyJobEvent(state, { epoch: 200, revision: 13, job: { id: 'r2', status: 'running', job_kind: 'full', mode: 'zh', revision: 13 } });
+const progress = (revision, ev) => {
+  applyJobEvent(state, { epoch: 200, revision, job_id: 'r2', ...ev });
+  return stageGroups(state.byId.get('r2'));
+};
+const asr = progress(14, { stage: 'asr_transcribing', percent: 37, done: 5, total: 10 });
+assert.deepEqual(asr.map((g) => g.state), ['finished', 'active', 'waiting', 'waiting', 'waiting']);
+assert.deepEqual([asr[1].fill, asr[1].units], [0.5, '5/10']);
+assert.equal(progress(15, { stage: 'planning_cues', percent: 56 })[2].units, '');
+
+// A resumed job reads the file again but keeps what was reached; a paused one has no stage of its own.
+const resumed = stageGroups({ status: 'running', mode: 'zh', stage: 'probing', progress: 75 });
+assert.deepEqual(resumed.map((g) => g.state), ['active', 'finished', 'finished', 'waiting', 'waiting']);
+assert.equal(resumed[0].fill, 1);
+assert.equal(stageGroups({ status: 'paused', mode: 'zh', stage: 'paused', progress: 75 })[3].state, 'active');
+assert.ok(stageGroups({ status: 'queued', mode: 'zh', stage: 'queued', progress: 0 }).every((g) => g.state === 'waiting'));
+const skipped = (job) => stageGroups({ progress: 50, ...job }).filter((g) => g.state === 'skipped').map((g) => g.name);
+assert.deepEqual(skipped({ mode: 'ja_only' }), ['翻译']);
+assert.deepEqual(skipped({ mode: 'zh', job_kind: 'retranslate' }), ['识别', '断句']);
+assert.deepEqual(skipped({ mode: 'zh', job_kind: 'srt' }), ['识别', '断句']);
 console.log('ok - jobs_state.mjs reducer verified');

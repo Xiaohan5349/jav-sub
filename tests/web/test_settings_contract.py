@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from core.events import compute_overall_percent
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 STATIC_DIR = REPO_ROOT / "src" / "web" / "static"
 JS_DIR = STATIC_DIR / "js"
@@ -67,10 +69,36 @@ def test_every_byId_lookup_in_js_exists_in_index_html_and_no_emojis() -> None:
 
 def test_css_theme_tokens_meet_wcag_aa_contrast_and_cover_required_states() -> None:
     css = (STATIC_DIR / "style.css").read_text(encoding="utf-8")
-    tokens = dict(re.findall(r"--([a-z0-9-]+)\s*:\s*(#[0-9a-fA-F]{6})", css))
-    assert _contrast_ratio(tokens["text-primary"], tokens["bg-surface"]) >= 7.0
-    assert _contrast_ratio(tokens["text-secondary"], tokens["bg-surface"]) >= 4.5
-    assert _contrast_ratio("#ffffff", tokens["accent"]) >= 4.5
+    light, dark = (
+        dict(re.findall(r"--([a-z0-9-]+)\s*:\s*(#[0-9a-fA-F]{6})", css[css.index(theme) :].split("}", 1)[0]))
+        for theme in (":root {", '[data-theme="dark"] {')
+    )
+    for tokens in (light, dark):
+        for surface in ("bg-canvas", "bg-surface", "bg-grouped", "bg-input"):
+            assert _contrast_ratio(tokens["text-primary"], tokens[surface]) >= 7.0
+            for ink in ("text-secondary", "text-muted", "accent", "success-ink", "warn-ink", "danger-ink"):
+                assert _contrast_ratio(tokens[ink], tokens[surface]) >= 4.5, (ink, surface)
+        for fill in ("accent", "danger-ink"):
+            assert _contrast_ratio(tokens["on-accent"], tokens[fill]) >= 4.5
+        assert _contrast_ratio(tokens["on-cta"], tokens["cta"]) >= 4.5
 
     for required_selector in (".drop-zone.picking", ".log-line.info", ".log-line.warn", ".log-line.stage-error"):
         assert required_selector in css, f"Missing required CSS selector: {required_selector}"
+
+
+def test_stage_bars_end_where_the_backend_says() -> None:
+    js = (JS_DIR / "jobs.js").read_text(encoding="utf-8")
+    ends = {
+        kind: [None if end.strip() == "null" else float(end) for end in values.split(",")]
+        for kind, values in re.findall(r"^  (full|ja_only|text_only): \[([^\]]+)\]", js, re.M)
+    }
+    starts = ("probing", "asr_transcribing", "planning_cues", "translating", "exporting")
+    for kind, options in {
+        "full": {},
+        "ja_only": {"skip_translation": True},
+        "text_only": {"skip_asr": True},
+    }.items():
+        shown = [stage for stage, end in zip(starts, ends[kind], strict=True) if end is not None]
+        reached = [end for end in ends[kind] if end is not None]
+        assert [compute_overall_percent(stage, **options) for stage in shown[1:]] == reached[:-1], kind
+        assert reached[-1] == 100

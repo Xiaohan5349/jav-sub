@@ -411,7 +411,7 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                     assert await _eval("document.getElementById('conn-dot').classList.contains('connected')") is True
 
                     # Expand translation settings, change target language, save.
-                    await _eval("document.querySelector('#panel-translation > summary').click()")
+                    await _eval("document.getElementById('btn-open-translation').click()")
                     await _eval(
                         "const s = document.getElementById('api-target-lang');"
                         "s.value = '繁體中文'; s.dispatchEvent(new Event('change', {bubbles:true}));"
@@ -462,7 +462,7 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
 
                     # Verify vocalisation filter switch is first in #panel-translation, defaults ON,
                     # persists immediately, and updates #translation-summary-tag in zh and ja_only modes.
-                    assert await _eval("Boolean(document.querySelector('#panel-translation .collapsible-body > :first-child #filter-vocalisations'))") is True
+                    assert await _eval("Boolean(document.querySelector('#panel-translation .settings-body > :first-child > :first-child #filter-vocalisations'))") is True
                     assert await _eval("(async () => (await (await fetch('/api/settings')).json()).filter_vocalisations)()") is True
                     assert await _eval("document.getElementById('filter-vocalisations').checked") is True
                     assert await _eval("document.getElementById('translation-summary-tag').textContent") == "影视 · 繁中 · 过滤"
@@ -488,6 +488,8 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                         await asyncio.sleep(0.05)
                     assert await _eval("(async () => (await (await fetch('/api/settings')).json()).strip_punctuation)()") is True
                     assert await _eval("document.getElementById('translation-summary-tag').textContent") == "影视 · 繁中 · 去标点"
+                    summary = "[...document.querySelectorAll('.summary-list dd')].map((e) => e.textContent)"
+                    assert await _eval(summary) == ["无", "繁體中文，去标点", "关"]
                     await _eval("document.getElementById('strip-punctuation').click()")
                     for _ in range(40):
                         if await _eval("(async () => (await (await fetch('/api/settings')).json()).strip_punctuation)()") is False:

@@ -113,6 +113,8 @@ export function applyJobEvent(state, ev) {
     }
     if (ev.stage && next.status !== 'cancelling') {
       next.stage = ev.stage;
+      next.done_units = ev.done || 0;
+      next.total_units = ev.total || 0;
     }
     if (evRev > 0) next.revision = evRev;
     state.byId.set(ev.job_id, next);
@@ -194,7 +196,7 @@ export function computeJobsSummary(jobs) {
   } else if (paused > 0) {
     windowTitle = `(${paused} 已暂停) SubSakura`;
   }
-  return { running, cancelling, queued, paused, unfinished, finished, text: parts.join(' · '), windowTitle };
+  return { running, cancelling, queued, paused, unfinished, finished, parts, windowTitle };
 }
 
 export function hasUnfinishedJobs(state) {
@@ -202,6 +204,42 @@ export function hasUnfinishedJobs(state) {
     if (UNFINISHED_STATUSES.has(job.status)) return true;
   }
   return false;
+}
+
+// Stages shown together, and the overall percentage at which each group ends (null: this kind of job skips it).
+// Keep in step with compute_overall_percent() in core/events.py.
+const STAGE_GROUPS = [
+  ['准备', ['probing', 'extracting_audio', 'chunking', 'asr_loading']],
+  ['识别', ['asr_transcribing']],
+  ['断句', ['planning_cues']],
+  ['翻译', ['translating', 'repairing']],
+  ['导出', ['exporting']],
+];
+const GROUP_ENDS = {
+  full: [18, 56, 59, 96, 100],
+  ja_only: [22, 90, 96, null, 100],
+  text_only: [5, null, null, 95, 100],
+};
+
+/** A resumed job runs through finished stages again: `fill` keeps what was reached, `state` follows the actual stage. */
+export function stageGroups(job) {
+  const textOnly = job.job_kind === 'retranslate' || isSrtSourceJob(job);
+  const ends = GROUP_ENDS[textOnly ? 'text_only' : job.mode === 'ja_only' ? 'ja_only' : 'full'];
+  const pct = Number(job.progress || 0);
+  let start = 0;
+  const groups = STAGE_GROUPS.map(([name, stages], i) => {
+    if (ends[i] === null) return { name, state: 'skipped', fill: 0, units: '' };
+    const fill = Math.max(0, Math.min(1, (pct - start) / (ends[i] - start)));
+    start = ends[i];
+    const active = stages.includes(job.stage);
+    const units = active && job.total_units > 0 ? `${job.done_units}/${job.total_units}` : '';
+    return { name, state: active ? 'active' : fill >= 1 ? 'finished' : 'waiting', fill, units };
+  });
+  if (pct > 0 && !groups.some((g) => g.state === 'active')) {
+    const reached = groups.find((g) => g.state === 'waiting');
+    if (reached) reached.state = 'active';
+  }
+  return groups;
 }
 
 let lastSyncedNativeTitle = '';
@@ -227,18 +265,12 @@ function isSrtSourceJob(job) {
 
 const PROFILE_LABELS = { jav: '本地影视', anime: '本地 ACG', local: '本地', api: 'API' };
 
-function formatJobMetaLabel(job) {
-  const kindPrefix =
-    job.job_kind === 'srt'
-      ? 'SRT 翻译 · '
-      : job.job_kind === 'retranslate'
-        ? '重译 · '
-        : '';
-  if (job.mode === 'ja_only') return `${kindPrefix}仅日文`;
+function jobMetaParts(job) {
+  const kind = job.job_kind === 'srt' ? 'SRT 翻译' : job.job_kind === 'retranslate' ? '重译' : '';
+  if (job.mode === 'ja_only') return [kind, '仅日文'].filter(Boolean);
   const modeLabel = job.mode === 'bilingual' ? '双语' : (job.target_lang || '译文');
   const backendLabel = PROFILE_LABELS[job.options?.profile] || (job.backend === 'openai' ? 'API' : '本地');
-  const work = job.options?.work_name ? ` · ${job.options.work_name}` : '';
-  return `${kindPrefix}${modeLabel} · ${backendLabel}${work}`;
+  return [kind, modeLabel, backendLabel, job.options?.work_name].filter(Boolean);
 }
 
 function describeJobOptions(job) {
@@ -246,6 +278,8 @@ function describeJobOptions(job) {
   const { model, work_name: work, work_terms: terms } = job.options;
   return ['按入队时的设置执行', model && `模型 ${model}`, work && `词表「${work}」${terms} 条`].filter(Boolean).join('；');
 }
+
+const RETRY_CURRENT = { label: '按当前设置重试', title: '改用现在保存的模型、作品词表和过滤设置' };
 
 let activeJobMenuEl = null;
 let activeJobMenuAnchor = null;
@@ -308,10 +342,11 @@ function openJobMoreMenu(anchorBtn, job, handlers = {}) {
     menu.appendChild(d);
   };
 
-  const addItem = ({ label, meta = '', disabled = false, action = '', onClick = null }) => {
+  const addItem = ({ label, title = '', meta = '', disabled = false, action = '', onClick = null }) => {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'job-more-item';
+    btn.title = title;
     btn.setAttribute('role', 'menuitem');
     if (action) btn.dataset.menuAction = action;
     btn.disabled = Boolean(disabled);
@@ -363,7 +398,9 @@ function openJobMoreMenu(anchorBtn, job, handlers = {}) {
     }
   };
 
-  if (!job.archive_available) {
+  if (job.status !== 'done') {
+    addItem({ ...RETRY_CURRENT, action: 'retry-current', onClick: () => handlers.onRetryWithCurrent(job) });
+  } else if (!job.archive_available) {
     const empty = document.createElement('div');
     empty.className = 'job-more-empty';
     empty.textContent = '该任务内部归档已清理，无法重新导出或重新翻译。';
@@ -483,41 +520,54 @@ function openJobMoreMenu(anchorBtn, job, handlers = {}) {
   anchorBtn.setAttribute('aria-expanded', 'true');
 }
 
-function createJobCardSkeleton(jobId) {
-  const card = document.createElement('div');
-  card.className = 'job-card';
-  card.dataset.jobId = jobId;
+function el(tag, className, ...children) {
+  const node = document.createElement(tag);
+  node.className = className;
+  node.append(...children);
+  return node;
+}
 
-  const top = document.createElement('div');
-  top.className = 'job-card-top';
-  const titleWrap = document.createElement('div');
-  titleWrap.className = 'job-title-wrap';
-  const title = document.createElement('div');
-  title.className = 'job-title';
-  const metaTag = document.createElement('span');
-  metaTag.className = 'job-meta-tag';
-  titleWrap.append(title, metaTag);
+/** Short facts side by side; the space between them comes from the stylesheet. */
+function setParts(node, parts) {
+  node.replaceChildren(...parts.map((text) => el('span', '', text)));
+}
 
-  const pill = document.createElement('span');
-  pill.className = 'status-pill';
-  top.append(titleWrap, pill);
+function createJobRow() {
+  const title = el('div', 'job-title');
+  const pill = el('span', 'status-pill');
+  const reached = el('span', 'job-reached');
+  const detail = el('span', 'job-detail');
+  const metaTag = el('span', 'job-meta-tag');
+  const actions = el('div', 'job-actions');
+  const line = el('div', 'job-line', pill, reached, detail, metaTag);
+  const row = el('li', 'job-card', el('div', 'job-text', title, line), actions);
+  row._refs = { title, pill, reached, detail, metaTag, line, actions };
+  return row;
+}
 
-  const track = document.createElement('div');
-  track.className = 'progress-track';
-  const bar = document.createElement('div');
-  bar.className = 'progress-bar';
-  track.appendChild(bar);
-
-  const bottom = document.createElement('div');
-  bottom.className = 'job-card-bottom';
-  const detail = document.createElement('div');
-  detail.className = 'job-detail';
-  const actions = document.createElement('div');
-  actions.className = 'job-actions';
-  bottom.append(detail, actions);
-
-  card.append(top, track, bottom);
-  card._refs = { title, metaTag, pill, bar, detail, actions };
+function createCurrentJob() {
+  const title = el('h2', 'job-title');
+  const pill = el('span', 'status-pill');
+  const metaTag = el('span', 'job-meta-tag');
+  const percent = el('strong', 'current-percent');
+  const detail = el('span', 'job-detail');
+  const actions = el('div', 'job-actions');
+  const stages = STAGE_GROUPS.map(([name]) => {
+    const bar = el('i', 'stage-bar');
+    const units = el('span', 'stage-units');
+    return { bar, units, item: el('li', '', el('span', '', name), el('span', 'stage-track', bar), units) };
+  });
+  const card = el(
+    'section',
+    'tile job-card current-job',
+    el('div', 'current-head', pill, metaTag),
+    title,
+    el('div', 'current-progress', percent, detail),
+    el('ol', 'stage-list', ...stages.map((s) => s.item)),
+    actions
+  );
+  card.setAttribute('aria-label', '当前任务');
+  card._refs = { title, pill, detail, metaTag, actions, percent, stages };
   return card;
 }
 
@@ -529,9 +579,21 @@ function populateJobActions(
 ) {
   actionsEl.textContent = '';
 
+  const makeMoreBtn = (title) => {
+    const btn = makeIconBtn('更多操作', 'more', (ev) => {
+      ev.stopPropagation();
+      openJobMoreMenu(btn, job, { onRefreshNeeded, onOpenSaveAs, onOpenMux, onRetranslate, onRetryWithCurrent });
+    });
+    btn.classList.add('job-more-btn');
+    btn.title = title;
+    btn.setAttribute('aria-haspopup', 'menu');
+    btn.setAttribute('aria-expanded', 'false');
+    return btn;
+  };
+
   if (job.status === 'done') {
     if (!isSrtSourceJob(job)) {
-      const btnPlay = makeBtn('播放', 'btn-secondary', async () => {
+      const btnPlay = makeIconBtn('播放', 'play', async () => {
         try {
           await requestJson('/api/open-video', { method: 'POST', body: { job_id: job.id } });
         } catch (err) {
@@ -540,22 +602,14 @@ function populateJobActions(
       });
       actionsEl.appendChild(btnPlay);
     }
-    const btnFolder = makeBtn('打开文件夹', 'btn-secondary', async () => {
+    const btnFolder = makeIconBtn('打开文件夹', 'folder', async () => {
       try {
         await requestJson('/api/open-folder', { method: 'POST', body: { job_id: job.id } });
       } catch (err) {
         showToast(err.message, 'error');
       }
     });
-    const btnMore = makeBtn('···', 'btn-secondary job-more-btn', (ev) => {
-      ev.stopPropagation();
-      openJobMoreMenu(btnMore, job, { onRefreshNeeded, onOpenSaveAs, onOpenMux, onRetranslate });
-    });
-    btnMore.title = '重新导出或重新翻译';
-    btnMore.setAttribute('aria-label', '更多操作');
-    btnMore.setAttribute('aria-haspopup', 'menu');
-    btnMore.setAttribute('aria-expanded', 'false');
-    actionsEl.append(btnFolder, btnMore);
+    actionsEl.append(btnFolder, makeMoreBtn('重新导出或重新翻译'));
   }
 
   if (job.status === 'failed' || job.status === 'cancelled' || job.status === 'export_failed') {
@@ -571,9 +625,12 @@ function populateJobActions(
     btnRetry.title = job.status === 'export_failed' ? '' : describeJobOptions(job);
     actionsEl.appendChild(btnRetry);
     if (job.status !== 'export_failed' && job.options) {
-      const btnRetryCurrent = makeBtn('按当前设置重试', 'btn-secondary', () => onRetryWithCurrent(job));
-      btnRetryCurrent.title = '改用现在保存的模型、作品词表和过滤设置';
-      actionsEl.appendChild(btnRetryCurrent);
+      // Narrow windows have no room for this button and show the menu instead, see style.css.
+      const btnRetryCurrent = makeBtn(RETRY_CURRENT.label, 'btn-secondary job-retry-current', () => onRetryWithCurrent(job));
+      btnRetryCurrent.title = RETRY_CURRENT.title;
+      const btnMore = makeMoreBtn(RETRY_CURRENT.label);
+      btnMore.classList.add('job-retry-more');
+      actionsEl.append(btnRetryCurrent, btnMore);
     }
   }
 
@@ -600,7 +657,7 @@ function populateJobActions(
     });
     actionsEl.appendChild(btnCancel);
   } else if (job.status !== 'cancelling') {
-    const btnDel = makeBtn('删除', 'btn-ghost', async () => {
+    const btnDel = makeIconBtn('删除', 'trash', async () => {
       try {
         await requestJson(`/api/jobs/${encodeURIComponent(job.id)}`, { method: 'DELETE' });
         if (onRefreshNeeded) onRefreshNeeded();
@@ -612,21 +669,137 @@ function populateJobActions(
   }
 }
 
+function describeProgress(job) {
+  if (job.status === 'failed' || job.status === 'export_failed') return [job.error || '处理失败'];
+  if (job.status === 'done') {
+    const cues = job.subtitle_cue_count;
+    return [cues !== null && cues !== undefined && `${cues} 条字幕`, `耗时 ${formatDuration(job.duration_s)}`].filter(Boolean);
+  }
+  if (job.status === 'cancelling') return ['正在安全停止当前阶段...'];
+  // A second window can run a job of its own, which is then listed here with its stage.
+  if (job.status === 'running') return [job.stage_label].filter(Boolean);
+  return [];
+}
+
+function describeCurrent(job) {
+  if (job.status === 'cancelling') return '正在安全停止当前阶段...';
+  if (job.status === 'paused') return '已暂停，恢复后自动复用已完成缓存';
+  // The units have their own place next to the stage bar.
+  return (job.stage_label || STATUS_TEXT[job.status]).replace(/ \d+\/\d+$/, '');
+}
+
+function patchCard(card, job, isFirstPending, onRefreshNeeded, handlers) {
+  // Every change replaces the job object, so an update costs only the card it is about.
+  if (card._job === job && card._isFirstPending === isFirstPending) return;
+  card._job = job;
+  card._isFirstPending = isFirstPending;
+
+  const { title, metaTag, pill, detail, actions, percent, stages, reached, line } = card._refs;
+  const pct = Math.max(0, Math.min(100, Number(job.progress || 0)));
+
+  title.lang = 'ja';
+  title.title = job.video_path || job.video_name || '';
+  title.textContent = job.video_name || job.id;
+  setParts(metaTag, jobMetaParts(job));
+  pill.className = `status-pill ${job.status}`;
+  pill.textContent = STATUS_TEXT[job.status] || job.status;
+  card.dataset.status = job.status;
+
+  if (percent) {
+    percent.replaceChildren(String(Math.round(pct)), el('small', '', '%'));
+    detail.textContent = describeCurrent(job);
+    metaTag.title = [jobMetaParts(job).join(' · '), describeJobOptions(job)].join('\n');
+    stageGroups(job).forEach(({ state, fill, units }, i) => {
+      stages[i].item.className = state;
+      stages[i].bar.style.width = `${(fill * 100).toFixed(1)}%`;
+      stages[i].units.textContent = state === 'skipped' ? '跳过' : units;
+    });
+  } else {
+    const parts = describeProgress(job);
+    setParts(detail, parts);
+    reached.textContent = job.status !== 'done' && pct > 0 ? `${Math.round(pct)}%` : '';
+    // The row cuts off what does not fit, the hint has all of it.
+    line.title = [
+      `${pill.textContent} ${reached.textContent}`.trim(),
+      ...parts,
+      job.status === 'paused' && pct > 0 && '恢复后自动复用已完成缓存',
+      jobMetaParts(job).join(' · '),
+      describeJobOptions(job),
+    ].filter(Boolean).join('\n');
+  }
+
+  const actionKey = `${job.status}:${isFirstPending ? '1' : '0'}:${job.mode || ''}:${job.target_lang || ''}:${job.archive_available ? '1' : '0'}:${job.archive_has_translation ? '1' : '0'}:${isSrtSourceJob(job) ? '1' : '0'}`;
+  if (card.dataset.renderedStatus !== actionKey) {
+    populateJobActions(actions, job, onRefreshNeeded, {
+      isFirstPending,
+      onOpenSaveAs: handlers.onOpenSaveAs,
+      onOpenMux: handlers.onOpenMux,
+      onRetranslate: handlers.onRetranslate,
+      onRetryWithCurrent: handlers.onRetryWithCurrent,
+    });
+    card.dataset.renderedStatus = actionKey;
+  }
+}
+
+/** Reuses the cards already in the container, which keeps the scroll position, bar transitions and pressed buttons. */
+function patchCards(container, jobs, createCard, patch) {
+  const existing = new Map(Array.from(container.children, (card) => [card.dataset.jobId, card]));
+  jobs.forEach((job, i) => {
+    let card = existing.get(job.id);
+    existing.delete(job.id);
+    if (!card) {
+      card = createCard();
+      card.dataset.jobId = job.id;
+    }
+    patch(card, job);
+    if (container.children[i] !== card) container.insertBefore(card, container.children[i] || null);
+  });
+  for (const card of existing.values()) card.remove();
+}
+
+const MAX_BARS = 30;
+
+/** One bar per task in processing order, merged by state once single bars would get too thin. */
+function renderBatchBars(jobs) {
+  const barsEl = byId('job-bars');
+  const key = jobs.map((job) => `${job.id} ${job.status}`).join();
+  if (barsEl.dataset.key === key) return;
+  barsEl.dataset.key = key;
+  let runs = jobs.map((job) => ({ status: job.status, count: 1, title: job.video_name || job.id }));
+  if (runs.length > MAX_BARS) {
+    const merge = (list, findSame) => list.reduce((merged, { status, count }) => {
+      const same = findSame(merged, status);
+      if (same) same.count += count;
+      else merged.push({ status, count });
+      return merged;
+    }, []);
+    const sameNeighbour = (merged, status) => (merged.at(-1)?.status === status ? merged.at(-1) : null);
+    runs = merge(runs, sameNeighbour);
+    if (runs.length > MAX_BARS) runs = merge(runs, (merged, status) => merged.find((run) => run.status === status));
+    for (const run of runs) run.title = `${STATUS_TEXT[run.status] || run.status} ${run.count} 项`;
+  }
+  barsEl.replaceChildren(
+    ...runs.map(({ status, count, title }) => {
+      const bar = el('i', status);
+      bar.style.flexGrow = count;
+      bar.title = title;
+      return bar;
+    })
+  );
+}
+
 export function renderJobsView(state, onRefreshNeeded, handlers = {}) {
-  const listEl = byId('job-list');
-  const emptyEl = byId('empty-state');
+  const areaEl = byId('job-area');
   const headerEl = byId('job-area-header');
-  const summaryEl = byId('jobs-summary-text');
-  if (!listEl || !emptyEl || !headerEl) return;
+  const waitingEl = byId('job-waiting');
+  const finishedEl = byId('job-finished');
 
   const jobs = sortJobsForDisplay(state.byId.values());
   const summary = computeJobsSummary(jobs);
 
-  emptyEl.hidden = jobs.length > 0;
+  byId('empty-state').hidden = jobs.length > 0;
   headerEl.hidden = jobs.length === 0;
-  if (summaryEl) {
-    summaryEl.textContent = summary.text;
-  }
+  setParts(byId('jobs-summary-text'), summary.parts);
 
   const pauseBtn = byId('btn-toggle-pause-all');
   if (pauseBtn) {
@@ -683,87 +856,21 @@ export function renderJobsView(state, onRefreshNeeded, handlers = {}) {
     }
   }
 
-  // Index existing card DOM nodes by jobId for in-place patching (preserves progress transitions & clicks).
-  const existingCards = new Map();
-  for (const child of Array.from(listEl.children)) {
-    const jid = child.dataset && child.dataset.jobId;
-    if (jid) existingCards.set(jid, child);
-  }
-  const keepIds = new Set(jobs.map((j) => j.id));
-  if (activeJobMenuEl && !keepIds.has(activeJobMenuEl.dataset.jobId)) {
-    closeJobMoreMenu();
-  }
-  for (const [jid, node] of existingCards.entries()) {
-    if (!keepIds.has(jid)) {
-      node.remove();
-      existingCards.delete(jid);
-    }
-  }
-
-  const firstPending = jobs.find((j) => PENDING_STATUSES.has(j.status));
-  const firstPendingId = firstPending ? firstPending.id : '';
-
-  for (let i = 0; i < jobs.length; i += 1) {
-    const job = jobs[i];
-    let card = existingCards.get(job.id);
-    if (!card || !card._refs) {
-      card = createJobCardSkeleton(job.id);
-      existingCards.set(job.id, card);
-    }
-    const { title, metaTag, pill, bar, detail, actions } = card._refs;
-
-    title.title = job.video_path || job.video_name || '';
-    title.textContent = job.video_name || job.id;
-    metaTag.textContent = formatJobMetaLabel(job);
-    metaTag.title = describeJobOptions(job);
-
-    pill.className = `status-pill ${job.status}`;
-    pill.textContent = STATUS_TEXT[job.status] || job.status;
-
-    const pct = job.status === 'done' ? 100 : Math.max(0, Math.min(100, Number(job.progress || 0)));
-    const isIndeterminate = job.status === 'cancelling' || (job.status === 'running' && pct < 2);
-    const barTone = job.status === 'done' ? 'done' : job.status === 'failed' ? 'failed' : '';
-    bar.className = `progress-bar ${barTone}${isIndeterminate ? ' is-indeterminate' : ''}`.trim();
-    bar.style.width = isIndeterminate ? '100%' : `${pct}%`;
-
-    const isError = job.status === 'failed' || job.status === 'export_failed';
-    detail.classList.toggle('error-text', isError);
-    if (isError) {
-      detail.textContent = job.error || '处理失败';
-    } else if (job.status === 'done') {
-      const cues = job.subtitle_cue_count !== null && job.subtitle_cue_count !== undefined ? ` · 共 ${job.subtitle_cue_count} 条字幕` : '';
-      detail.textContent = `已完成${cues} · 耗时 ${formatDuration(job.duration_s)}`;
-    } else if (job.status === 'cancelling') {
-      detail.textContent = '正在安全停止当前阶段...';
-    } else if (job.status === 'paused') {
-      detail.textContent =
-        pct > 0 ? `已暂停 · ${Math.round(pct)}% · 恢复后自动复用已完成缓存` : '已暂停 · 恢复后自动复用已完成缓存';
-    } else if (job.status === 'running' && pct > 0) {
-      const label = job.stage_label || STATUS_TEXT[job.status] || '';
-      detail.textContent = `${label} · ${Math.round(pct)}%`;
-    } else {
-      detail.textContent = job.stage_label || STATUS_TEXT[job.status] || '';
-    }
-
-    const isFirstPending = job.id === firstPendingId;
-    const srtSrc = isSrtSourceJob(job);
-    const actionKey = `${job.status}:${isFirstPending ? '1' : '0'}:${job.mode || ''}:${job.target_lang || ''}:${job.archive_available ? '1' : '0'}:${job.archive_has_translation ? '1' : '0'}:${srtSrc ? '1' : '0'}`;
-    if (card.dataset.renderedStatus !== actionKey) {
-      populateJobActions(actions, job, onRefreshNeeded, {
-        isFirstPending,
-        onOpenSaveAs: handlers.onOpenSaveAs,
-        onOpenMux: handlers.onOpenMux,
-        onRetranslate: handlers.onRetranslate,
-        onRetryWithCurrent: handlers.onRetryWithCurrent,
-      });
-      card.dataset.renderedStatus = actionKey;
-    }
-
-    const currentAtIdx = listEl.children[i];
-    if (currentAtIdx !== card) {
-      listEl.insertBefore(card, currentAtIdx || null);
-    }
-  }
+  const unfinished = jobs.filter((j) => UNFINISHED_STATUSES.has(j.status));
+  const finished = jobs.slice(unfinished.length);
+  const [current, ...waiting] = unfinished;
+  const firstPending = unfinished.find((j) => PENDING_STATUSES.has(j.status));
+  const patch = (card, job) => patchCard(card, job, job === firstPending, onRefreshNeeded, handlers);
+  patchCards(byId('job-current'), current ? [current] : [], createCurrentJob, patch);
+  patchCards(waitingEl, waiting, createJobRow, patch);
+  patchCards(finishedEl, finished, createJobRow, patch);
+  // The job is gone or got other buttons: its menu would offer what no longer applies.
+  if (activeJobMenuAnchor && !activeJobMenuAnchor.isConnected) closeJobMoreMenu();
+  byId('job-waiting-count').textContent = waiting.length || '';
+  byId('job-finished-count').textContent = finished.length || '';
+  renderBatchBars([...finished].reverse().concat(unfinished));
+  areaEl.classList.toggle('is-empty', jobs.length === 0);
+  areaEl.classList.toggle('no-current', jobs.length > 0 && !current);
 }
 
 function makeBtn(label, cls, onClick) {
@@ -772,6 +879,21 @@ function makeBtn(label, cls, onClick) {
   b.className = `btn btn-sm ${cls}`;
   b.textContent = label;
   b.addEventListener('click', onClick);
+  return b;
+}
+
+const ICONS = {
+  play: '<path d="M7 4.5v15l12-7.5z"/>',
+  folder: '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>',
+  more: '<path stroke-width="3" d="M5 12h.01M12 12h.01M19 12h.01"/>',
+  trash: '<path d="M4 7h16M9 7V4h6v3M6.5 7l1 13h9l1-13"/>',
+};
+
+function makeIconBtn(label, icon, onClick) {
+  const b = makeBtn('', 'btn-icon', onClick);
+  b.innerHTML = `<svg class="icon-sm" viewBox="0 0 24 24" aria-hidden="true">${ICONS[icon]}</svg>`;
+  b.title = label;
+  b.setAttribute('aria-label', label);
   return b;
 }
 

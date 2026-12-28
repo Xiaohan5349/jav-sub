@@ -16,10 +16,16 @@ export function showToast(message, kind = 'info', durationMs = 3400) {
   }, durationMs);
 }
 
+// Whether the log stays at its newest line. A collapsed log has no scroll position to tell this from.
+let logFollows = true;
+
+function scrollLogToEnd(viewport) {
+  viewport.scrollTop = viewport.scrollHeight;
+}
+
 export function appendLogLine(message, level = 'info') {
   const viewport = byId('log-scroll');
   if (!viewport || !message) return;
-  const stickBottom = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 40;
   const line = document.createElement('div');
   const safeLevel = ['info', 'warn', 'stage-error'].includes(level) ? level : 'info';
   line.className = `log-line ${safeLevel}`;
@@ -32,9 +38,7 @@ export function appendLogLine(message, level = 'info') {
   while (viewport.childElementCount > 400) {
     viewport.firstElementChild.remove();
   }
-  if (stickBottom) {
-    viewport.scrollTop = viewport.scrollHeight;
-  }
+  if (logFollows) scrollLogToEnd(viewport);
 }
 
 export function initLogControls() {
@@ -43,6 +47,13 @@ export function initLogControls() {
   const btnToggle = byId('btn-log-toggle');
   const pane = byId('log-pane');
   const viewport = byId('log-scroll');
+
+  if (viewport) {
+    viewport.addEventListener('scroll', () => {
+      if (viewport.clientHeight === 0) return;
+      logFollows = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 40;
+    });
+  }
 
   if (btnToggle && pane) {
     try {
@@ -56,6 +67,7 @@ export function initLogControls() {
     btnToggle.addEventListener('click', () => {
       const collapsed = pane.classList.toggle('is-collapsed');
       btnToggle.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+      if (!collapsed && viewport && logFollows) scrollLogToEnd(viewport);
       try {
         localStorage.setItem('jav_sub.log_collapsed', collapsed ? '1' : '0');
       } catch {
@@ -67,6 +79,7 @@ export function initLogControls() {
   if (btnClear && viewport) {
     btnClear.addEventListener('click', () => {
       viewport.textContent = '';
+      logFollows = true;
     });
   }
   if (btnCopy && viewport) {
@@ -155,6 +168,9 @@ export function createModelCombobox(inputEl, listEl) {
   inputEl.addEventListener('input', () => {
     renderFiltered(inputEl.value);
   });
+  inputEl.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') listEl.hidden = true;
+  });
   inputEl.addEventListener('blur', () => {
     window.setTimeout(() => {
       listEl.hidden = true;
@@ -180,9 +196,12 @@ export function initInputPasteContextMenu() {
     }
   };
   document.addEventListener('click', closeMenu);
+  // Capturing and stopping: the dialog below the menu stays open.
   document.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Escape') closeMenu();
-  });
+    if (ev.key !== 'Escape' || !activeMenu) return;
+    ev.stopImmediatePropagation();
+    closeMenu();
+  }, true);
   document.addEventListener('contextmenu', (ev) => {
     const target = ev.target;
     const isEditableText =
