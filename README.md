@@ -1,5 +1,7 @@
 # jav-sub
 
+> **字幕增强版**　下方下载链接指向上游发布包。要使用本分支的 JAV 和日漫模式、作品词表及语音识别补救功能，请在 Windows 上用 uv 在仓库根目录运行 `uv sync --frozen`，然后双击「启动字幕工具.cmd」。模型准备、模式切换与复核步骤见 [增强版使用说明](FORK.md)。
+
 **为日语视频一键生成日文、中文或双语 SRT 字幕。** 在本机桌面窗口选好视频，自动完成日语识别、时间轴对齐、翻译（本地或 API）与字幕排版导出。
 
 [**⬇ 下载 Windows 发布包**](https://github.com/jaykwok/jav-sub/releases/latest/download/jav-sub-windows-x64.zip) · [版本说明](https://github.com/jaykwok/jav-sub/releases/latest) · [快速开始](#快速开始) · [翻译模式](#选择翻译模式) · [升级与模型更新](#升级与模型更新) · [常见问题](#常见问题)
