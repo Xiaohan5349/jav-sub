@@ -103,6 +103,10 @@ def load_srt_file(path: Path) -> list[dict[str, Any]]:
 
 
 def parse_srt_bytes(raw_bytes: bytes, name: str) -> list[dict[str, Any]]:
+    return parse_srt_text(decode_text(raw_bytes, name))
+
+
+def decode_text(raw_bytes: bytes, name: str) -> str:
     if not raw_bytes.strip():
         raise AppError("INVALID_SRT", f"字幕文件为空：{name}")
 
@@ -131,7 +135,7 @@ def parse_srt_bytes(raw_bytes: bytes, name: str) -> list[dict[str, Any]]:
             "INVALID_SRT",
             f"无法解码字幕文件 {name}，请将其另存为 UTF-8 编码后重试。",
         )
-    return parse_srt_text(text)
+    return text
 
 
 def format_srt_timestamp(seconds: float) -> str:

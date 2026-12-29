@@ -26,6 +26,7 @@ from core.events import (
 )
 from core.gpu import GpuCoordinator
 from core.media import (
+    SUBTITLE_EXTENSIONS,
     compute_media_fingerprint,
     extract_audio_16k_wav,
     get_wav_duration,
@@ -44,6 +45,7 @@ from pipeline.publisher import (
     verify_generation_dir,
 )
 from asr.review import review_ranges, review_text
+from subtitles.documents import load_document
 from subtitles.planner import plan_source_cues
 from subtitles.srt import load_srt_file
 
@@ -121,6 +123,7 @@ class PipelineRunner:
         run_id = str(job["run_id"])
         video_path = Path(job["video_path"])
         target_srt_path = Path(job["output_path"])
+        cue_unit = "段文本" if target_srt_path.suffix.lower() == ".txt" else "条字幕"
         mode = str(job["mode"])
         job_kind = str(job.get("job_kind") or "video")
         source_gen_str = str(job.get("source_generation_dir") or "").strip()
@@ -131,7 +134,7 @@ class PipelineRunner:
 
         def _protected_input_norms() -> set[str]:
             protected = self.store.active_input_srt_norms()
-            if job_kind == "srt" or video_path.suffix.lower() == ".srt":
+            if job_kind == "srt" or video_path.suffix.lower() in SUBTITLE_EXTENSIONS:
                 protected.add(str(video_path.expanduser().resolve()).lower())
             return protected
 
@@ -255,7 +258,7 @@ class PipelineRunner:
                         )
                     shutil.rmtree(job_tmp_dir, ignore_errors=True)
                     elapsed = round(time.perf_counter() - started_t, 2)
-                    _log(f"已从归档产物直接恢复导出 -> {exported_path.name}（共 {cue_count} 条字幕，耗时 {elapsed:.1f}s）")
+                    _log(f"已从归档产物直接恢复导出 -> {exported_path.name}（共 {cue_count} {cue_unit}，耗时 {elapsed:.1f}s）")
                     done_rec = self.store.finish_run(
                         job_id,
                         run_id,
@@ -302,6 +305,8 @@ class PipelineRunner:
                 _log(f"开始重新翻译任务（模式={mode}，后端={snapshot.translation_backend}{model_note}，跳过语音识别）")
                 _report_stage(StageId.PROBING.value, 0, 1)
                 cues, orig_meta = extract_source_cues_from_archive(Path(source_gen_str))
+                if "document" in orig_meta:
+                    publish_meta["document"] = orig_meta["document"]
                 if orig_meta.get("video_duration_s") is not None:
                     publish_meta["video_duration_s"] = orig_meta["video_duration_s"]
                 if isinstance(orig_meta.get("asr_degraded_ranges"), list) and orig_meta["asr_degraded_ranges"]:
@@ -318,14 +323,18 @@ class PipelineRunner:
                 _log(f"已从历史归档读取 {len(cues)} 条原文，准备按提交时的设置重新翻译")
             elif job_kind == "srt":
                 if skip_translation:
-                    raise AppError("INVALID_MODE", "导入日文 SRT 仅支持翻译输出（译文或双语模式）。")
+                    raise AppError("INVALID_MODE", "导入字幕或文本仅支持翻译输出（译文或双语模式）。")
                 if not video_path.is_file():
-                    raise AppError("SRT_NOT_FOUND", f"找不到源字幕文件：{video_path}")
-                _log(f"开始日文 SRT 翻译任务（模式={mode}，后端={snapshot.translation_backend}{model_note}）")
+                    raise AppError("SRT_NOT_FOUND", f"找不到源文件：{video_path}")
+                fmt = video_path.suffix[1:].upper()
+                _log(f"开始日文 {fmt} 翻译任务（模式={mode}，后端={snapshot.translation_backend}{model_note}）")
                 _report_stage(StageId.PROBING.value, 0, 1)
-                cues = load_srt_file(video_path)
-                publish_meta["source_srt"] = video_path.name
-                _log(f"已解析日文 SRT 文件，共 {len(cues)} 条字幕，跳过语音识别直接翻译")
+                if fmt == "SRT":
+                    cues = load_srt_file(video_path)
+                    publish_meta["source_srt"] = video_path.name
+                else:
+                    cues, publish_meta["document"] = load_document(video_path)
+                _log(f"已解析日文 {fmt} 文件，共 {len(cues)} 条，跳过语音识别直接翻译")
             else:
                 if not video_path.is_file():
                     raise AppError("VIDEO_NOT_FOUND", f"找不到源视频文件：{video_path}")
@@ -516,7 +525,7 @@ class PipelineRunner:
 
             shutil.rmtree(job_tmp_dir, ignore_errors=True)
             final_srt = published.exported_srt_path
-            _log(f"任务完成：共导出 {published.cue_count} 条字幕 -> {final_srt.name}（耗时 {elapsed:.1f}s）")
+            _log(f"任务完成：共导出 {published.cue_count} {cue_unit} -> {final_srt.name}（耗时 {elapsed:.1f}s）")
             rec = self.store.finish_run(
                 job_id,
                 run_id,

@@ -21,6 +21,7 @@ from core.paths import (
     write_bytes_atomic,
     write_json_atomic,
 )
+from subtitles.documents import render_document
 from subtitles.srt import build_srt_and_bilingual_records, write_bilingual_sidecar, write_srt_file
 
 GENERATION_MANIFEST_SCHEMA = "output_generation_v2"
@@ -218,7 +219,7 @@ def extract_source_cues_from_archive(gen_dir: Path) -> tuple[list[dict[str, Any]
         if not ja_text:
             continue
         start_s = float(rec.get("start", 0.0))
-        end_s = max(start_s + 0.05, float(rec.get("end", start_s + 0.05)))
+        end_s = float(rec.get("end", start_s + 0.05))
         cues.append(
             {
                 "id": len(cues),
@@ -396,6 +397,7 @@ def render_srt_from_generation(
     target_lang: str | None = None,
     strip_punctuation: bool = False,
     source_lang: str | None = None,
+    output_ext: str = ".srt",
 ) -> tuple[str, int, str, str]:
     """Load a verified archive and render SRT text for `zh` / `bilingual` / `ja_only`.
 
@@ -413,7 +415,7 @@ def render_srt_from_generation(
         if not isinstance(rec, dict):
             continue
         start_s = float(rec.get("start", 0.0))
-        end_s = max(start_s + 0.05, float(rec.get("end", start_s + 0.05)))
+        end_s = float(rec.get("end", start_s + 0.05))
         cues.append(
             {
                 "start": start_s,
@@ -436,6 +438,11 @@ def render_srt_from_generation(
         if source_lang is not None
         else str(meta.get("source_lang") or "").strip()
     )
+    if output_ext != ".srt":
+        layout = meta.get("document")
+        if not layout or layout["ext"] != output_ext:
+            raise AppError("INVALID_OUTPUT_PATH", "归档格式和导出文件的扩展名不匹配。")
+        return render_document(layout, translations, mode, strip_punctuation), len(cues), eff_lang, eff_source_lang
     srt_content, records = build_srt_and_bilingual_records(
         cues,
         None if mode == "ja_only" else translations,
@@ -470,6 +477,7 @@ def reexport_from_generation(
     srt_content, exported_cues, _eff_lang, _eff_src = render_srt_from_generation(
         gen_dir,
         mode=mode,
+        output_ext=target_srt_path.suffix.lower(),
         target_lang=target_lang,
         strip_punctuation=strip_punctuation,
         source_lang=source_lang,
@@ -544,14 +552,27 @@ def publish_job_outputs(
     strip_punctuation: bool = False,
     source_lang: str = "",
 ) -> PublishedOutput:
-    srt_content, records = build_srt_and_bilingual_records(
-        cues,
-        translations,
-        mode=mode,
-        target_lang=target_lang,
-        strip_punctuation=strip_punctuation,
-        source_lang=source_lang,
-    )
+    layout = (metadata or {}).get("document")
+    native = layout is not None and target_srt_path.suffix.lower() != ".srt"
+    if native:
+        if layout["ext"] != target_srt_path.suffix.lower():
+            raise AppError("INVALID_OUTPUT_PATH", "源格式和输出扩展名不匹配。")
+        values = translations if translations is not None else [""] * len(cues)
+        srt_content = render_document(layout, values, mode, strip_punctuation)
+        records = [
+            dict(id=i, start=c["start"], end=c["end"], speaker=c.get("speaker", ""),
+                 ja=c["text"], translation=tr, exported=True)
+            for i, (c, tr) in enumerate(zip(cues, values, strict=True))
+        ]
+    else:
+        srt_content, records = build_srt_and_bilingual_records(
+            cues,
+            translations,
+            mode=mode,
+            target_lang=target_lang,
+            strip_punctuation=strip_punctuation,
+            source_lang=source_lang,
+        )
     exported_cues = sum(1 for r in records if r.get("exported"))
     degraded_meta = (metadata or {}).get("asr_degraded_ranges")
     if exported_cues == 0 and isinstance(degraded_meta, list) and any(
@@ -572,7 +593,7 @@ def publish_job_outputs(
 
     stem = video_path.stem
     default_srt_name = f"{stem}.ja.srt" if mode == "ja_only" else f"{stem}.srt"
-    srt_filename = target_srt_path.name if target_srt_path.name.lower().endswith(".srt") else default_srt_name
+    srt_filename = target_srt_path.name if native or target_srt_path.name.lower().endswith(".srt") else default_srt_name
     bilingual_filename = f"{stem}.bilingual.json"
     log_filename = f"{stem}.run.log"
     has_translation = any(bool(str(r.get("translation") or "").strip()) for r in records)

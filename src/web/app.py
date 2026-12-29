@@ -7,7 +7,7 @@ import base64
 import json
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -52,14 +52,18 @@ from web.security import (
 
 class SubmitJobsBody(BaseModel):
     video_paths: list[str] = Field(..., min_length=1, max_length=500)
+    output_format: Literal["source", "srt"] = "source"
+    output_subfolder: bool = False
     mode: str = "zh"
     output_dir: str = ""
     max_workers: int = Field(default=4, ge=1, le=64)
-    on_exists: str = "overwrite"
+    on_exists: str | None = None
 
 
 class PreflightJobsBody(BaseModel):
     video_paths: list[str] = Field(..., min_length=1, max_length=500)
+    output_format: Literal["source", "srt"] = "source"
+    output_subfolder: bool = False
     mode: str = "zh"
     output_dir: str = ""
 
@@ -242,6 +246,7 @@ def create_app(
             "NO_TRANSLATION_IN_ARCHIVE": 400,
             "EMPTY_ARCHIVE": 400,
             "JOB_NOT_DONE": 409,
+            "VERSION_UNAVAILABLE": 409,
             "CORRUPT_GENERATION": 409,
             "TARGET_EXISTS": 409,
             "SRT_NOT_FOUND": 404,
@@ -608,6 +613,8 @@ def create_app(
                 raise HTTPException(400, f"文件不存在：{raw_p}")
             cleaned_paths.append(p.resolve())
         out_dir = body.output_dir.strip()
+        if out_dir and body.output_subfolder:
+            raise HTTPException(400, "自定义输出目录和源目录下的译文文件夹不可同时指定。")
         if out_dir:
             out_p = Path(out_dir).expanduser()
             if out_p.is_file():
@@ -615,6 +622,8 @@ def create_app(
         return await asyncio.to_thread(
             rt().preflight_jobs,
             cleaned_paths,
+            output_format=body.output_format,
+            output_subfolder=body.output_subfolder,
             mode=body.mode,
             output_dir=out_dir,
         )
@@ -632,6 +641,8 @@ def create_app(
             cleaned_paths.append(p.resolve())
 
         out_dir = body.output_dir.strip()
+        if out_dir and body.output_subfolder:
+            raise HTTPException(400, "自定义输出目录和源目录下的译文文件夹不可同时指定。")
         if out_dir:
             out_p = Path(out_dir).expanduser()
             if out_p.is_file():
@@ -640,6 +651,8 @@ def create_app(
         try:
             res = r.submit_user_paths(
                 cleaned_paths,
+                output_format=body.output_format,
+                output_subfolder=body.output_subfolder,
                 mode=body.mode,
                 output_dir=out_dir,
                 max_workers=body.max_workers,
@@ -661,6 +674,13 @@ def create_app(
         if is_tomb:
             raise HTTPException(status_code=410, detail="该任务已被删除")
         raise HTTPException(status_code=404, detail="找不到该任务")
+
+    @app.get("/api/jobs/{job_id}/comparison")
+    async def get_comparison(job_id: str, other_id: str = "") -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(rt().compare_job, job_id, other_id)
+        except KeyError as exc:
+            raise HTTPException(404, "找不到该任务") from exc
 
     @app.get("/api/jobs/{job_id}/subtitles")
     async def get_job_subtitles(job_id: str, response: Response) -> dict[str, Any]:
@@ -801,7 +821,7 @@ def create_app(
 
     @app.post("/api/pick-output-dir")
     async def api_pick_output_dir() -> dict[str, Any]:
-        selected = await asyncio.to_thread(pick_native_directory, "选择字幕保存目录")
+        selected = await asyncio.to_thread(pick_native_directory, "选择输出目录")
         return {"path": selected}
 
     @app.post("/api/resolve-dropped")

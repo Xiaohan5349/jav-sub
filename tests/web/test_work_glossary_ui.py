@@ -224,7 +224,6 @@ class Page:
         self.wait(f"!window.isOldPage && {_el('conn-dot')}?.classList.contains('connected')")
         if with_notice:
             self.wait_for_notice()
-        self.js(f"{_el('btn-open-translation')}.click()")
 
     def wait_for_notice(self) -> None:
         """An empty workspace lacks components. The sidebar says so once they are checked."""
@@ -240,7 +239,7 @@ class Page:
 
     def wait(self, condition: str) -> None:
         deadline = time.monotonic() + 15.0
-        while not self.js(f"Boolean({condition})"):
+        while not self.js(f"Promise.resolve({condition}).then(Boolean)"):
             assert time.monotonic() < deadline, f"timed out waiting for {condition}; page problems: {self.problems}"
             time.sleep(0.03)
 
@@ -313,6 +312,20 @@ class Page:
             + (f" name.value = {json.dumps(name)}; name.dispatchEvent(new Event('input'));" if name is not None else "")
             + (f" if (box.checked !== {json.dumps(ticked)}) box.click();" if ticked is not None else "")
             + "})()"
+        )
+
+    def wait_for_setting(self, key: str, value: Any) -> None:
+        self.wait(f"(async () => (await (await fetch('/api/settings')).json()).{key} === {json.dumps(value)})()")
+
+    def press(self, key: str, code: int) -> None:
+        for event in ("keyDown", "keyUp"):
+            self.call("Input.dispatchKeyEvent", type=event, key=key, code=key, windowsVirtualKeyCode=code)
+
+    def pages(self) -> list[str]:
+        """Categories of the open settings dialog, the shown one first in brackets."""
+        return self.js(
+            "(all => [`[${all.find(b => b.getAttribute('aria-current') === 'true').textContent}]`, ...all.map(b => b.textContent)])"
+            "([...document.querySelectorAll('.settings-nav button:not([hidden])')])"
         )
 
     def open_works(self) -> None:
@@ -416,12 +429,11 @@ def test_work_is_created_imported_into_and_protected_while_editing(site: Site, p
     assert page.text("work-state") == "有未保存的修改"
     page.save_work()
     [work] = works.list_all()
-    # A new work is picked at once, and the page says that this choice still has to be saved.
-    assert page.value("anime-work") == work["id"] and page.text("work-note").startswith("未保存")
+    # A new work is picked at once, like any other choice in the sidebar.
+    assert page.value("anime-work") == work["id"]
+    page.wait_for_setting("work_id", work["id"])
+    assert page.text("work-note").startswith("新任务使用「葬送的芙莉莲」的 2 条术语")
     page.click("btn-work-close")
-    page.click("btn-save-translation")
-    page.wait(f"{_el('work-note')}.textContent.startsWith('已保存。新任务使用「葬送的芙莉莲」的 2 条术语')")
-    assert site.rt.settings.current().raw("SAKURA_WORK_ID") == work["id"]
 
     page.open_works()
     assert page.js(f"{_el('work-import-file')}.accept") == ".txt"
@@ -560,11 +572,9 @@ def test_the_first_click_works_when_the_component_notice_arrives_meanwhile(
         assert answer.wait(timeout=20.0)
         return check(**kwargs)
 
-    def click(element_id: str, *, close_settings: bool = False) -> tuple[float, float]:
+    def click(element_id: str) -> tuple[float, float]:
         answer.clear()
         page.load()
-        if close_settings:
-            page.click("btn-close-translation")
         x, y = page.find(element_id)
         page.mouse(x, y, "mouseMoved", "mousePressed")
         assert page.js(f"{_el('panel-model-requirements')}.hidden")
@@ -578,9 +588,9 @@ def test_the_first_click_works_when_the_component_notice_arrives_meanwhile(
     page.resize(*size)
     click("drop-zone")
     page.wait(f"!{_el('btn-submit')}.disabled")
-    for opener in ("btn-open-translation", "btn-open-proxy"):
-        click(opener, close_settings=True)
-        assert not page.js(f"{_el('panel-translation')}.hidden"), f"the first click missed {opener}"
+    for opener in ("btn-open-translation", "btn-open-subtitle"):
+        click(opener)
+        assert not page.js(f"{_el('settings-modal')}.hidden"), f"the first click missed {opener}"
     x, y = click("preset-anime")
     assert page.js(f"{_el('preset-anime')}.getAttribute('aria-pressed')") == "true"
     # ACG has other settings than 影视, which does not move the button either.
@@ -596,12 +606,11 @@ def test_the_first_click_works_when_a_notice_that_is_there_changes(page: Page, s
         page.js(f"import('/js/settings.js').then((m) => m.syncModelUpdatePanel({state}))")
 
     page.resize(*size)
-    page.click("btn-close-translation")
     # The notice grows, shrinks, and goes away.
     for before, after in (("null", update), (update, "null"), (update, "gone")):
         page.mouse(size[0] - 5, 5, "mouseMoved")
         change(before)
-        x, y = page.find("btn-open-proxy")
+        x, y = page.find("btn-open-subtitle")
         page.mouse(x, y, "mouseMoved", "mousePressed")
         if after == "gone":
             change("null")
@@ -609,12 +618,12 @@ def test_the_first_click_works_when_a_notice_that_is_there_changes(page: Page, s
         else:
             change(after)
         page.mouse(x, y, "mouseReleased")
-        assert not page.js(f"{_el('panel-translation')}.hidden"), f"the click missed after {before} -> {after}"
-        page.click("btn-close-translation")
+        assert not page.js(f"{_el('settings-modal')}.hidden"), f"the click missed after {before} -> {after}"
+        page.click("btn-settings-close")
 
 
 @pytest.mark.e2e
-def test_the_sidebar_makes_room_for_a_notice_once_the_pointer_has_left(page: Page) -> None:
+def test_a_notice_moves_nothing_under_the_pointer_and_can_be_seen_once_it_has_left(page: Page) -> None:
     def model_update(state: str) -> None:
         page.js(f"import('/js/settings.js').then((m) => m.syncModelUpdatePanel({state}))")
 
@@ -625,7 +634,7 @@ def test_the_sidebar_makes_room_for_a_notice_once_the_pointer_has_left(page: Pag
     page.mouse(900, 5, "mouseMoved")
     model_update("null")
     page.js(f"{_el('panel-model-requirements')}.hidden = true")
-    parts = ("preset-anime", "btn-open-proxy")
+    parts = ("preset-anime", "output-dest")
     page.mouse(*page.find("preset-anime"), "mouseMoved")
     before = [top(part) for part in parts]
     model_update("{show_sidebar_notice: true}")
@@ -633,19 +642,20 @@ def test_the_sidebar_makes_room_for_a_notice_once_the_pointer_has_left(page: Pag
     assert top("panel-model-requirements") > before[1]
 
     page.mouse(900, 5, "mouseMoved")
-    page.wait(f"{_el('panel-model-requirements')}.getBoundingClientRect().top < {_el('btn-open-proxy')}.getBoundingClientRect().top")
     side = "document.querySelector('.sidebar-scroll').getBoundingClientRect()"
-    assert page.js(f"{_el('panel-model-requirements')}.getBoundingClientRect().top + 60 < {side}.bottom")
+    page.wait(f"{_el('panel-model-requirements')}.getBoundingClientRect().top + 60 < {side}.bottom")
 
 
 @pytest.mark.e2e
 def test_escape_closes_only_what_is_on_top_of_the_settings(page: Page) -> None:
     def escape() -> None:
-        for event in ("keyDown", "keyUp"):
-            page.call("Input.dispatchKeyEvent", type=event, key="Escape", code="Escape", windowsVirtualKeyCode=27)
+        page.press("Escape", 27)
 
     page.click("preset-anime")
-    page.open_works()
+    page.click("btn-open-settings")
+    page.click("[data-page=works]")
+    page.click("btn-settings-works")
+    page.wait_for_editor()
     name = page.find("work-name")
     for event in ("mousePressed", "mouseReleased"):
         page.call("Input.dispatchMouseEvent", type=event, x=name[0], y=name[1], button="right", clickCount=1)
@@ -653,34 +663,255 @@ def test_escape_closes_only_what_is_on_top_of_the_settings(page: Page) -> None:
     escape()
     assert page.js(f"!{_el('.ctx-paste-menu')} && !{_el('work-modal')}.hidden")
     escape()
-    assert page.js(f"{_el('work-modal')}.hidden && !{_el('panel-translation')}.hidden")
-    # The list of API models opens below its field.
-    page.enter("translation-backend", "openai", "change")
-    page.js(
-        "import('/js/dom.js').then((dom) => dom.createModelCombobox("
-        f"{_el('api-model')}, {_el('api-model-list')}).setOptions(['test-1', 'test-2']))"
-    )
-    page.click("api-model")
-    page.wait(f"!{_el('api-model-list')}.hidden")
+    assert page.js(f"{_el('work-modal')}.hidden && !{_el('settings-modal')}.hidden")
+    for category, opener, modal in (("models", "btn-settings-models", "update-modal"), ("storage", "btn-settings-storage", "storage-modal")):
+        page.click(f"[data-page={category}]")
+        page.click(opener)
+        page.wait(f"!{_el(modal)}.hidden")
+        escape()
+        assert page.js(f"{_el(modal)}.hidden && !{_el('settings-modal')}.hidden")
     escape()
-    assert page.js(f"{_el('api-model-list')}.hidden && !{_el('panel-translation')}.hidden")
-    page.enter("translation-backend", "llamacpp", "change")
-    page.click("preset-anime")
-    escape()
-    assert page.js(f"{_el('panel-translation')}.hidden && document.activeElement === {_el('btn-open-translation')}")
-    # The mode was changed next to the closed panel, where it can be saved as well.
-    page.click("btn-save-quick")
-    page.wait(f"{_el('btn-save-quick')}.hidden")
-    assert page.text("btn-save-translation") == "保存翻译设置"
+    assert page.js(f"{_el('settings-modal')}.hidden && document.activeElement === {_el('btn-open-settings')}")
 
 
 @pytest.mark.e2e
-def test_the_settings_open_at_the_part_that_was_asked_for(page: Page) -> None:
-    page.click("btn-close-translation")
-    page.click("btn-open-proxy")
-    page.click("btn-close-translation")
-    page.click("btn-open-translation")
-    assert page.js(f"{_el('.settings-body')}.scrollTop") == 0
+@pytest.mark.parametrize("size", [(735, 463), (924, 580), (1164, 741)])
+def test_settings_are_stored_together_or_not_at_all(site: Site, page: Page, size: tuple[int, int]) -> None:
+    current = site.rt.settings.current
+    page.resize(*size)
+    before = {key: current().raw(key) for key in ("SUBTITLE_STRIP_PUNCTUATION", "PROXY_HOST", "TRANSLATION_CUSTOM_GLOSSARY")}
+
+    def edit() -> None:
+        page.click("btn-open-translation")
+        page.enter("api-glossary", "田中-Tanaka")
+        page.click("[data-page=subtitle]")
+        page.click("strip-punctuation")
+        page.click("[data-page=proxy]")
+        page.enter("proxy-host", "127.0.0.1")
+        page.enter("proxy-port", "7890")
+        page.click("proxy-enabled")
+        assert page.text("settings-state") == "有未保存的修改"
+
+    edit()
+    page.press("Escape", 27)  # Easy to press by accident, so it asks.
+    page.click("btn-settings-keep")
+    page.click("btn-settings-close")
+    page.click("btn-settings-discard")
+    assert page.js(f"{_el('settings-modal')}.hidden")
+    assert {key: current().raw(key) for key in before} == before
+    edit()
+    page.click("btn-settings-cancel")
+    page.click("btn-open-subtitle")
+    assert page.pages() == ["[字幕处理]", "翻译引擎", "语音识别", "字幕处理", "网络代理", "模型管理", "存储与缓存"]
+    assert not page.js(f"{_el('strip-punctuation')}.checked || {_el('proxy-enabled')}.checked")
+    assert page.value("api-glossary") == page.value("proxy-host") == ""
+    page.click("btn-settings-cancel")
+
+    # What the server refuses is said in the dialog, and nothing of it is stored.
+    edit()
+    page.enter("proxy-port", "99999999")
+    page.click("btn-settings-save")
+    page.wait(f"!{_el('settings-error')}.hidden")
+    assert {key: current().raw(key) for key in before} == before
+    page.enter("proxy-port", "7890")
+    page.click("btn-settings-save")
+    page.wait(f"{_el('settings-modal')}.hidden")
+    assert (current().strip_punctuation, current().raw("PROXY_HOST"), current().glossary) == (True, "127.0.0.1", "田中-Tanaka")
+    assert page.js(f"document.activeElement === {_el('btn-open-translation')}")
+
+    # Only the last page is left to check: components are the real ones.
+    page.click("btn-open-settings")
+    page.click("[data-page=models]")
+    assert "语音识别模型" in page.text("component-list") and "未就绪" in page.text("component-list")
+    assert [status for status, _ in page.problems] == [400]
+
+
+@pytest.mark.e2e
+def test_a_sidebar_choice_still_being_saved_is_no_edit_in_the_dialog(site: Site, page: Page) -> None:
+    page.js(
+        "(() => { const real = window.fetch; window.fetch = async (url, options) => {"
+        " if (url === '/api/settings' && options?.method === 'POST') await new Promise((r) => setTimeout(r, 300));"
+        " return real(url, options); }; })()"
+    )
+    assert site.rt.settings.current().filter_vocalisations
+    page.enter("api-target-lang", "繁體中文", "change")
+    page.click("preset-anime")  # Turns the filter off, which has to wait for the first save.
+    page.click("btn-open-settings")
+    assert page.text("settings-state") == "队列中的任务保持原设置"
+    page.wait_for_setting("filter_vocalisations", False)
+    page.press("Escape", 27)
+    assert page.js(f"{_el('settings-modal')}.hidden")
+
+    # An edit on top of such a choice is dropped alone.
+    page.enter("api-target-lang", "简体中文", "change")
+    page.click("preset-jav")
+    page.click("btn-open-settings")
+    page.click("[data-page=asr]")
+    page.click("filter-vocalisations")
+    assert page.text("settings-state") == "有未保存的修改"
+    page.click("btn-settings-cancel")
+    page.wait_for_setting("filter_vocalisations", True)
+    assert page.js(f"{_el('filter-vocalisations')}.checked")
+
+
+@pytest.mark.e2e
+def test_every_mode_remembers_its_own_filter_and_model(site: Site, page: Page) -> None:
+    def mode(button: str, *, filtered: bool) -> None:
+        page.click(button)
+        page.wait_for_setting("filter_vocalisations", filtered)
+
+    original = '#mode-segmented [data-mode="ja_only"]'
+    translated = '#mode-segmented [data-mode="bilingual"]'
+    assert site.rt.settings.current().filter_vocalisations
+    page.click(translated)
+    mode("preset-anime", filtered=False)
+    page.click("btn-open-settings")
+    page.click("[data-page=asr]")
+    page.click("filter-vocalisations")
+    page.click("btn-settings-save")
+    page.wait(f"{_el('settings-modal')}.hidden")
+    mode(original, filtered=False)
+    assert page.js(f"{_el('translate-rows')}.hidden && {_el('btn-open-translation')}.hidden")
+    assert page.text("translation-heading") == "语音识别"
+    page.click("btn-open-settings")
+    assert page.pages() == ["[语音识别]", "语音识别", "字幕处理", "网络代理", "模型管理", "存储与缓存"]
+    page.click("btn-settings-cancel")
+    mode(translated, filtered=True)
+    mode("preset-api", filtered=False)
+    assert site.rt.settings.current().translation_backend == "openai"
+    mode("preset-jav", filtered=True)
+
+    # Kept over a restart of the window, also the one switched in the sidebar.
+    mode(original, filtered=False)
+    page.click("original-filter")
+    page.wait_for_setting("filter_vocalisations", True)
+    page.load(with_notice=True)
+    assert page.js(f"{_el('r-mode')}.value === 'ja_only' && {_el('original-filter')}.checked")
+    page.click(translated)
+    mode("preset-api", filtered=False)
+    mode("preset-anime", filtered=True)
+
+    # English is not for Sakura, and comes back with the other modes.
+    page.click("preset-jav")
+    page.enter("api-target-lang", "English", "change")
+    page.click("preset-anime")
+    page.wait_for_setting("target_lang", "简体中文")
+    page.click("preset-jav")
+    page.wait_for_setting("target_lang", "English")
+    assert page.problems == []
+
+
+@pytest.mark.e2e
+def test_the_chosen_files_decide_what_can_be_set(page: Page, monkeypatch: pytest.MonkeyPatch) -> None:
+    picks: list[str] = []
+    monkeypatch.setattr("web.app.pick_native_videos", lambda: picks)
+    # The server side of the new formats is tested elsewhere. Here it only matters what the page asks for.
+    page.js(
+        "(() => { const real = window.fetch; window.sent = []; window.fetch = (url, options) => {"
+        " if (!/^\\/api\\/jobs(\\/preflight)?$/.test(url) || options.method !== 'POST') return real(url, options);"
+        " window.sent.push([url, JSON.parse(options.body)]);"
+        " return Promise.resolve(new Response(JSON.stringify({ existing_count: 0, ids: [] }))); }; })()"
+    )
+    zh, bilingual, original = (f'#mode-segmented [data-mode="{mode}"]' for mode in ("zh", "bilingual", "ja_only"))
+
+    def choose(*names: str) -> None:
+        picks[:] = [f"D:\\x\\{name}" for name in names]
+        if page.js(f"!{_el('btn-clear-pending')}.hidden"):
+            page.click("btn-clear-pending")
+        page.click("drop-zone")
+        page.wait(f"document.querySelectorAll('.pending-item').length === {len(names)}")
+
+    def submit() -> dict[str, Any]:
+        page.js("window.sent = []")
+        page.click("btn-submit")
+        page.wait("window.sent.length === 2 && !document.querySelector('.pending-item')")
+        (check, first), (create, second) = page.js("window.sent")
+        assert (check, create) == ("/api/jobs/preflight", "/api/jobs")
+        del second["max_workers"], second["on_exists"]
+        assert first == second, "the check has to ask for what is submitted"
+        del first["video_paths"]
+        return first
+
+    def formats() -> list[str] | str:
+        return page.js(
+            f"(s => s.hidden ? {_el('output-format-info')}.textContent : [...s.options].map(o => o.textContent))({_el('output-format')})"
+        )
+
+    page.click(bilingual)
+    page.click(original)
+    choose("a.mkv")
+    assert page.value("r-mode") == "ja_only" and formats() == "SRT 字幕"
+    assert submit() == {"mode": "ja_only", "output_dir": "", "output_subfolder": False}
+
+    # A file that is Japanese text already has no use for 仅原文. The last translated choice comes back, also in a mixture.
+    for names in (["a.srt"], ["a.mkv", "b.txt"]):
+        page.click(original)
+        choose(*names)
+        assert page.value("r-mode") == "bilingual"
+        assert page.js(f"{_el(original)}.disabled && !{_el('mode-note')}.hidden")
+        page.click("btn-clear-pending")
+        assert page.js(f"!{_el(original)}.disabled && {_el('mode-note')}.hidden")
+
+    page.click(zh)
+    choose("a.ass")
+    assert formats() == ["ASS（原格式）", "SRT"] and page.value("output-format") == "source"
+    page.click("btn-open-subtitle")
+    assert "语音识别" not in page.pages() and page.pages()[0] == "[字幕处理]"
+    page.click("btn-settings-cancel")
+    page.enter("output-dest", "subfolder", "change")
+    assert submit() == {"mode": "zh", "output_dir": "", "output_subfolder": True, "output_format": "source"}
+    choose("a.vtt", "b.ssa", "c.mp4")
+    assert formats() == ["按文件类型分别导出", "字幕都导出为 SRT"]
+    page.enter("output-format", "srt", "change")
+    page.enter("output-dest", "custom", "change")
+    page.click("btn-submit")  # Without a folder it says so instead of using another one.
+    page.wait("document.querySelector('.toast-item.error')")
+    assert page.js(f"document.activeElement === {_el('f-output-dir')} && !window.sent.some(([, b]) => b.video_paths.length === 3)")
+    page.enter("f-output-dir", "D:\\out", "change")
+    assert submit() == {"mode": "zh", "output_dir": "D:\\out", "output_subfolder": False, "output_format": "srt"}
+
+    # Plain text has neither subtitle settings nor a choice of formats. The next files start with their own format.
+    choose("a.txt")
+    assert formats() == "TXT 纯文本" and page.js(f"{_el('btn-open-subtitle')}.hidden")
+    page.click("btn-open-settings")
+    assert page.pages() == ["[翻译引擎]", "翻译引擎", "网络代理", "模型管理", "存储与缓存"]
+    page.click("btn-settings-cancel")
+    assert "output_format" not in submit()
+    choose("a.ass")
+    assert page.value("output-format") == "source"
+    page.click("btn-clear-pending")
+
+    # The keyboard opens the file dialog too.
+    page.js(f"{_el('drop-zone')}.focus()")
+    page.call("Input.dispatchKeyEvent", type="keyDown", key="Enter", code="Enter", windowsVirtualKeyCode=13, text="\r")
+    page.wait("document.querySelectorAll('.pending-item').length === 1")
+    page.load()
+    assert page.value("output-dest") == "custom" and page.value("f-output-dir") == "D:\\out"
+    assert page.problems == []
+
+
+@pytest.mark.e2e
+def test_exporting_again_offers_the_format_of_the_job(page: Page) -> None:
+    base = {"mode": "zh", "status": "done", "target_lang": "简体中文", "archive_available": True, "archive_has_translation": True}
+    jobs = [
+        {**base, "id": "v", "job_kind": "video", "video_path": "a.mkv", "output_path": "a.srt"},
+        {**base, "id": "a", "job_kind": "srt", "video_path": "b.ass", "output_path": "b.zh.ass", "output_dir": "D:\\x"},
+        {**base, "id": "t", "job_kind": "srt", "video_path": "c.txt", "output_path": "c.zh.txt", "subtitle_cue_count": 3},
+    ]
+    page.resize(1164, 741)
+    page.js(
+        "import('/js/jobs.js').then((m) => { const state = m.createJobsState();"
+        f" m.applyJobsSnapshot(state, {json.dumps(jobs)}, 1, 1); m.renderJobsView(state, () => {{}}, {{}}); }})"
+    )
+    menus = {}
+    for job in "vat":
+        page.open_job_menu(f"[data-job-id={job}] .job-more-btn")
+        menus[job] = page.js("[...document.querySelectorAll('.job-more-item-meta')].map(e => e.textContent)")
+        page.press("Escape", 27)
+    assert menus == {"v": [".srt", ".srt", ".ja.srt", ".mkv"], "a": [".ass", ".ass", ".ja.ass"], "t": [".txt", ".txt", ".ja.txt"]}
+    play = "[...document.querySelectorAll('[aria-label=播放]')].map(b => b.closest('.job-card').dataset.jobId)"
+    assert page.js(play) == ["v"]
+    assert page.js(f"{_el('[data-job-id=t] .job-line')}.innerText").count("3 段文本") == 1
 
 
 @pytest.mark.e2e
@@ -689,7 +920,6 @@ def test_the_settings_open_at_the_part_that_was_asked_for(page: Page) -> None:
 def test_every_job_can_be_read_and_used(page: Page, size: tuple[int, int], log_open: bool) -> None:
     """With everything above the lists that takes room: a current job and the message about a stuck GPU process."""
     page.resize(*size)
-    page.click("btn-close-translation")
     if not log_open:
         page.click("btn-log-toggle")
     job = {"mode": "zh", "target_lang": "简体中文", "revision": 1, "options": {"profile": "jav", "model": "m.gguf"}}
@@ -744,7 +974,6 @@ def test_every_job_can_be_read_and_used(page: Page, size: tuple[int, int], log_o
 
 @pytest.mark.e2e
 def test_the_log_keeps_following_while_it_is_collapsed(page: Page) -> None:
-    page.click("btn-close-translation")
     page.js("import('/js/dom.js').then((dom) => { window.log = (n) => { while (n--) dom.appendLogLine(`第 ${n} 行`); }; })")
     left = "(e => e.scrollHeight - e.scrollTop - e.clientHeight)(document.getElementById('log-scroll'))"
     for lines in (0, 60):  # Collapsed while empty, and while full.
@@ -788,10 +1017,9 @@ def test_queued_cards_keep_their_mode_and_work_when_the_page_switches(
         page.wait(f"[...document.querySelectorAll('.job-title')].some(t => t.textContent === '{title}')")
 
     page.click("preset-anime")
-    page.click("btn-save-translation")
     page.wait(f"{_el('anime-work')}.options.length === 2")
     page.enter("anime-work", work["id"], "change")
-    submit("第1话.srt")  # Unsaved choices are saved by starting the job.
+    submit("第1话.srt")  # Starting the job waits until the choices are saved.
     page.click("preset-jav")
     submit("SSIS-588.srt")
     page.load(with_notice=True)
@@ -812,7 +1040,6 @@ def test_queued_cards_keep_their_mode_and_work_when_the_page_switches(
     assert "本地影视" in page.cards()["第2话.srt"][0]
     page.click("preset-anime")
     site.reply = lambda _prompt: "译文。"
-    page.click("btn-close-translation")
     page.open_job_menu(".job-retry-more")
     page.click("[data-menu-action=retry-current]")
     page.wait("document.querySelectorAll('.status-pill.done').length === 3")
@@ -822,7 +1049,7 @@ def test_queued_cards_keep_their_mode_and_work_when_the_page_switches(
 
 @pytest.mark.e2e
 def test_jav_candidates_are_appended_after_the_users_own_terms(site: Site, page: Page) -> None:
-    page.click("btn-toggle-style-tune")
+    page.click("btn-open-translation")
     page.enter("api-glossary", "SNS->社群")
     page.click("btn-jav-candidates")
     rows = page.review_rows()
@@ -836,9 +1063,136 @@ def test_jav_candidates_are_appended_after_the_users_own_terms(site: Site, page:
     page.click("btn-review-confirm")
     page.wait(f"{_el('api-glossary')}.value === 'SNS->社群\\nすごい匂い->味道好重'")
     assert site.rt.settings.current().raw("TRANSLATION_CUSTOM_GLOSSARY") == ""
-    page.click("btn-save-translation")
-    page.wait(f"{_el('btn-save-translation')}.textContent === '保存翻译设置'")
+    page.click("btn-settings-save")
+    page.wait(f"{_el('settings-modal')}.hidden")
     assert site.rt.settings.current().raw("TRANSLATION_CUSTOM_GLOSSARY").startswith("SNS")
     page.click("preset-anime")
     assert page.js(f"{_el('translation-style-field')}.hidden && {_el('btn-jav-candidates')}.hidden")
     assert page.problems == []
+
+
+COMPARED = [
+    {"ja": f"原文{i}", "a": f"第{i}句相同", "b": f"第{i}句相同", "start": i * 2.0, "end": i * 2 + 1.5, "line": None, "speaker": None}
+    for i in range(250)
+]
+COMPARED[20] |= {"a": "菲伦还在睡。", "b": "菲伦仍在睡。", "speaker": "S01"}
+COMPARED[120] |= {"a": "<img src=x onerror=window.hacked=1>", "b": ""}
+VERSIONS = [
+    {"id": "now", "model": "sakura-14b.gguf", "profile": "anime", "style": "", "created_at": 1766900000, "target_lang": "简体中文", "output_name": "第1话.zh.2.srt"},
+    {"id": "b1", "model": "<b>api</b>", "profile": "api", "style": "像广播剧", "created_at": 1766800000, "target_lang": "简体中文", "output_name": "第1话.zh.srt"},
+    {"id": "b2", "model": "", "profile": "", "style": None, "created_at": 1766700000, "target_lang": "简体中文", "output_name": ""},
+]
+
+
+def _open_comparison(site: Site, page: Page, answers: dict[str, Any]) -> str:
+    """Through the job menu. `answers` maps other_id to [milliseconds, status, body]; the route itself is replaced."""
+    site.rt.settings.save(ANIME)
+    job_id = site.finished_episode()
+    page.js(
+        f"(() => {{ window.answers = {json.dumps(answers)}; window.asked = []; const real = window.fetch;"
+        " window.fetch = async (url, options) => { const at = new URL(url, location.href);"
+        " if (!at.pathname.endsWith('/comparison')) return real(url, options);"
+        " window.asked.push(at.pathname.split('/')[3] + at.search);"
+        " const [wait, status, body] = window.answers[at.searchParams.get('other_id') || ''];"
+        " await new Promise((done) => setTimeout(done, wait)); return new Response(JSON.stringify(body), { status }); }; })()"
+    )
+    page.open_job_menu(f"[data-job-id='{job_id}'] .job-more-btn")
+    page.click("[data-menu-action=compare]")
+    return job_id
+
+
+def _compared(other_id: str, rows: list[dict[str, Any]], versions: list[dict[str, Any]] = VERSIONS) -> dict[str, Any]:
+    return {"versions": versions, "other_id": other_id, "rows": rows}
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize("theme", ["light", "dark"])
+@pytest.mark.parametrize("size", [(420, 700), (735, 463), (924, 580), (1164, 741)])
+def test_two_translations_are_compared_line_by_line(site: Site, page: Page, size: tuple[int, int], theme: str) -> None:
+    page.js(f"document.documentElement.dataset.theme = '{theme}'")
+    job_id = _open_comparison(site, page, {"": [0, 200, _compared("b1", COMPARED)]})
+    page.resize(*size)
+    page.wait(f"!{_el('compare-scroll')}.hidden")
+    assert page.js("window.asked") == [job_id]
+    assert page.js("document.querySelector('.app-shell').inert")
+    listed = "[...document.querySelectorAll('#compare-rows [data-row]')].map(r => Number(r.dataset.row))"
+    marks = "[...document.querySelectorAll('#compare-rows mark')].map(m => m.textContent)"
+
+    # Text from files and models is never markup.
+    assert "sakura-14b.gguf" in page.text("compare-a") and "Sakura 自带" in page.text("compare-a")
+    assert "<b>api</b>" in page.text("compare-b") and "风格：自定义" in page.text("compare-b")
+    assert page.js(f"{_el('compare-b')}.querySelector('details').open") is False
+    assert page.text("compare-count") == "共 250 行，2 行不同"
+    assert page.js(listed) == list(range(100))
+    assert page.js(marks) == ["还", "仍"]
+    assert page.js("document.querySelector('[data-row=\"20\"] .compare-place').innerText").split() == ["00:00:40.000", "00:00:41.500", "S01"]
+    page.click("btn-compare-next")
+    assert page.js(listed)[0] == 100 and page.js("window.hacked === undefined && !document.querySelector('#compare-modal img')")
+    assert page.js("document.querySelector('[data-row=\"120\"] [data-label=B]').textContent") == "（无译文）"
+    page.enter("compare-page", "99", "change")
+    assert (page.value("compare-page"), page.js(listed)[-1]) == ("3", 249)
+
+    # The reader stays at the same line when equal lines are hidden and shown again.
+    page.enter("compare-page", "2", "change")
+    page.click("compare-only-diff")
+    assert page.js(listed) == [20, 120]
+    page.click("#compare-rows .compare-gap:nth-child(3) button")
+    assert page.js(listed) == [20, 21, 22, 23, 117, 118, 119, 120]
+    assert page.js("document.activeElement.id") == "compare-scroll"
+    page.click("compare-only-diff")
+    assert page.js(listed)[0] in (0, 100)
+
+    # Nothing is cut off or pushed out of the window.
+    assert page.js(
+        "(() => { const dialog = document.querySelector('.modal-dialog-compare'), box = dialog.getBoundingClientRect();"
+        " const fits = [...document.querySelectorAll('#compare-modal *')].every(e => e.closest('svg, option') || !e.checkVisibility()"
+        " || (e.getBoundingClientRect().left >= box.left && e.getBoundingClientRect().right <= box.right));"
+        " return fits && dialog.scrollHeight <= dialog.clientHeight && box.left >= 0 && box.top >= 0 && box.right <= innerWidth && box.bottom <= innerHeight; })()"
+    )
+    page.press("Escape", 27)
+    assert page.js(f"{_el('compare-modal')}.hidden && !document.querySelector('.app-shell').inert")
+    assert page.js("document.activeElement.className").count("job-more-btn") == 1
+    assert page.problems == []
+
+
+@pytest.mark.e2e
+def test_only_the_version_chosen_last_is_shown_and_a_failure_can_be_retried(site: Site, page: Page) -> None:
+    line = {**COMPARED[0], "start": None, "end": None, "line": 7}
+    _open_comparison(
+        site,
+        page,
+        {
+            "": [0, 200, _compared("b1", [line])],
+            "b1": [400, 200, _compared("b1", [{**line, "b": "太迟"}])],
+            "b2": [0, 409, {"detail": "归档已清理"}],
+        },
+    )
+    page.wait(f"!{_el('compare-scroll')}.hidden")
+    assert page.js("document.querySelector('.compare-place').innerText") == "第 7 行"
+    page.click("compare-only-diff")
+    assert "完全相同" in page.text("compare-status")
+
+    page.enter("compare-other", "b1", "change")
+    page.enter("compare-other", "b2", "change")
+    page.wait(f"!{_el('compare-error')}.hidden")
+    page.js("new Promise((done) => setTimeout(done, 500))")
+    assert page.text("compare-error-text") == "读取译文失败：归档已清理"
+    assert page.js(f"{_el('compare-scroll')}.hidden") and page.value("compare-other") == "b2"
+    assert "风格：未记录" in page.text("compare-b") and "模型未记录" in page.text("compare-b")
+
+    page.js(f"window.answers.b2 = [0, 200, {json.dumps(_compared('b2', [{**line, 'b': '第0句不同'}]))}]")
+    page.click("btn-compare-retry")
+    page.wait(f"!{_el('compare-scroll')}.hidden")
+    assert page.js(f"{_el('compare-error')}.hidden")
+    assert page.js("[...document.querySelectorAll('#compare-rows mark')].map(m => m.textContent)") == ["相", "不"]
+    assert page.js("window.asked.map(a => a.split('?')[1] || '')") == ["", "other_id=b1", "other_id=b2", "other_id=b2"]
+
+
+@pytest.mark.e2e
+def test_a_job_without_another_translation_says_how_to_get_one(site: Site, page: Page) -> None:
+    _open_comparison(site, page, {"": [0, 200, _compared("", [], VERSIONS[:1])]})
+    page.wait(f"{_el('compare-status')}.textContent.includes('重新翻译')")
+    assert "另存为新文件" in page.text("compare-status")
+    assert page.js(f"{_el('compare-card-b')}.hidden && {_el('compare-scroll')}.hidden && {_el('compare-footer')}.hidden")
+    page.click("btn-compare-close")
+    assert page.js(f"{_el('compare-modal')}.hidden")

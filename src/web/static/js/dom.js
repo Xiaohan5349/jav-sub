@@ -155,6 +155,7 @@ export function createModelCombobox(inputEl, listEl) {
         ev.preventDefault();
         inputEl.value = modelId;
         inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+        inputEl.dispatchEvent(new Event('change', { bubbles: true }));
         listEl.hidden = true;
       });
       listEl.appendChild(li);

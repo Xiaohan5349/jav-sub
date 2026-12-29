@@ -1,4 +1,4 @@
-// Node verification of settings.js formatting, dynamic mode labels, and UI contract.
+// Node verification of settings.js formatting, what the chosen files allow, and UI contract.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -7,7 +7,6 @@ const targetPath = process.argv[2] || path.join(__dirname, '../../../src/web/sta
 const source = fs.readFileSync(targetPath, 'utf8');
 
 assert.ok(source.includes('export function formatGlossaryForTextarea'), 'missing formatGlossaryForTextarea');
-assert.ok(source.includes('export function syncSubtitleModeLabels'), 'missing syncSubtitleModeLabels');
 assert.ok(source.includes('/api/proxy/test'), 'missing proxy test endpoint');
 assert.ok(source.includes('/api/settings'), 'missing settings save endpoint');
 assert.ok(!source.includes('config/config.json'), 'toast should not leak internal config path');
@@ -17,19 +16,7 @@ assert.ok(!source.includes('alert('), 'settings.js must not call blocking alert(
 (async () => {
   const { pathToFileURL } = require('node:url');
   global.document = {
-    getElementById: (id) => {
-      if (id === 'r-mode') {
-        const opts = {
-          zh: { textContent: '简体中文' },
-          bilingual: { textContent: '双语' },
-        };
-        return {
-          querySelector: (sel) => (sel.includes('"zh"') ? opts.zh : opts.bilingual),
-          _opts: opts,
-        };
-      }
-      return null;
-    },
+    getElementById: () => null,
     addEventListener: () => {},
   };
   const mod = await import(pathToFileURL(path.resolve(targetPath)).href);
@@ -48,6 +35,25 @@ assert.ok(!source.includes('alert('), 'settings.js must not call blocking alert(
   assert.equal(mod.isChineseTargetLang('简体中文'), true);
   assert.equal(mod.isChineseTargetLang('繁體中文'), true);
   assert.equal(mod.isChineseTargetLang('English'), false);
+
+  // What the waiting files allow: no recognition settings without a video, no subtitle settings for plain text.
+  const none = mod.describeSources([]);
+  assert.deepEqual(none, { hasVideo: true, hasText: false, hasSubtitles: true, formats: ['srt'], convertible: false });
+  assert.deepEqual(mod.describeSources(['a.MKV']), none);
+  assert.deepEqual(mod.describeSources(['a.txt']), {
+    hasVideo: false, hasText: true, hasSubtitles: false, formats: ['txt'], convertible: false,
+  });
+  assert.deepEqual(mod.describeSources(['a.ja.srt']), {
+    hasVideo: false, hasText: true, hasSubtitles: true, formats: ['srt'], convertible: false,
+  });
+  for (const ext of ['ass', 'ssa', 'vtt']) {
+    assert.deepEqual(mod.describeSources([`a.${ext}`, `b.${ext.toUpperCase()}`]), {
+      hasVideo: false, hasText: true, hasSubtitles: true, formats: [ext], convertible: true,
+    });
+  }
+  assert.deepEqual(mod.describeSources(['a.mp4', 'b.srt', 'c.ass', 'd.txt']), {
+    hasVideo: true, hasText: true, hasSubtitles: true, formats: ['srt', 'ass', 'txt'], convertible: true,
+  });
   console.log('ok - settings.js contract verified');
 })().catch((err) => {
   console.error(err);

@@ -2572,7 +2572,7 @@ def test_cli_and_pipeline_audit_fixes(
     prep_summary = json.loads(capsys.readouterr().out.splitlines()[-1])
     assert prep_summary["ok"] is True and prep_summary["backend"] == "openai"
 
-    # P1-6: Job exported to custom `--output` keeps its custom output path on default `jobs reexport`
+    # Jobs exported to a custom path keep the chosen name with explicit overwrite.
     #       and does NOT clobber unrelated `sample-a.srt` next to the video!
     custom_dir = tmp_path / "custom_dest"
     custom_dir.mkdir()
@@ -2619,7 +2619,7 @@ def test_cli_and_pipeline_audit_fixes(
     finally:
         store.close()
 
-    assert run_cli(["jobs", "reexport", custom_jid, "--strip-punctuation", "--json"], paths=ws) == 0
+    assert run_cli(["jobs", "reexport", custom_jid, "--strip-punctuation", "--on-exists", "overwrite", "--json"], paths=ws) == 0
     rex = json.loads(capsys.readouterr().out)
     assert rex["ok"] is True and Path(rex["output_path"]) == custom_srt.resolve()
     assert "准备好了吗" in custom_srt.read_text(encoding="utf-8") and "？" not in custom_srt.read_text(encoding="utf-8")
@@ -2647,7 +2647,7 @@ def test_cli_and_pipeline_audit_fixes(
     assert secret_val not in rt_dry_raw
     rt_dry = json.loads(rt_dry_raw)
     assert rt_dry["ok"] is True and rt_dry["backend"] == "openai"
-    assert Path(rt_dry["output_path"]) == custom_srt.resolve()
+    assert Path(rt_dry["output_path"]) == custom_dir / "my-special.1.srt"
 
     # P1-5: CLI `storage clean` holds `exclusive_maintenance` lock for the whole duration of `clean_storage`.
     stale = ws.chunks_tmp_dir / "cleanme.tmp"
@@ -2753,12 +2753,12 @@ def test_cli_and_pipeline_audit_fixes(
     unrelated_in_custom.write_text("1\n00:00:00,500 --> 00:00:01,500\n同目录无关字幕\n", encoding="utf-8")
     assert run_cli(["jobs", "reexport", custom_jid, "--mode", "bilingual", "--json"], paths=ws) == 0
     rex_bi = json.loads(capsys.readouterr().out)
-    assert rex_bi["ok"] is True and Path(rex_bi["output_path"]) == custom_srt.resolve()
+    assert rex_bi["ok"] is True and Path(rex_bi["output_path"]) == custom_dir / "my-special.1.srt"
     assert "同目录无关字幕" in unrelated_in_custom.read_text(encoding="utf-8")
 
     assert run_cli(["jobs", "retranslate", custom_jid, "--mode", "bilingual", "--dry-run", "--json"], paths=ws) == 0
     rt_bi = json.loads(capsys.readouterr().out)
-    assert rt_bi["ok"] is True and Path(rt_bi["output_path"]) == custom_srt.resolve()
+    assert rt_bi["ok"] is True and Path(rt_bi["output_path"]) == custom_dir / "my-special.2.srt"
 
     # R2-4: Exporting into `outputs/` (formal archive dir) is blocked by CLI & publisher, preserving SHA-256 manifest.
     archive_srt = pub.generation_dir / custom_srt.name

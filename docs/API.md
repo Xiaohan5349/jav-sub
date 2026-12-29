@@ -57,12 +57,12 @@
 5. `jobs subtitles <job_id> --json`：读取已完成任务经 SHA-256 校验的结构化双语字幕（与 `GET /api/jobs/{job_id}/subtitles` 返回完全一致的 `schema_version: 1` 格式）。
 6. `jobs reexport` / `jobs mux` / `jobs retranslate`：基于内部归档零显卡重新排版导出 SRT、无损封装 MKV 软字幕，或跳过识别按新参数重译。
 
-### `run`：批处理视频、目录与 SRT
+### `run`：批处理视频、目录、字幕与文本
 
 ```powershell
 # 生成字幕（支持单个/多个视频、目录自动展开或已有 .srt）
 # --mode: zh | bilingual | ja_only（默认 zh）
-# --on-exists: overwrite | skip | rename（默认 overwrite）
+# --on-exists: overwrite | skip | rename（已有文件默认自动编号另存）
 .\jav-sub-cli.cmd run sample-a.mp4 --mode bilingual --on-exists skip --json
 
 # 递归扫描目录中全部视频，预演执行计划后再正式运行
@@ -87,8 +87,8 @@
 
 | 参数 | 作用 |
 | --- | --- |
-| `--recursive` / `-r` | 输入路径为目录时递归扫描子目录中的视频文件（自动忽略 `.srt`） |
-| `--output <路径>` | 单文件模式下的精确目标 `.srt` 路径（必须以 `.srt` 结尾，不可与 `--output-dir` 同用，禁止覆盖源文件或写入 `outputs/` 内部归档目录） |
+| `--recursive` / `-r` | 输入路径为目录时递归扫描子目录中的视频文件（CLI 的目录扫描只收集视频，字幕和 TXT 请直接传文件路径） |
+| `--output <路径>` | 单文件模式下的精确目标路径（支持源字幕或文本后缀，除 TXT 外也可指定 `.srt`，不可与 `--output-dir` 同用，禁止覆盖源文件或写入 `outputs/` 内部归档目录） |
 | `--output-dir <目录>` | 批量输出目录（默认保存到源文件同目录，禁止指向 `outputs/` 内部归档目录） |
 | `--dry-run` | 仅输出展开后的输入、目标路径、冲突检查与脱敏后的生效参数，不执行推理 |
 | `--backend llamacpp\|openai` | 覆盖翻译后端 |
@@ -132,14 +132,14 @@
 # 读取已完成任务经 SHA-256 校验的结构化双语字幕（schema_version: 1）
 .\jav-sub-cli.cmd jobs subtitles <job_id> --json
 
-# 基于内部归档重新排版并导出 SRT（无需 GPU；未传 --on-exists 时，沿用原路径覆盖，新路径自动编号另存）
+# 基于内部归档重新排版并导出 SRT（无需 GPU，默认自动编号另存）
 .\jav-sub-cli.cmd jobs reexport <job_id> --mode bilingual --strip-punctuation --output D:\subs\sample-a.bi.srt --json
 
 # 基于内部归档无损封装 MKV 软字幕（音视频零重编码，不覆盖原视频；支持 zh / bilingual / ja_only / dual 译文+原文双轨）
 .\jav-sub-cli.cmd jobs mux <job_id> --mode dual --json
 .\jav-sub-cli.cmd jobs mux <job_id> --mode zh --output-dir D:\mkv --dry-run --json
 
-# 跳过语音识别，按新参数重新翻译已有归档（自动继承归档源语言，未传 --on-exists 时新路径自动编号另存）
+# 跳过语音识别，按新参数重新翻译已有归档（自动继承归档源语言，未传 --on-exists 时自动编号另存）
 .\jav-sub-cli.cmd jobs retranslate <job_id> --mode zh --target-lang English --json
 ```
 
@@ -188,11 +188,12 @@
 | `GET /api/settings` | 读取当前翻译、词表与代理设置（API Key 仅返回脱敏预览） |
 | `POST /api/settings` | 更新界面可写设置（未知字段返回 `422`，非法值返回 `400`） |
 | `POST /api/jobs/preflight` | 预检目标路径是否与已有字幕、本批次或队列冲突 |
-| `POST /api/jobs` | 提交视频或 `.srt` 任务（支持 `on_exists=overwrite\|skip\|rename`，冲突返回 `409`） |
+| `POST /api/jobs` | 提交视频、字幕或 TXT 任务（支持 `on_exists=overwrite\|skip\|rename`，冲突返回 `409`） |
 | `GET /api/jobs` | 获取任务列表、全局暂停状态、`epoch` 与 `revision` |
 | `GET /api/jobs/{job_id}` | 查询单个任务详情（已删除返回 `410`，不存在返回 `404`） |
 | `GET /api/jobs/{job_id}/subtitles` | 读取已完成任务经 SHA-256 校验的结构化双语字幕（详见下文） |
-| `POST /api/jobs/{job_id}/reexport` | 基于内部归档以指定 `mode` / `output_dir` 重新导出 SRT |
+| `GET /api/jobs/{job_id}/comparison` | 读取当前译文及同源版本，可用 `other_id` 指定 B 版本 |
+| `POST /api/jobs/{job_id}/reexport` | 基于内部归档以指定 `mode` / `output_dir` 按任务格式重新导出 |
 | `POST /api/jobs/{job_id}/mux` | 基于内部归档启动单槽后台 MKV 软字幕封装（音视频零重编码，支持 `zh` / `bilingual` / `ja_only` / `dual`） |
 | `GET /api/mux/status` / `POST /api/mux/cancel` | 查询当前 MKV 封装进度状态或取消进行中的封装 |
 | `POST /api/jobs/{job_id}/retranslate` | 基于内部归档跳过识别，按当前翻译设置新建重译任务 |
@@ -219,6 +220,17 @@
 }
 ```
 
+预检和提交使用相同的输出参数。可选的 `output_format` 默认为 `source`，保留 ASS、SSA、VTT 原格式。设为 `srt` 时这三种字幕转为 SRT，视频仍导出 SRT，TXT 始终导出 TXT。`output_subfolder: true` 让每个输入保存到各自源目录下的「译文」子目录，不可同时传非空 `output_dir`。字幕与文本输入仅允许 `zh`、`bilingual`。TXT 归档使用行序作为内部位置，不能当作音视频秒数。
+
+提交时省略 `on_exists` 会对磁盘上已有文件自动编号。队列仍检查重复任务和批内路径冲突。显式传 `rename` 可为冲突路径分配新编号。只有显式传 `overwrite` 才允许覆盖已有输出。网页的重新翻译和重新导出始终自动编号。CLI 的 `run`、`jobs retranslate`、`jobs reexport` 同样默认保留已有文件，若脚本需要原地替换，请明确指定 `--on-exists overwrite`。
+
+### 对比两个译文版本
+
+`GET /api/jobs/{job_id}/comparison?other_id={另一任务ID}` 返回 `versions`、`other_id` 和 `rows`。首个版本是当前任务，其余是按创建时间倒序排列的同路径、同原文、同时间轴和说话人的译文归档。省略 `other_id` 默认选择最新的另一个版本。没有可比较的版本时返回空字符串和空行列表。指定不可用或不匹配的版本返回 409。
+
+- 版本字段为 `id`、`model`、`profile`、`style`、`created_at`（秒）、`target_lang`、`output_name`。风格来自任务快照，空字符串为默认，未记录或不适用时为 `null`。
+- 每行含原文 `ja`、译文 `a` 与 `b`、`speaker` 和位置。字幕使用 `start`、`end`（秒），TXT 使用从 1 起算的 `line`，不适用字段为 `null`。译文来自归档，未应用导出排版。
+
 ### 任务对象关键字段
 
 `GET /api/jobs`、`GET /api/jobs/{job_id}` 及 SSE 事件中的 `job` 对象结构一致：
@@ -229,9 +241,9 @@
 | `run_id` | string | 当前执行轮次标识；重试时会变化 |
 | `generation_id` | string | **字幕归档版本的不透明标识**；尚未生成归档时为空字符串 `""` |
 | `status` | string | `queued` / `running` / `cancelling` / `paused` / `done` / `failed` / `cancelled` / `export_failed` |
-| `job_kind` | string | `video`（视频识别与翻译）、`srt`（直接翻译已有日文 SRT）、`retranslate`（基于历史归档重译） |
-| `video_path` | string | 任务输入文件绝对路径（当 `job_kind` 为 `srt` 时仍沿用该字段名指向源 `.srt` 文件） |
-| `output_path` | string | 实际导出或计划导出的目标 `.srt` 路径 |
+| `job_kind` | string | `video`（视频识别与翻译）、`srt`（直接翻译已有字幕或 TXT）、`retranslate`（基于历史归档重译） |
+| `video_path` | string | 任务输入文件绝对路径（当 `job_kind` 为 `srt` 时仍沿用该字段名指向源字幕或文本文件） |
+| `output_path` | string | 实际导出或计划导出的目标文件路径 |
 | `mode` | string | `zh` / `bilingual` / `ja_only` |
 | `target_lang` | string | 目标语言名称（如 `简体中文`） |
 | `progress` | number | 当前总进度百分比（`0.0`–`100.0`） |

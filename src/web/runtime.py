@@ -55,7 +55,7 @@ from core.store import (
     JobStore,
     NewJobRequest,
     compute_output_srt_path,
-    compute_unique_output_srt_path,
+    next_translation_path,
     plan_batch_outputs,
 )
 from core.updater import UpdateManager
@@ -67,6 +67,7 @@ from pipeline.publisher import (
     verify_generation_dir,
 )
 from pipeline.runner import PipelineRunner
+from web.comparison import compare_translations
 
 
 class WebRuntime:
@@ -342,6 +343,8 @@ class WebRuntime:
         *,
         mode: str,
         output_dir: str = "",
+        output_format: str = "source",
+        output_subfolder: bool = False,
     ) -> dict[str, Any]:
         """Inspect disk, batch, and active-queue output collisions using the shared output planner."""
         snap = self.settings.current()
@@ -353,6 +356,8 @@ class WebRuntime:
             on_exists="skip",
             active_output_norms=self.store.active_output_srt_norms(),
             active_input_srt_norms=self.store.active_input_srt_norms(),
+            output_format=output_format,
+            output_subfolder=output_subfolder,
         )
         existing: list[dict[str, str]] = []
         srt_count = 0
@@ -385,11 +390,13 @@ class WebRuntime:
         *,
         mode: str,
         output_dir: str = "",
+        output_format: str = "source",
+        output_subfolder: bool = False,
         max_workers: int = 4,
-        on_exists: str = "overwrite",
+        on_exists: str | None = None,
     ) -> dict[str, Any]:
-        """Submit video and/or `.srt` inputs applying `on_exists` (`overwrite` | `skip` | `rename`)."""
-        strategy = str(on_exists or "overwrite").strip().lower()
+        """Submit video, subtitle or text inputs applying `on_exists` (`overwrite` | `skip` | `rename`)."""
+        strategy = str(on_exists or "rename").strip().lower()
         if strategy not in VALID_ON_EXISTS:
             raise ValueError(f"无效的已有字幕处理策略：{on_exists}")
 
@@ -397,16 +404,18 @@ class WebRuntime:
         resolved_inputs = [Path(raw_p).expanduser().resolve() for raw_p in input_paths]
         for p in resolved_inputs:
             if p.suffix.lower() in SUBTITLE_EXTENSIONS and mode == "ja_only":
-                raise AppError("INVALID_MODE", "导入日文 SRT 仅支持翻译导出（译文或双语模式），无法选择仅日文。")
+                raise AppError("INVALID_MODE", "导入字幕或文本仅支持翻译导出（译文或双语模式），无法选择仅原文。")
 
         plans = plan_batch_outputs(
             resolved_inputs,
             mode=mode,
             output_dir=output_dir,
             target_lang=snap.target_lang,
-            on_exists=strategy,
+            on_exists=on_exists,
             active_output_norms=self.store.active_output_srt_norms(),
             active_input_srt_norms=self.store.active_input_srt_norms(),
+            output_format=output_format,
+            output_subfolder=output_subfolder,
         )
         reqs: list[NewJobRequest] = []
         skipped_paths: list[str] = []
@@ -418,13 +427,13 @@ class WebRuntime:
                 continue
             explicit_out = (
                 str(item.resolved_srt)
-                if (item.protected_input_redirected or str(item.resolved_srt).lower() != str(item.base_srt).lower())
+                if (output_format == "srt" or item.protected_input_redirected or str(item.resolved_srt).lower() != str(item.base_srt).lower())
                 else ""
             )
             reqs.append(
                 NewJobRequest(
                     video_path=item.input_path,
-                    output_dir=output_dir,
+                    output_dir=str(item.resolved_srt.parent) if output_subfolder else output_dir,
                     mode=mode,
                     target_lang=snap.target_lang,
                     backend=snap.translation_backend,
@@ -465,6 +474,13 @@ class WebRuntime:
             with self._queue_cv:
                 self._archive_reads_inflight = max(0, self._archive_reads_inflight - 1)
                 self._queue_cv.notify_all()
+
+    def compare_job(self, job_id: str, other_id: str = "") -> dict[str, Any]:
+        with self._archive_read_guard("正在清理存储空间，请稍后再对比译文。"):
+            job, _, _, _ = self.store.get_job(job_id)
+            if job is None:
+                raise KeyError(job_id)
+            return compare_translations(self.store, job, other_id)
 
     def get_job_subtitles(self, job_id: str) -> tuple[dict[str, Any] | None, bool, int, int]:
         """Return verified structured bilingual subtitles for a completed job."""
@@ -541,13 +557,12 @@ class WebRuntime:
                     mode=mode,
                     target_lang=orig_lang,
                     job_kind="srt" if is_srt_src else "video",
+                    output_format="srt" if orig_out.suffix.lower() == ".srt" else "source",
                 )
-                export_policy = "rename"
             elif mode == orig_mode or (
                 not is_srt_src and mode in ("zh", "bilingual") and orig_mode in ("zh", "bilingual")
             ):
                 target_srt = orig_out
-                export_policy = "overwrite"
             else:
                 target_srt = compute_output_srt_path(
                     orig_video,
@@ -555,8 +570,8 @@ class WebRuntime:
                     mode=mode,
                     target_lang=orig_lang,
                     job_kind="srt" if is_srt_src else "video",
+                    output_format="srt" if orig_out.suffix.lower() == ".srt" else "source",
                 )
-                export_policy = "overwrite" if str(target_srt).lower() == str(orig_out).lower() else "rename"
 
             active_outs = self.store.active_output_srt_norms()
             if str(target_srt.resolve()).lower() in active_outs:
@@ -567,7 +582,7 @@ class WebRuntime:
                 mode=mode,
                 target_srt_path=target_srt,
                 target_lang=orig_lang,
-                on_exists=export_policy,
+                on_exists="rename",
                 protected_norms=protected_inputs,
                 reserved_output_norms=active_outs,
                 strip_punctuation=self.settings.current().strip_punctuation,
@@ -866,6 +881,7 @@ class WebRuntime:
             mode=orig_mode,
             target_lang=orig_lang,
             job_kind="srt" if is_srt_src else "video",
+            output_format="srt" if orig_out.suffix.lower() == ".srt" else "source",
         )
         was_custom_out = str(orig_out).lower() != str(default_for_orig).lower()
 
@@ -879,6 +895,7 @@ class WebRuntime:
                     mode=eff_mode,
                     target_lang=snap.target_lang,
                     job_kind="srt" if is_srt_src else "video",
+                    output_format="srt" if orig_out.suffix.lower() == ".srt" else "source",
                 )
             )
         else:
@@ -888,21 +905,15 @@ class WebRuntime:
                 mode=eff_mode,
                 target_lang=snap.target_lang,
                 job_kind="srt" if is_srt_src else "video",
+                output_format="srt" if orig_out.suffix.lower() == ".srt" else "source",
             )
 
         protected_inputs = self.store.active_input_srt_norms()
         if is_srt_src:
             protected_inputs.add(str(orig_video).lower())
-        same_as_orig_out = str(target_srt).lower() == str(orig_out).lower() and str(target_srt).lower() not in protected_inputs
-        on_exists_policy = "overwrite" if same_as_orig_out else "rename"
-
-        explicit_out = ""
-        if str(target_srt).lower() in protected_inputs or (on_exists_policy == "rename" and target_srt.is_file()):
-            reserved = self.store.active_output_srt_norms() | protected_inputs
-            target_srt = compute_unique_output_srt_path(target_srt, reserved)
-            explicit_out = str(target_srt)
-        elif was_custom_out and same_as_orig_out:
-            explicit_out = str(orig_out)
+        reserved = self.store.active_output_srt_norms() | protected_inputs
+        if str(target_srt).lower() in reserved or target_srt.exists():
+            target_srt = next_translation_path(target_srt, orig_video, reserved)
 
         req = NewJobRequest(
             video_path=orig_video,
@@ -913,8 +924,8 @@ class WebRuntime:
             max_workers=int(snap.get("TRANSLATION_MAX_WORKERS", 4)),
             job_kind="retranslate",
             source_generation_dir=gen_str,
-            explicit_output_srt=explicit_out,
-            on_exists=on_exists_policy,
+            explicit_output_srt=str(target_srt),
+            on_exists="rename",
             options=freeze_job_options(self.paths, snap, mode=eff_mode),
         )
         ids, rev = self.submit_jobs([req])
@@ -933,6 +944,8 @@ class WebRuntime:
         job, _, _, _ = self.store.get_job(job_id)
         if job is None:
             raise KeyError(job_id)
+        if job["status"] == "done":
+            raise ValueError("该任务已经完成。请使用「重新翻译」保留当前版本。")
         backend, target_lang, options = str(job["backend"]), str(job["target_lang"]), None
         if (use_current_settings or job["options"] is None) and job["status"] != "export_failed":
             backend, target_lang = snap.translation_backend, snap.target_lang

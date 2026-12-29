@@ -3,6 +3,18 @@
 import { byId, showToast } from './dom.js';
 import { requestJson } from './api.js';
 
+const TEXT_SOURCES = new Set(['srt', 'ass', 'ssa', 'vtt', 'txt']);
+
+/** Lower case and without the dot, or '' when there is none. */
+export function fileExt(path) {
+  return /\.([^.\\/]+)$/.exec(String(path || '').trim())?.[1].toLowerCase() || '';
+}
+
+/** Subtitles and plain text. There is no video to play or to put subtitles into. */
+export function isTextSource(path) {
+  return TEXT_SOURCES.has(fileExt(path));
+}
+
 export function createJobsState() {
   return {
     epoch: 0,
@@ -223,7 +235,7 @@ const GROUP_ENDS = {
 
 /** A resumed job runs through finished stages again: `fill` keeps what was reached, `state` follows the actual stage. */
 export function stageGroups(job) {
-  const textOnly = job.job_kind === 'retranslate' || isSrtSourceJob(job);
+  const textOnly = job.job_kind === 'retranslate' || isTextSourceJob(job);
   const ends = GROUP_ENDS[textOnly ? 'text_only' : job.mode === 'ja_only' ? 'ja_only' : 'full'];
   const pct = Number(job.progress || 0);
   let start = 0;
@@ -259,15 +271,28 @@ function formatDuration(sec) {
   return `${hrs}h ${String(remMin).padStart(2, '0')}m`;
 }
 
-function isSrtSourceJob(job) {
-  return job.job_kind === 'srt' || String(job.video_path || '').toLowerCase().endsWith('.srt');
+/** The server calls every kind of subtitle or text input `srt`. */
+function isTextSourceJob(job) {
+  return job.job_kind === 'srt' || isTextSource(job.video_path);
 }
 
-const PROFILE_LABELS = { jav: '本地影视', anime: '本地 ACG', local: '本地', api: 'API' };
+/** Exporting again keeps the format of the job. */
+export function exportFormat(job) {
+  const ext = fileExt(job.output_path) || 'srt';
+  return { ext, noun: ext === 'txt' ? '文本' : '字幕' };
+}
 
-function jobMetaParts(job) {
-  const kind = job.job_kind === 'srt' ? 'SRT 翻译' : job.job_kind === 'retranslate' ? '重译' : '';
-  if (job.mode === 'ja_only') return [kind, '仅日文'].filter(Boolean);
+function textKindLabel(job) {
+  const source = fileExt(job.video_path) || 'srt';
+  const { ext } = exportFormat(job);
+  return (job.output_path && ext !== source ? `${source} → ${ext}` : `${source} 翻译`).toUpperCase();
+}
+
+export const PROFILE_LABELS = { jav: '本地影视', anime: '本地 ACG', local: '本地', api: 'API' };
+
+export function jobMetaParts(job) {
+  const kind = job.job_kind === 'srt' ? textKindLabel(job) : job.job_kind === 'retranslate' ? '重译' : '';
+  if (job.mode === 'ja_only') return [kind, '仅原文'].filter(Boolean);
   const modeLabel = job.mode === 'bilingual' ? '双语' : (job.target_lang || '译文');
   const backendLabel = PROFILE_LABELS[job.options?.profile] || (job.backend === 'openai' ? 'API' : '本地');
   return [kind, modeLabel, backendLabel, job.options?.work_name].filter(Boolean);
@@ -369,6 +394,7 @@ function openJobMoreMenu(anchorBtn, job, handlers = {}) {
   };
 
   const targetLangLabel = job.target_lang || '简体中文';
+  const { ext, noun } = exportFormat(job);
   const runQuickExport = async (mode, labelText) => {
     try {
       const { data } = await requestJson(`/api/jobs/${encodeURIComponent(job.id)}/reexport`, {
@@ -406,24 +432,24 @@ function openJobMoreMenu(anchorBtn, job, handlers = {}) {
     empty.textContent = '该任务内部归档已清理，无法重新导出或重新翻译。';
     menu.appendChild(empty);
   } else if (job.archive_has_translation) {
-    addHeader('导出字幕（基于归档，秒级完成）');
+    addHeader(`导出${noun}（基于归档，秒级完成）`);
     addItem({
-      label: `${job.mode === 'zh' ? '✓ ' : ''}导出${targetLangLabel}`,
-      meta: '.srt',
+      label: `${job.mode === 'zh' ? '✓ ' : ''}仅译文（${targetLangLabel}）`,
+      meta: `.${ext}`,
       action: 'export-zh',
-      onClick: () => runQuickExport('zh', targetLangLabel),
+      onClick: () => runQuickExport('zh', `译文${noun}`),
     });
     addItem({
-      label: `${job.mode === 'bilingual' ? '✓ ' : ''}导出双语字幕`,
-      meta: '.srt',
+      label: `${job.mode === 'bilingual' ? '✓ ' : ''}双语`,
+      meta: `.${ext}`,
       action: 'export-bilingual',
-      onClick: () => runQuickExport('bilingual', '双语字幕'),
+      onClick: () => runQuickExport('bilingual', `双语${noun}`),
     });
     addItem({
-      label: '导出日文字幕',
-      meta: '.ja.srt',
+      label: '仅原文',
+      meta: `.ja.${ext}`,
       action: 'export-ja',
-      onClick: () => runQuickExport('ja_only', '日文字幕'),
+      onClick: () => runQuickExport('ja_only', `原文${noun}`),
     });
     addItem({
       label: '另存到其他文件夹…',
@@ -434,7 +460,7 @@ function openJobMoreMenu(anchorBtn, job, handlers = {}) {
         }
       },
     });
-    if (!isSrtSourceJob(job)) {
+    if (!isTextSourceJob(job)) {
       addItem({
         label: '封装软字幕 (MKV)…',
         meta: '.mkv',
@@ -448,25 +474,32 @@ function openJobMoreMenu(anchorBtn, job, handlers = {}) {
     }
     addDivider();
     addItem({
+      label: '对比译文…',
+      title: '和同一原文的其他译文逐行对比',
+      action: 'compare',
+      onClick: () => handlers.onOpenCompare(job),
+    });
+    addItem({
       label: '重新翻译（按当前翻译设置）',
+      title: '新译文自动另存为新文件，现有译文保留',
       action: 'retranslate',
       onClick: () => runRetranslate(''),
     });
   } else {
-    addHeader('导出字幕（基于归档，秒级完成）');
+    addHeader(`导出${noun}（基于归档，秒级完成）`);
     addItem({
-      label: '✓ 导出日文字幕',
-      meta: '.ja.srt',
+      label: '✓ 仅原文',
+      meta: `.ja.${ext}`,
       action: 'export-ja',
-      onClick: () => runQuickExport('ja_only', '日文字幕'),
+      onClick: () => runQuickExport('ja_only', `原文${noun}`),
     });
     addItem({
-      label: '导出译文字幕（需先翻译）',
+      label: '仅译文（需先翻译）',
       disabled: true,
       action: 'export-zh-disabled',
     });
     addItem({
-      label: '导出双语字幕（需先翻译）',
+      label: '双语（需先翻译）',
       disabled: true,
       action: 'export-bilingual-disabled',
     });
@@ -479,7 +512,7 @@ function openJobMoreMenu(anchorBtn, job, handlers = {}) {
         }
       },
     });
-    if (!isSrtSourceJob(job)) {
+    if (!isTextSourceJob(job)) {
       addItem({
         label: '封装软字幕 (MKV)…',
         meta: '.mkv',
@@ -575,14 +608,14 @@ function populateJobActions(
   actionsEl,
   job,
   onRefreshNeeded,
-  { isFirstPending = false, onOpenSaveAs = null, onOpenMux = null, onRetranslate = null, onRetryWithCurrent = null } = {}
+  { isFirstPending = false, onOpenSaveAs = null, onOpenMux = null, onOpenCompare = null, onRetranslate = null, onRetryWithCurrent = null } = {}
 ) {
   actionsEl.textContent = '';
 
   const makeMoreBtn = (title) => {
     const btn = makeIconBtn('更多操作', 'more', (ev) => {
       ev.stopPropagation();
-      openJobMoreMenu(btn, job, { onRefreshNeeded, onOpenSaveAs, onOpenMux, onRetranslate, onRetryWithCurrent });
+      openJobMoreMenu(btn, job, { onRefreshNeeded, onOpenSaveAs, onOpenMux, onOpenCompare, onRetranslate, onRetryWithCurrent });
     });
     btn.classList.add('job-more-btn');
     btn.title = title;
@@ -592,7 +625,7 @@ function populateJobActions(
   };
 
   if (job.status === 'done') {
-    if (!isSrtSourceJob(job)) {
+    if (!isTextSourceJob(job)) {
       const btnPlay = makeIconBtn('播放', 'play', async () => {
         try {
           await requestJson('/api/open-video', { method: 'POST', body: { job_id: job.id } });
@@ -673,7 +706,7 @@ function describeProgress(job) {
   if (job.status === 'failed' || job.status === 'export_failed') return [job.error || '处理失败'];
   if (job.status === 'done') {
     const cues = job.subtitle_cue_count;
-    return [cues !== null && cues !== undefined && `${cues} 条字幕`, `耗时 ${formatDuration(job.duration_s)}`].filter(Boolean);
+    return [cues !== null && cues !== undefined && `${cues} ${exportFormat(job).ext === 'txt' ? '段文本' : '条字幕'}`, `耗时 ${formatDuration(job.duration_s)}`].filter(Boolean);
   }
   if (job.status === 'cancelling') return ['正在安全停止当前阶段...'];
   // A second window can run a job of its own, which is then listed here with its stage.
@@ -728,12 +761,13 @@ function patchCard(card, job, isFirstPending, onRefreshNeeded, handlers) {
     ].filter(Boolean).join('\n');
   }
 
-  const actionKey = `${job.status}:${isFirstPending ? '1' : '0'}:${job.mode || ''}:${job.target_lang || ''}:${job.archive_available ? '1' : '0'}:${job.archive_has_translation ? '1' : '0'}:${isSrtSourceJob(job) ? '1' : '0'}`;
+  const actionKey = `${job.status}:${isFirstPending ? '1' : '0'}:${job.mode || ''}:${job.target_lang || ''}:${job.archive_available ? '1' : '0'}:${job.archive_has_translation ? '1' : '0'}:${isTextSourceJob(job) ? '1' : '0'}`;
   if (card.dataset.renderedStatus !== actionKey) {
     populateJobActions(actions, job, onRefreshNeeded, {
       isFirstPending,
       onOpenSaveAs: handlers.onOpenSaveAs,
       onOpenMux: handlers.onOpenMux,
+      onOpenCompare: handlers.onOpenCompare,
       onRetranslate: handlers.onRetranslate,
       onRetryWithCurrent: handlers.onRetryWithCurrent,
     });

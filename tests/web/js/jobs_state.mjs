@@ -14,6 +14,10 @@ const {
   computeJobsSummary,
   stageGroups,
   hasUnfinishedJobs,
+  exportFormat,
+  fileExt,
+  isTextSource,
+  jobMetaParts,
 } = await import('../../../src/web/static/js/jobs.js');
 
 const state = createJobsState();
@@ -134,4 +138,17 @@ const skipped = (job) => stageGroups({ progress: 50, ...job }).filter((g) => g.s
 assert.deepEqual(skipped({ mode: 'ja_only' }), ['翻译']);
 assert.deepEqual(skipped({ mode: 'zh', job_kind: 'retranslate' }), ['识别', '断句']);
 assert.deepEqual(skipped({ mode: 'zh', job_kind: 'srt' }), ['识别', '断句']);
+assert.deepEqual(skipped({ mode: 'zh', video_path: 'D:\\game\\route.TXT' }), ['识别', '断句']);
+
+// Every subtitle or text input has job_kind `srt`. What it is and what is written comes from the two paths.
+assert.deepEqual(['a.ASS', 'a.ssa', 'a.vtt', 'a.txt', 'a.ja.srt'].map(isTextSource), [true, true, true, true, true]);
+assert.deepEqual(['a.mkv', 'D:\\srt', 'D:\\x.srt\\film', ''].map(isTextSource), [false, false, false, false]);
+assert.equal(fileExt('D:\\第1话.JA.Ass'), 'ass');
+const text = (video_path, output_path) => ({ job_kind: 'srt', mode: 'zh', target_lang: '简体中文', video_path, output_path });
+assert.equal(jobMetaParts(text('a.ass', 'a.zh.ass'))[0], 'ASS 翻译');
+assert.equal(jobMetaParts(text('a.ass', 'a.srt'))[0], 'ASS → SRT');
+assert.equal(jobMetaParts({ mode: 'ja_only', job_kind: 'video', video_path: 'a.mkv' })[0], '仅原文');
+assert.deepEqual(exportFormat(text('a.vtt', 'a.zh.vtt')), { ext: 'vtt', noun: '字幕' });
+assert.deepEqual(exportFormat(text('a.txt', 'a.zh.txt')), { ext: 'txt', noun: '文本' });
+assert.deepEqual(exportFormat({ video_path: 'a.mkv', output_path: 'a.srt' }), { ext: 'srt', noun: '字幕' });
 console.log('ok - jobs_state.mjs reducer verified');

@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from core.errors import OutputConflictError
+from core.media import SUBTITLE_EXTENSIONS
 from pipeline.publisher import peek_generation_archive
 
 ACTIVE_STATUSES = frozenset({"queued", "running", "cancelling", "paused"})
@@ -41,6 +42,7 @@ def compute_output_srt_path(
     mode: str = "zh",
     target_lang: str = "简体中文",
     job_kind: str = "video",
+    output_format: str = "source",
 ) -> Path:
     src = Path(video_path).expanduser().resolve()
     target_dir = (
@@ -48,26 +50,29 @@ def compute_output_srt_path(
         if str(output_dir or "").strip()
         else src.parent
     )
-    is_srt_source = job_kind == "srt" or src.suffix.lower() == ".srt"
+    is_srt_source = job_kind == "srt" or src.suffix.lower() in SUBTITLE_EXTENSIONS
     base_stem = src.stem
     if is_srt_source and base_stem.lower().endswith(".ja") and len(base_stem) > 3:
         base_stem = base_stem[:-3]
 
-    suffix = ".ja.srt" if mode == "ja_only" else ".srt"
+    ext = src.suffix.lower() if src.suffix.lower() in SUBTITLE_EXTENSIONS else ".srt"
+    if output_format == "srt" and ext != ".txt":
+        ext = ".srt"
+    suffix = ".ja" + ext if mode == "ja_only" else ext
     candidate = (target_dir / f"{base_stem}{suffix}").resolve()
-    # Never overwrite an input `.srt` file in-place when translating it.
+    # Never overwrite a source file in-place when translating it.
     if is_srt_source and str(candidate).lower() == str(src).lower():
         if mode == "bilingual":
-            safe_suffix = ".bilingual.srt"
+            safe_suffix = ".bilingual" + ext
         elif mode == "ja_only":
-            safe_suffix = ".ja.srt"
+            safe_suffix = ".ja" + ext
         elif str(target_lang or "").strip().lower() == "english":
-            safe_suffix = ".en.srt"
+            safe_suffix = ".en" + ext
         else:
-            safe_suffix = ".zh.srt"
+            safe_suffix = ".zh" + ext
         candidate = (target_dir / f"{base_stem}{safe_suffix}").resolve()
         if str(candidate).lower() == str(src).lower():
-            candidate = (target_dir / f"{base_stem}.translated.srt").resolve()
+            candidate = (target_dir / f"{base_stem}.translated{ext}").resolve()
     return candidate
 
 
@@ -91,6 +96,14 @@ def compute_unique_output_srt_path(base_path: Path, reserved_norms: set[str] | N
         idx += 1
 
 
+def next_translation_path(target: Path, source: Path, reserved: set[str]) -> Path:
+    """Keep successive retranslations on one number sequence without dropping an episode number."""
+    head, _, number = target.stem.rpartition(".")
+    if head and number.isdecimal() and target.stem != source.stem.removesuffix(".ja"):
+        target = target.with_name(head + target.suffix)
+    return compute_unique_output_srt_path(target, reserved)
+
+
 def _redirect_away_from_protected(
     base_srt: Path,
     *,
@@ -98,7 +111,7 @@ def _redirect_away_from_protected(
     target_lang: str,
     protected_norms: set[str],
 ) -> Path:
-    """Choose a safe sibling output path that never collides with any protected input `.srt`."""
+    """Choose a safe sibling output path that never collides with any protected input."""
     resolved = Path(base_srt).expanduser().resolve()
     if str(resolved).lower() not in protected_norms:
         return resolved
@@ -109,14 +122,15 @@ def _redirect_away_from_protected(
     else:
         stem = resolved.stem
 
+    ext = resolved.suffix
     if mode == "bilingual":
-        alt_suffixes = (".bilingual.srt", ".translated.srt")
+        alt_suffixes = (".bilingual" + ext, ".translated" + ext)
     elif mode == "ja_only":
-        alt_suffixes = (".ja.srt", ".out.ja.srt")
+        alt_suffixes = (".ja" + ext, ".out.ja" + ext)
     elif str(target_lang or "").strip().lower() == "english":
-        alt_suffixes = (".en.srt", ".translated.srt")
+        alt_suffixes = (".en" + ext, ".translated" + ext)
     else:
-        alt_suffixes = (".zh.srt", ".translated.srt")
+        alt_suffixes = (".zh" + ext, ".translated" + ext)
 
     for suf in alt_suffixes:
         cand = resolved.with_name(f"{stem}{suf}").resolve()
@@ -143,19 +157,21 @@ def plan_batch_outputs(
     mode: str,
     output_dir: str = "",
     target_lang: str = "简体中文",
-    on_exists: str = "overwrite",
+    on_exists: str | None = None,
     active_output_norms: set[str] | None = None,
     active_input_srt_norms: set[str] | None = None,
+    output_format: str = "source",
+    output_subfolder: bool = False,
 ) -> list[PlannedOutputItem]:
-    """Shared Web/CLI output planner protecting input `.srt` files and detecting disk/batch/active conflicts."""
-    strategy = str(on_exists or "overwrite").strip().lower()
+    """Shared Web/CLI output planner protecting source files and detecting disk/batch/active conflicts."""
+    strategy = str(on_exists or "rename").strip().lower()
     if strategy not in VALID_ON_EXISTS:
         raise ValueError(f"无效的已有字幕处理策略：{on_exists}")
 
     resolved_inputs = [Path(p).expanduser().resolve() for p in input_paths]
     protected_inputs: set[str] = {str(p).lower() for p in (active_input_srt_norms or set())}
     for p in resolved_inputs:
-        if p.suffix.lower() == ".srt":
+        if p.suffix.lower() in SUBTITLE_EXTENSIONS:
             protected_inputs.add(str(p).lower())
 
     active_outs: set[str] = {str(n).lower() for n in (active_output_norms or set())}
@@ -165,14 +181,15 @@ def plan_batch_outputs(
 
     for p in resolved_inputs:
         src_norm = str(p).lower()
-        is_srt = p.suffix.lower() == ".srt"
+        is_srt = p.suffix.lower() in SUBTITLE_EXTENSIONS
         kind = "srt" if is_srt else "video"
         raw_base = compute_output_srt_path(
             p,
-            output_dir,
+            str(p.parent / "译文") if output_subfolder else output_dir,
             mode=mode,
             target_lang=target_lang,
             job_kind=kind,
+            output_format=output_format,
         )
         base_srt = _redirect_away_from_protected(
             raw_base,
@@ -218,7 +235,8 @@ def plan_batch_outputs(
             )
             continue
 
-        if strategy == "rename":
+        # An implicit default protects disk files but still lets the queue detect duplicate submissions.
+        if strategy == "rename" and (on_exists is not None or reason == "disk"):
             reserved = set(claimed_by.keys()) | protected_inputs
             unique_srt = compute_unique_output_srt_path(base_srt, reserved)
             claimed_by[str(unique_srt).lower()] = src_norm
@@ -613,6 +631,16 @@ class JobStore:
             ).fetchall()
             return ([self._row_to_dict(r) for r in rows], self._epoch, rev)
 
+    def other_translations(self, job: dict[str, Any]) -> list[dict[str, Any]]:
+        """Limit archive lookups to completed translations of the same source."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM jobs WHERE video_path = ? COLLATE NOCASE AND job_id != ? "
+                "AND status = 'done' AND mode != 'ja_only' ORDER BY created_at DESC, rowid DESC",
+                (job["video_path"], job["id"]),
+            ).fetchall()
+        return [self._row_to_dict(row) for row in rows]
+
     def get_job(self, job_id: str) -> tuple[dict[str, Any] | None, bool, int, int]:
         with self._lock:
             rev = self.current_revision()
@@ -707,7 +735,7 @@ class JobStore:
             return {str(r["output_srt_norm"]) for r in rows if r["output_srt_norm"]}
 
     def active_input_srt_norms(self) -> set[str]:
-        """Lowercased input `.srt` paths currently referenced by active jobs."""
+        """Lowercased document input paths currently referenced by active jobs."""
         with self._lock:
             rows = self._conn.execute(
                 f"SELECT video_path, job_kind FROM jobs WHERE status IN {_ACTIVE_SQL}"
@@ -717,7 +745,7 @@ class JobStore:
                 vp = str(r["video_path"] or "").strip()
                 if not vp:
                     continue
-                if str(r["job_kind"] or "") == "srt" or vp.lower().endswith(".srt"):
+                if str(r["job_kind"] or "") == "srt" or Path(vp).suffix.lower() in SUBTITLE_EXTENSIONS:
                     out.add(str(Path(vp).expanduser().resolve()).lower())
             return out
 

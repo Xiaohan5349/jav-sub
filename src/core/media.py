@@ -28,7 +28,8 @@ logger = logging.getLogger(__name__)
 VIDEO_EXTENSIONS: frozenset[str] = frozenset(
     {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm", ".ts", ".m2ts", ".m4v", ".mpg", ".mpeg"}
 )
-SUBTITLE_EXTENSIONS: frozenset[str] = frozenset({".srt"})
+# Non-video inputs share the legacy "srt" queue path (no ASR).
+SUBTITLE_EXTENSIONS: frozenset[str] = frozenset({".srt", ".ass", ".ssa", ".vtt", ".txt"})
 INPUT_EXTENSIONS: frozenset[str] = VIDEO_EXTENSIONS | SUBTITLE_EXTENSIONS
 _JAPANESE_LANG_TAGS: frozenset[str] = frozenset({"jpn", "ja", "jap", "japanese"})
 _COMMENTARY_KEYWORDS: tuple[str, ...] = (

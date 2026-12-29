@@ -1,7 +1,8 @@
-// Sidebar proxy settings, translation backend settings, model readiness, and local UI memory.
+// Sidebar choices, the settings dialog, model readiness, and what this window remembers.
 
 import { byId, createModelCombobox, showToast } from './dom.js';
 import { requestJson } from './api.js';
+import { fileExt, isTextSource } from './jobs.js';
 
 const UI_MEMORY_KEY = 'jav_sub.ui_prefs.v2';
 
@@ -46,64 +47,129 @@ export function formatGlossaryForTextarea(raw) {
     .join('\n');
 }
 
-export function syncSegmentedModeUi(modeValue) {
-  const seg = byId('mode-segmented');
-  if (!seg || typeof seg.querySelectorAll !== 'function') return;
-  for (const btn of seg.querySelectorAll('.seg-btn')) {
-    const active = btn.dataset.mode === modeValue;
-    btn.classList.toggle('is-active', active);
-    btn.setAttribute('aria-selected', active ? 'true' : 'false');
-  }
+/** What the files waiting to be submitted allow and need. Without any, everything a video offers is shown. */
+export function describeSources(paths) {
+  const texts = [...new Set(paths.filter(isTextSource).map(fileExt))];
+  const hasVideo = !paths.length || paths.some((p) => !isTextSource(p));
+  return {
+    hasVideo,
+    hasText: texts.length > 0,
+    hasSubtitles: hasVideo || texts.some((ext) => ext !== 'txt'),
+    // A video gets an SRT, every other file keeps its own format.
+    formats: [...new Set([...(hasVideo ? ['srt'] : []), ...texts])],
+    convertible: texts.some((ext) => ['ass', 'ssa', 'vtt'].includes(ext)),
+  };
 }
 
-export function syncSubtitleModeLabels(targetLang) {
-  const modeSelect = byId('r-mode');
-  if (!modeSelect) return;
-  const lang = (targetLang || '简体中文').trim() || '简体中文';
-  const optZh = modeSelect.querySelector('option[value="zh"]');
-  const optBi = modeSelect.querySelector('option[value="bilingual"]');
-  if (optZh) optZh.textContent = lang;
-  if (optBi) optBi.textContent = `双语（日文 + ${lang}）`;
-  const seg = byId('mode-segmented');
-  if (seg && typeof seg.querySelector === 'function') {
-    const segZh = seg.querySelector('[data-mode="zh"]');
-    if (segZh) segZh.textContent = lang;
-  }
-}
+let prefs = {};
 
-export function loadFormPreferences() {
+function loadPrefs() {
   try {
-    const raw = localStorage.getItem(UI_MEMORY_KEY);
-    if (!raw) return;
-    const prefs = JSON.parse(raw);
-    const modeEl = byId('r-mode');
-    const outDirEl = byId('f-output-dir');
-    if (modeEl && ['zh', 'bilingual', 'ja_only'].includes(prefs.mode)) {
-      modeEl.value = prefs.mode;
-      syncSegmentedModeUi(prefs.mode);
-    }
-    if (outDirEl && typeof prefs.outputDir === 'string') {
-      outDirEl.value = prefs.outputDir;
-    }
+    prefs = JSON.parse(localStorage.getItem(UI_MEMORY_KEY)) || {};
   } catch {
     // Ignore storage access errors
   }
 }
 
-export function saveFormPreferences() {
+function savePrefs(changes) {
+  prefs = { ...prefs, ...changes };
   try {
-    const modeEl = byId('r-mode');
-    const outDirEl = byId('f-output-dir');
-    localStorage.setItem(
-      UI_MEMORY_KEY,
-      JSON.stringify({
-        mode: modeEl ? modeEl.value : 'zh',
-        outputDir: outDirEl ? outDirEl.value.trim() : '',
-      })
-    );
+    localStorage.setItem(UI_MEMORY_KEY, JSON.stringify(prefs));
   } catch {
     // Ignore storage access errors
   }
+}
+
+/** What is written and where. These choices go along with each submission and are kept in the browser. */
+function initOutputControls(onChange) {
+  const seg = byId('mode-segmented');
+  const modeInput = byId('r-mode');
+  const formatSel = byId('output-format');
+  const formatInfo = byId('output-format-info');
+  const destSel = byId('output-dest');
+  const dirInput = byId('f-output-dir');
+  let sources = describeSources([]);
+  let translatedMode = 'zh';
+
+  function sync() {
+    for (const btn of seg.querySelectorAll('.seg-btn')) {
+      const active = btn.dataset.mode === modeInput.value;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-selected', String(active));
+      btn.disabled = btn.dataset.mode === 'ja_only' && sources.hasText;
+    }
+    byId('mode-note').hidden = !sources.hasText;
+
+    const [first, ...others] = sources.formats;
+    if (!sources.convertible) formatSel.value = 'source';
+    formatSel.hidden = !sources.convertible;
+    formatInfo.hidden = sources.convertible;
+    formatInfo.textContent = others.length ? '按文件类型分别导出' : first === 'txt' ? 'TXT 纯文本' : 'SRT 字幕';
+    formatSel.options[0].textContent = others.length ? '按文件类型分别导出' : `${first.toUpperCase()}（原格式）`;
+    formatSel.options[1].textContent = others.length ? '字幕都导出为 SRT' : 'SRT';
+    byId('output-dir-row').hidden = destSel.value !== 'custom';
+    onChange();
+  }
+
+  function setMode(mode) {
+    modeInput.value = mode;
+    if (mode !== 'ja_only') translatedMode = mode;
+    savePrefs({ mode, translatedMode });
+    sync();
+  }
+
+  function saveDir() {
+    savePrefs({ dest: destSel.value, outputDir: dirInput.value.trim() });
+  }
+
+  seg.addEventListener('click', (ev) => {
+    const btn = ev.target.closest('.seg-btn');
+    if (btn) setMode(btn.dataset.mode);
+  });
+  formatSel.addEventListener('change', sync);
+  dirInput.addEventListener('change', saveDir);
+  destSel.addEventListener('change', () => {
+    saveDir();
+    sync();
+    if (destSel.value === 'custom') dirInput.focus();
+  });
+
+  return {
+    restore() {
+      if (['zh', 'bilingual'].includes(prefs.translatedMode)) translatedMode = prefs.translatedMode;
+      dirInput.value = prefs.outputDir || '';
+      // Before there was a choice, any folder in the field was the one to use.
+      destSel.value = prefs.dest || (prefs.outputDir ? 'custom' : 'source');
+      setMode(['zh', 'bilingual', 'ja_only'].includes(prefs.mode) ? prefs.mode : 'zh');
+    },
+    setSources(paths) {
+      sources = describeSources(paths);
+      if (sources.hasText && modeInput.value === 'ja_only') {
+        setMode(translatedMode);
+        showToast(`这批文件里已有原文，已改回「${translatedMode === 'zh' ? '仅译文' : '双语'}」`, 'info');
+      } else {
+        sync();
+      }
+    },
+    sources: () => sources,
+    isOriginal: () => modeInput.value === 'ja_only',
+    modeLabel: () => seg.querySelector('.is-active').textContent,
+    toSrt: () => formatSel.value === 'srt',
+    /** The part of a submission that is decided here. */
+    read() {
+      const custom = destSel.value === 'custom';
+      if (custom && !dirInput.value.trim()) {
+        dirInput.focus();
+        throw new Error('请填写或浏览选择保存目录，或改为「源文件所在目录」');
+      }
+      return {
+        mode: modeInput.value,
+        output_dir: custom ? dirInput.value.trim() : '',
+        output_subfolder: destSel.value === 'subfolder',
+        ...(sources.convertible && { output_format: formatSel.value }),
+      };
+    },
+  };
 }
 
 let readinessHasWarnings = false;
@@ -155,7 +221,7 @@ function updateReadinessPanelVisibility() {
 /**
  * The notice card can come, change or go at any moment, even while the mouse button is down, and the file tile gives up
  * spare height for it. Call this before the change: under a pointer the sidebar keeps its layout until the pointer
- * leaves. A card that is there keeps its place and height, one that was not there yet appears below all others.
+ * leaves. The card is the last in the sidebar. One that is there keeps its height, so nothing scrolls up either.
  */
 function keepSidebarStill() {
   const sidebar = document.querySelector('.sidebar-scroll');
@@ -164,14 +230,16 @@ function keepSidebarStill() {
   files.style.minHeight = `${files.getBoundingClientRect().height}px`;
   sidebar.classList.add('is-held');
   const notice = byId('panel-model-requirements');
-  sidebar.classList.add(notice.hidden ? 'has-late-notice' : 'has-fixed-notice');
-  if (!notice.hidden) notice.style.height = `${notice.getBoundingClientRect().height}px`;
+  if (!notice.hidden) {
+    sidebar.classList.add('has-fixed-notice');
+    notice.style.height = `${notice.getBoundingClientRect().height}px`;
+  }
   sidebar.addEventListener(
     'pointerleave',
     () => {
       files.style.minHeight = '';
       notice.style.height = '';
-      sidebar.classList.remove('is-held', 'has-late-notice', 'has-fixed-notice');
+      sidebar.classList.remove('is-held', 'has-fixed-notice');
     },
     { once: true }
   );
@@ -190,6 +258,14 @@ export async function refreshModelRequirements(probeCuda = false) {
   try {
     const { data } = await requestJson(`/api/model-requirements?probe_cuda=${probeCuda ? 'true' : 'false'}`);
     const missing = (data.items || []).filter((it) => !it.ready);
+    byId('component-list').replaceChildren(
+      ...(data.items || []).map((it) =>
+        el('li', {}, el('span', { textContent: it.label }), el('span', {
+          className: it.ready ? 'component-ready' : 'component-missing',
+          textContent: it.ready ? '已就绪' : `未就绪 · ${it.size_hint}`,
+        }))
+      )
+    );
     const cudaWarn = (data.cuda && data.cuda.warning) || '';
     keepSidebarStill();
     notice.textContent = '';
@@ -684,345 +760,497 @@ function initWorkDialog({ review, sidebarSel, listWorks, reloadSettings, flushSe
   };
 }
 
-/** All settings open over the job lists, from the translation tile or from the proxy entry. */
-function initSettingsPanel() {
-  const panel = byId('panel-translation');
-  const openers = [byId('btn-open-translation'), byId('btn-open-proxy')];
-  let opener = openers[0];
+/** Categories on the left, one page at a time. The controller below knows what the fields mean. */
+function initSettingsDialog({ isPageShown, isDirty, onOpen, onDiscard, onSave }) {
+  const modal = byId('settings-modal');
+  const dialog = modal.firstElementChild;
+  const shell = document.querySelector('.app-shell');
+  const navButtons = [...modal.querySelectorAll('.settings-nav button')];
+  const pages = [...modal.querySelectorAll('.settings-page')];
+  const errorEl = byId('settings-error');
+  const confirmBar = byId('settings-confirm');
+  const btnSave = byId('btn-settings-save');
+  let opener = null;
 
-  function setOpen(open) {
-    panel.hidden = !open;
-    for (const btn of openers) btn.setAttribute('aria-expanded', String(open));
+  function showPage(name) {
+    for (const btn of navButtons) btn.setAttribute('aria-current', String(btn.dataset.page === name));
+    for (const page of pages) page.hidden = page.dataset.page !== name;
+    pages[0].parentElement.scrollTop = 0;
   }
+
+  function open(name, from) {
+    opener = from;
+    for (const btn of navButtons) btn.hidden = !isPageShown(btn.dataset.page);
+    const shown = navButtons.filter((btn) => !btn.hidden);
+    const target = shown.find((btn) => btn.dataset.page === name) || shown[0];
+    showPage(target.dataset.page);
+    errorEl.hidden = true;
+    confirmBar.hidden = true;
+    onOpen();
+    shell.inert = true; // Nothing below the dialog can be reached with the keyboard.
+    modal.hidden = false;
+    target.focus();
+  }
+
   function close() {
-    setOpen(false);
+    modal.hidden = true;
+    shell.inert = false;
     opener.focus();
   }
 
-  openers[0].addEventListener('click', () => {
-    if (!panel.hidden) {
+  function discard() {
+    onDiscard();
+    close();
+  }
+
+  /** Leaving by accident is easy with Escape or a click outside, so typed text is not dropped without asking. */
+  function leave() {
+    if (dialog.inert) return;
+    if (!isDirty()) {
       close();
       return;
     }
-    [opener] = openers;
-    setOpen(true);
-    panel.querySelector('.settings-body').scrollTop = 0;
-    byId('btn-close-translation').focus();
+    confirmBar.hidden = false;
+    byId('btn-settings-keep').focus();
+  }
+
+  function keepEditing() {
+    confirmBar.hidden = true;
+    btnSave.focus();
+  }
+
+  for (const btn of navButtons) btn.addEventListener('click', () => showPage(btn.dataset.page));
+  byId('btn-settings-close').addEventListener('click', leave);
+  byId('btn-settings-cancel').addEventListener('click', discard);
+  byId('btn-settings-discard').addEventListener('click', discard);
+  byId('btn-settings-keep').addEventListener('click', keepEditing);
+  modal.addEventListener('click', (ev) => {
+    if (ev.target === modal) leave();
   });
-  openers[1].addEventListener('click', () => {
-    if (panel.hidden) [, opener] = openers;
-    setOpen(true);
-    byId('panel-proxy').scrollIntoView({ block: 'nearest' });
-    byId('proxy-enabled').focus({ preventScroll: true });
-  });
-  byId('btn-close-translation').addEventListener('click', close);
   // Capturing: runs before dialogs and menus close themselves, so one press closes only what is on top.
   document.addEventListener('keydown', (ev) => {
-    if (ev.key !== 'Escape' || ev.isComposing || panel.hidden) return;
-    const onTop = '.modal-backdrop:not([hidden]), .job-more-menu, .ctx-paste-menu, #api-model-list:not([hidden])';
-    if (document.querySelector(onTop)) return;
-    close();
+    if (ev.key !== 'Escape' || ev.isComposing || modal.hidden) return;
+    if (document.querySelector('.modal-backdrop:not([hidden], #settings-modal), .ctx-paste-menu')) return;
+    if (confirmBar.hidden) leave();
+    else keepEditing();
   }, true);
+
+  btnSave.addEventListener('click', async () => {
+    if (!isDirty()) {
+      close();
+      return;
+    }
+    errorEl.hidden = true;
+    confirmBar.hidden = true;
+    dialog.inert = true;
+    try {
+      await onSave();
+      close();
+      showToast('设置已保存，用于之后的新任务', 'ok');
+    } catch (err) {
+      errorEl.textContent = err.message;
+      errorEl.hidden = false;
+    } finally {
+      dialog.inert = false;
+      if (!modal.hidden) btnSave.focus();
+    }
+  });
+
+  return { open, showPage, holds: (el) => !modal.hidden && modal.contains(el), contains: (el) => modal.contains(el) };
 }
 
+const ENGINE_LABELS = { jav: '影视', anime: 'ACG', api: 'API' };
+const DEFAULT_FILTER = { original: false, jav: true, anime: false, api: false };
+
+/**
+ * Choices in the sidebar are saved as soon as they are made, those in the settings dialog with 保存设置.
+ * `dirty` holds the fields whose value the server does not have yet.
+ */
 export function initSettingsController() {
-  initSettingsPanel();
-  const backendSel = byId('translation-backend');
-  const openaiBox = byId('openai-backend-fields');
-  const llamaBox = byId('llamacpp-backend-fields');
-  const apiKeyInput = byId('api-key');
-  const btnShowKey = byId('btn-show-key');
-  const apiKeyPreview = byId('api-key-preview');
-  const baseUrlInput = byId('api-base-url');
+  const backendInput = byId('translation-backend');
+  const localGguf = byId('local-gguf');
   const modelInput = byId('api-model');
-  const modelList = byId('api-model-list');
-  const modelPreview = byId('api-model-preview');
   const btnFetchModels = byId('btn-fetch-models');
-  const workersInput = byId('t-translation-max-workers');
   const targetLangSel = byId('api-target-lang');
+  const englishOption = targetLangSel.querySelector('option[value="English"]');
   const stylePresetSel = byId('api-style-preset');
-  const btnToggleStyleTune = byId('btn-toggle-style-tune');
-  const styleTuneDot = byId('style-tune-dot');
-  const tunePanel = byId('translation-tune-panel');
+  const workSel = byId('anime-work');
+  const originalFilter = byId('original-filter');
+  const engineButtons = [...byId('engine-segmented').children];
+
+  const apiKeyInput = byId('api-key');
+  const baseUrlInput = byId('api-base-url');
+  const workersInput = byId('t-translation-max-workers');
   const styleInput = byId('api-translation-style');
-  const btnResetStyle = byId('btn-reset-style');
-  const termsField = byId('translation-terms-field');
   const termMaleInput = byId('api-term-male');
   const termFemaleInput = byId('api-term-female');
   const glossaryInput = byId('api-glossary');
-  const btnSave = byId('btn-save-translation');
-  const btnSaveQuick = byId('btn-save-quick');
-  const translationSummaryTag = byId('translation-summary-tag');
-  const modeSel = byId('r-mode');
-  const filterVocCheckbox = byId('filter-vocalisations');
-  const stripPunctCheckbox = byId('strip-punctuation');
+  const filterBox = byId('filter-vocalisations');
 
   const proxyEnabled = byId('proxy-enabled');
   const proxyProto = byId('proxy-protocol');
   const proxyHost = byId('proxy-host');
   const proxyPort = byId('proxy-port');
-  const proxyTag = byId('proxy-status-tag');
+  const proxyFields = [proxyEnabled, proxyProto, proxyHost, proxyPort];
   const btnProxyTest = byId('btn-proxy-test');
   const proxyResult = byId('proxy-test-result');
 
-  const combobox = createModelCombobox(modelInput, modelList);
-  let dirtyFields = new Set();
+  const combobox = createModelCombobox(modelInput, byId('api-model-list'));
+  const dirty = new Set();
+  let loaded = false;
+  let engine = 'jav';
+  let localModels = [];
+  let sakuraModels = [];
+  let defaultModelFile = '';
+  let works = [];
+  let worksError = '';
+  let englishElsewhere = false; // ACG has no English. The other modes get it back.
   let testingProxy = false;
-  let savingFilterVoc = false;
-  let savingStripPunct = false;
-  let tuneAutoOpened = false;
+  let beforeEditing = new Map();
+  let unsavedBefore = new Set(); // A save from the sidebar that failed or is still running.
 
-  function syncBackendVisibility() {
-    const isApi = backendSel.value === 'openai';
-    openaiBox.hidden = !isApi;
-    llamaBox.hidden = isApi;
-    byId('local-presets').hidden = isApi;
-    syncTranslationSummary();
+  const bindings = [
+    { el: backendInput, key: 'TRANSLATION_BACKEND', load: (d) => d.translation_backend || 'llamacpp' },
+    { el: localGguf, key: 'LOCAL_TRANSLATION_GGUF_PATH', load: (d) => d.local_gguf || '' },
+    { el: modelInput, key: 'LLM_MODEL_NAME', load: (d) => d.model || '' },
+    { el: targetLangSel, key: 'TARGET_LANG', load: (d) => d.target_lang || '简体中文' },
+    { el: workSel, key: 'SAKURA_WORK_ID', load: (d) => d.work_id || '' },
+    { el: apiKeyInput, key: 'API_KEY', load: () => '' },
+    { el: baseUrlInput, key: 'OPENAI_COMPATIBILITY_BASE_URL', load: (d) => d.base_url || 'https://openrouter.ai/api/v1' },
+    { el: workersInput, key: 'TRANSLATION_MAX_WORKERS', load: (d) => String(d.max_workers || 4), send: () => getMaxWorkers() },
+    { el: byId('stop-phrase-guard'), key: 'LOCAL_STOP_PHRASE_GUARD', load: (d) => d.stop_phrase_guard },
+    { el: byId('spicy-fallback'), key: 'LOCAL_SPICY_FALLBACK', load: (d) => d.spicy_fallback },
+    { el: styleInput, key: 'TRANSLATION_STYLE', load: (d) => d.translation_style ?? '' },
+    { el: termMaleInput, key: 'TRANSLATION_TERM_MALE', load: (d) => d.term_male ?? DEFAULT_TERM_MALE },
+    { el: termFemaleInput, key: 'TRANSLATION_TERM_FEMALE', load: (d) => d.term_female ?? DEFAULT_TERM_FEMALE },
+    { el: glossaryInput, key: 'TRANSLATION_CUSTOM_GLOSSARY', load: (d) => formatGlossaryForTextarea(d.custom_glossary ?? '') },
+    { el: filterBox, key: 'SUBTITLE_FILTER_VOCALISATIONS', load: (d) => Boolean(d.filter_vocalisations) },
+    { el: byId('strip-punctuation'), key: 'SUBTITLE_STRIP_PUNCTUATION', load: (d) => Boolean(d.strip_punctuation) },
+  ];
+
+  const read = (el) => (el.type === 'checkbox' ? el.checked : el.value);
+  function write(el, value) {
+    if (el.type === 'checkbox') el.checked = value;
+    else el.value = value;
+  }
+  function change(el, value) {
+    write(el, value);
+    dirty.add(el);
   }
 
-  function syncDirtyUi() {
-    const hasDirty = dirtyFields.size > 0;
-    btnSave.classList.toggle('btn-save-dirty', hasDirty);
-    btnSave.textContent = hasDirty ? '保存翻译设置（未保存）' : '保存翻译设置';
-    btnSaveQuick.hidden = !hasDirty;
-    syncWorkNote();
-    syncTranslationSummary();
+  /** Changed since the dialog was opened. A sidebar choice that is still being saved is not. */
+  const isDraft = (el) => dirty.has(el) && dialog.holds(el) && read(el) !== beforeEditing.get(el);
+
+  function getMaxWorkers() {
+    return Math.max(1, Math.min(64, Number(workersInput.value || 4)));
   }
+
+  const output = initOutputControls(() => {
+    useFilterOfMode();
+    syncUi();
+    autosave();
+  });
+
+  const dialog = initSettingsDialog({
+    isPageShown(name) {
+      const { hasVideo, hasSubtitles } = output.sources();
+      const translating = !output.isOriginal();
+      return { engine: translating, asr: hasVideo, subtitle: hasSubtitles, works: translating && engine === 'anime' }[name] ?? true;
+    },
+    isDirty: () => [...dirty].some(isDraft),
+    onOpen() {
+      beforeEditing = new Map([...bindings.map((b) => b.el), ...proxyFields].filter(dialog.contains).map((el) => [el, read(el)]));
+      unsavedBefore = new Set(dirty);
+      apiKeyInput.type = 'password';
+      clearProxyTestFeedback();
+      syncUi();
+    },
+    onDiscard() {
+      for (const [el, value] of beforeEditing) {
+        write(el, value);
+        if (!unsavedBefore.has(el)) dirty.delete(el);
+      }
+      syncUi();
+      autosave();
+    },
+    async onSave() {
+      if (dirty.has(proxyEnabled) && proxyEnabled.checked && !hasProxyEndpoint()) {
+        dialog.showPage('proxy');
+        throw new Error('启用代理前请填写主机与端口');
+      }
+      await flush(() => [...dirty]);
+      rememberFilter();
+    },
+  });
+
+  // --- Saving ---
+
+  async function save(els) {
+    const sent = els.map((el) => [el, read(el)]);
+    const payload = {};
+    for (const b of bindings) {
+      if (els.includes(b.el)) payload[b.key] = b.send ? b.send() : typeof read(b.el) === 'string' ? read(b.el).trim() : read(b.el);
+    }
+    if (els.some((el) => proxyFields.includes(el))) {
+      Object.assign(payload, !proxyEnabled.checked ? { PROXY_ENABLED: false } : {
+        PROXY_ENABLED: true,
+        PROXY_PROTOCOL: proxyProto.value,
+        PROXY_HOST: proxyHost.value.trim(),
+        PROXY_PORT: proxyPort.value.trim(),
+      });
+    }
+    const { data } = await requestJson('/api/settings', { method: 'POST', body: payload });
+    // What was changed again meanwhile is still to be saved.
+    for (const [el, value] of sent) if (read(el) === value) dirty.delete(el);
+    applyLoadedSettings(data);
+    void refreshModelRequirements(false);
+  }
+
+  let lastSave = Promise.resolve();
+  /** One save after the other. Edits in the open dialog stay out until 保存设置. */
+  function flush(pick = () => [...dirty].filter((el) => !isDraft(el))) {
+    lastSave = lastSave.catch(() => {}).then(() => {
+      const els = pick();
+      return els.length ? save(els) : undefined;
+    });
+    return lastSave;
+  }
+
+  function autosave() {
+    if (loaded) flush().catch((err) => showToast(err.message, 'error'));
+  }
+
+  // --- Modes ---
+
+  const filterKey = () => (output.isOriginal() ? 'original' : engine);
+
+  /** The server knows one filter setting. Every mode has its own, which is put there while the mode is selected. */
+  function useFilterOfMode() {
+    const wanted = prefs.filter?.[filterKey()] ?? DEFAULT_FILTER[filterKey()];
+    if (loaded && filterBox.checked !== wanted) change(filterBox, wanted);
+  }
+
+  function rememberFilter() {
+    savePrefs({ filter: { ...prefs.filter, [filterKey()]: filterBox.checked } });
+  }
+
+  function modelsOf(name) {
+    if (name === 'anime') return sakuraModels;
+    return ['', ...localModels.filter((path) => name === 'api' || !sakuraModels.includes(path))];
+  }
+
+  function showModels(selected) {
+    localGguf.replaceChildren(
+      ...modelsOf(engine).map((path) => new Option(path ? path.split(/[\\/]/).pop() : defaultModelFile || '默认模型', path))
+    );
+    localGguf.value = selected;
+  }
+
+  function keepLanguageUsable() {
+    if (engine === 'anime' && !isChineseTargetLang(targetLangSel.value)) {
+      englishElsewhere = true;
+      change(targetLangSel, '简体中文');
+      showToast('Sakura 仅支持日译中，已临时改为简体中文', 'info');
+    } else if (engine !== 'anime' && englishElsewhere) {
+      englishElsewhere = false;
+      change(targetLangSel, 'English');
+    }
+  }
+
+  function setEngine(next) {
+    if (next === engine) return;
+    if (engine !== 'api') savePrefs({ models: { ...prefs.models, [engine]: localGguf.value } });
+    engine = next;
+    change(backendInput, next === 'api' ? 'openai' : 'llamacpp');
+    if (next !== 'api') {
+      const models = modelsOf(next);
+      showModels([prefs.models?.[next], localGguf.value, models[0]].find((path) => models.includes(path)));
+      dirty.add(localGguf);
+    }
+    keepLanguageUsable();
+    useFilterOfMode();
+    syncUi();
+    autosave();
+  }
+
+  // --- Showing ---
 
   function renderWorks(data) {
     works = data.works || [];
     worksError = data.works_error || '';
-    const keep = dirtyFields.has(workSel.id) ? workSel.value : data.work_id || '';
+    const keep = dirty.has(workSel) ? workSel.value : data.work_id || '';
     workSel.replaceChildren(new Option('不使用词表', ''));
     for (const w of works) workSel.add(new Option(`${w.name}（${w.count} 条）`, w.id));
     if (keep && !works.some((w) => w.id === keep)) workSel.add(new Option('（找不到所选作品）', keep));
     workSel.value = keep;
-    btnManageWorks.disabled = Boolean(worksError);
+    byId('btn-manage-works').disabled = Boolean(worksError);
+    byId('btn-settings-works').disabled = Boolean(worksError);
   }
 
-  function syncWorkNote() {
+  function syncWorkNotes() {
     const picked = works.find((w) => w.id === workSel.value);
-    const unsaved = [workSel, localGguf, backendSel].some((node) => dirtyFields.has(node.id));
-    const note = byId('work-note');
-    note.dataset.tone = worksError || unsaved || (workSel.value && !picked) ? 'warn' : '';
-    note.textContent = worksError
-      ? worksError
-      : workSel.value && !picked
-        ? '所选作品已不存在，请重新选择。'
-        : unsaved
-          ? '未保存。点「保存翻译设置」或直接开始任务，就会用于新任务。'
-          : `已保存。新任务${picked ? `使用「${picked.name}」的 ${picked.count} 条术语` : '不带术语'}，已入队的任务不变。`;
-  }
-
-  /** The short list under the mode buttons: what a new task would use. */
-  function syncSummaryList(filterOn, stripOn) {
-    const work = works.find((w) => w.id === workSel.value);
-    const terms = formatGlossaryForTextarea(glossaryInput.value).split('\n').filter((line) => line.trim()).length;
-    const jaOnly = modeSel.value === 'ja_only';
-    const [label, value] = backendSel.value === 'openai'
-      ? ['翻译引擎', modelInput.value.trim() ? `API · ${modelInput.value.trim()}` : 'API 服务']
-      : sakuraModels.includes(localGguf.value)
-        ? ['词表', work ? `${work.name}（${work.count} 条）` : '不使用词表']
-        : ['自定义术语', terms ? `${terms} 条` : '无'];
-    byId('summary-engine-label').textContent = label;
-    byId('summary-engine').textContent = value;
-    byId('summary-engine').title = value;
-    byId('summary-target').textContent = `${jaOnly ? '仅日文，不翻译' : targetLangSel.value}${stripOn ? '，去标点' : ''}`;
-    byId('summary-filter').textContent = filterOn ? '开' : '关';
-  }
-
-  function syncTranslationSummary() {
-    if (!translationSummaryTag) return;
-    const filterOn = Boolean(filterVocCheckbox && filterVocCheckbox.checked);
-    const stripOn = Boolean(stripPunctCheckbox && stripPunctCheckbox.checked);
-    syncSummaryList(filterOn, stripOn);
-    const flags = [];
-    if (filterOn) flags.push('过滤');
-    if (stripOn) flags.push('去标点');
-    const suffix = flags.length ? ` · ${flags.join(' · ')}` : '';
-    if (modeSel && modeSel.value === 'ja_only') {
-      translationSummaryTag.textContent = flags.length ? `仅日文${suffix}` : '仅日文 · 已跳过';
-      translationSummaryTag.dataset.on = flags.length ? 'on' : 'off';
-      return;
-    }
-    const work = works.find((w) => w.id === workSel.value);
-    const workLabel = work ? ` · ${work.name.length > 10 ? `${work.name.slice(0, 9)}…` : work.name}` : '';
-    const engineLabel = backendSel.value === 'openai' ? 'API'
-      : sakuraModels.includes(localGguf.value) ? `ACG${workLabel}`
-      : !localGguf.value ? '影视' : /q8/i.test(localGguf.value) ? '本地 Q8' : '本地';
-    const langMap = { '简体中文': '简中', '繁體中文': '繁中', English: 'EN' };
-    const langShort = langMap[targetLangSel.value] || targetLangSel.value || '简中';
-    translationSummaryTag.textContent = `${engineLabel} · ${langShort}${suffix}`;
-    translationSummaryTag.dataset.on = 'on';
-  }
-
-  function updateProxyUiState() {
-    const on = Boolean(proxyEnabled.checked);
-    const host = proxyHost.value.trim();
-    const port = proxyPort.value.trim();
-    const hasEndpoint = Boolean(host && port);
-    proxyTag.dataset.on = on && hasEndpoint ? 'on' : 'off';
-    proxyTag.textContent = on && hasEndpoint ? `${proxyProto.value} :${port}` : '未启用';
-    proxyTag.title = on && hasEndpoint ? `${proxyProto.value}://${host}:${port}` : '未启用网络代理';
-    proxyProto.disabled = testingProxy;
-    proxyHost.disabled = testingProxy;
-    proxyPort.disabled = testingProxy;
-    proxyEnabled.disabled = testingProxy;
-    btnProxyTest.disabled = testingProxy || !hasEndpoint;
-  }
-
-  function clearProxyTestFeedback() {
-    proxyResult.textContent = '';
-    proxyResult.className = 'test-feedback';
-  }
-
-  function setTunePanelOpen(open) {
-    tunePanel.hidden = !open;
-    btnToggleStyleTune.setAttribute('aria-expanded', open ? 'true' : 'false');
+    const problem = worksError || (workSel.value && !picked ? '所选作品已不存在，请重新选择。' : '');
+    byId('work-warning').textContent = problem;
+    byId('work-warning').hidden = !problem || engine !== 'anime';
+    byId('work-note').dataset.tone = problem ? 'warn' : '';
+    byId('work-note').textContent =
+      problem || `新任务${picked ? `使用「${picked.name}」的 ${picked.count} 条术语` : '不带术语'}，已入队的任务不变。`;
   }
 
   function syncStyleUi() {
     const isZh = isChineseTargetLang(targetLangSel.value);
-    termsField.hidden = !isZh;
-    const normStyle = normalizeStyleText(styleInput.value);
-    const male = termMaleInput.value.trim();
-    const female = termFemaleInput.value.trim();
-    const hasGlossary = Boolean(glossaryInput.value.trim());
-    const termsCustomized = isZh && (male !== DEFAULT_TERM_MALE || female !== DEFAULT_TERM_FEMALE);
-    const styleCustomized = resolveStylePreset(normStyle) === 'custom';
-    styleInput.classList.toggle('mask-text', resolveStylePreset(normStyle) !== 'natural');
-    btnResetStyle.hidden = !(normStyle !== '' || termsCustomized);
-    styleTuneDot.hidden = !(styleCustomized || termsCustomized || hasGlossary);
+    const preset = resolveStylePreset(styleInput.value);
+    const termsCustomized =
+      isZh && (termMaleInput.value.trim() !== DEFAULT_TERM_MALE || termFemaleInput.value.trim() !== DEFAULT_TERM_FEMALE);
+    stylePresetSel.value = preset;
+    styleInput.classList.toggle('mask-text', preset !== 'natural');
+    byId('translation-terms-field').hidden = !isZh;
+    byId('btn-reset-style').hidden = preset === 'default' && !termsCustomized;
   }
 
-  const localGguf = byId('local-gguf');
-  const workSel = byId('anime-work');
-  const btnManageWorks = byId('btn-manage-works');
-  let works = [];
-  let worksError = '';
-  const javBtn = byId('preset-jav');
-  const animeBtn = byId('preset-anime');
-  const englishOption = targetLangSel.querySelector('option[value="English"]');
-  let sakuraModels = [];
+  function hasProxyEndpoint() {
+    return Boolean(proxyHost.value.trim() && proxyPort.value.trim());
+  }
 
-  function syncLocalPreset() {
-    const anime = backendSel.value === 'llamacpp' && sakuraModels.includes(localGguf.value);
-    for (const [button, active] of [[javBtn, !localGguf.value], [animeBtn, anime]]) {
-      button.setAttribute('aria-pressed', String(active));
-      button.classList.toggle('btn-primary', active);
-      button.classList.toggle('btn-secondary', !active);
+  function syncUi() {
+    const original = output.isOriginal();
+    const anime = engine === 'anime';
+    const api = engine === 'api';
+    for (const btn of engineButtons) {
+      const active = btn.dataset.engine === engine;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', String(active));
+      btn.disabled = !loaded || (btn.dataset.engine === 'anime' && !sakuraModels.length);
     }
-    animeBtn.disabled = !sakuraModels.length;
-    animeBtn.title = sakuraModels.length ? '' : '请将 Sakura-14B-Qwen3 v2 GGUF 放入 models/local 后刷新。';
-    byId('preset-note').textContent = anime
-      ? 'ACG 模式默认不过滤语气词。Sakura 仅支持日译中，使用模型自带风格；影视模式的风格、术语和保护在这里不起作用。'
-      : !sakuraModels.length ? '请将 Sakura-14B-Qwen3 v2 GGUF 放入 models/local 后刷新。'
-      : localGguf.value ? '当前使用手动选择的模型。' : '影视模式默认过滤密集语气词，沿用已保存的术语和风格。';
-    byId('translation-style-field').hidden = anime;
+    byId('preset-anime').title = sakuraModels.length ? '' : '请将 Sakura-14B-Qwen3 v2 GGUF 放入 models/local 后刷新。';
+    byId('translation-heading').textContent = original ? '语音识别' : '翻译设置';
+    byId('btn-open-translation').hidden = original;
+    byId('translate-rows').hidden = original;
+    byId('original-rows').hidden = !original;
+    byId('local-model-field').hidden = api;
+    byId('api-model-field').hidden = !api;
     byId('work-field').hidden = !anime;
-    byId('local-guards').hidden = backendSel.value !== 'llamacpp' || anime || !isChineseTargetLang(targetLangSel.value);
-    byId('btn-jav-candidates').hidden = backendSel.value !== 'llamacpp' || anime || targetLangSel.value !== '简体中文';
-    if (anime) setTunePanelOpen(false);
+    byId('translation-style-field').hidden = anime;
+    byId('btn-open-subtitle').hidden = !output.sources().hasSubtitles;
     englishOption.disabled = anime;
-    if (anime && !isChineseTargetLang(targetLangSel.value)) {
-      targetLangSel.value = '简体中文';
-      targetLangSel.dispatchEvent(new Event('change'));
-    }
-    syncTranslationSummary();
+    originalFilter.checked = filterBox.checked;
+
+    const model = api ? modelInput.value.trim() || '未选择模型' : localGguf.selectedOptions[0]?.textContent;
+    byId('engine-summary').textContent = `${ENGINE_LABELS[engine]} · ${model} → ${targetLangSel.value}`;
+    byId('settings-context').textContent = original ? '仅原文' : `${ENGINE_LABELS[engine]} · ${output.modeLabel()}`;
+    byId('settings-state').textContent = [...dirty].some(isDraft) ? '有未保存的修改' : '队列中的任务保持原设置';
+    byId('anime-note').hidden = !anime;
+    byId('openai-backend-fields').hidden = !api;
+    byId('wording-fields').hidden = anime;
+    byId('local-guards').hidden = engine !== 'jav' || !isChineseTargetLang(targetLangSel.value);
+    byId('btn-jav-candidates').hidden = engine !== 'jav' || targetLangSel.value !== '简体中文';
+    byId('ass-style-note').hidden = !output.toSrt() || !output.sources().formats.some((ext) => ['ass', 'ssa'].includes(ext));
+    byId('anime-missing-note').hidden = !loaded || sakuraModels.length > 0;
+
+    for (const el of proxyFields) el.disabled = testingProxy;
+    btnProxyTest.disabled = testingProxy || !hasProxyEndpoint();
+    syncStyleUi();
+    syncWorkNotes();
   }
 
-  function pickLocalModel(path) {
-    localGguf.value = path;
-    localGguf.dispatchEvent(new Event('change'));
+  function applyLoadedSettings(data) {
+    renderWorks(data);
+    localModels = [...new Set([...(data.local_models || []), ...(data.local_gguf ? [data.local_gguf] : [])])];
+    sakuraModels = data.sakura_models || [];
+    defaultModelFile = data.default_model_file || '';
+    if (!dirty.has(backendInput) && !dirty.has(localGguf)) {
+      engine = data.translation_backend === 'openai' ? 'api' : sakuraModels.includes(data.local_gguf) ? 'anime' : 'jav';
+    }
+    showModels(localGguf.value);
+    for (const b of bindings) if (!dirty.has(b.el)) write(b.el, b.load(data));
+    byId('api-key-preview').textContent = data.has_api_key ? `当前已保存密钥：${data.api_key_preview}` : '尚未保存密钥';
+    modelInput.disabled = !data.has_api_key && !data.model;
+    modelInput.placeholder = data.has_api_key ? '点右侧获取' : '先填写 API Key';
+
+    if (!testingProxy && !proxyFields.some((el) => dirty.has(el))) {
+      proxyProto.value = data.proxy_protocol || 'http';
+      if (data.proxy_host) proxyHost.value = data.proxy_host;
+      if (data.proxy_port) proxyPort.value = data.proxy_port;
+      proxyEnabled.checked = Boolean(data.proxy_enabled);
+    }
+    loaded = true;
+    syncUi();
   }
 
-  javBtn.addEventListener('click', () => pickLocalModel(''));
-  animeBtn.addEventListener('click', () => pickLocalModel(sakuraModels[0]));
-  localGguf.addEventListener('change', () => {
-    if (!localGguf.value || sakuraModels.includes(localGguf.value)) {
-      filterVocCheckbox.checked = !localGguf.value;
-      dirtyFields.add(filterVocCheckbox.id);
-    }
-    syncLocalPreset();
+  // --- Sidebar ---
+
+  byId('engine-segmented').addEventListener('click', (ev) => {
+    const btn = ev.target.closest('.seg-btn');
+    if (btn) setEngine(btn.dataset.engine);
   });
-  backendSel.addEventListener('change', syncLocalPreset);
-
-  const translationBindings = [
-    { el: byId('stop-phrase-guard'), key: 'LOCAL_STOP_PHRASE_GUARD', load: d => d.stop_phrase_guard, read: el => el.checked },
-    { el: byId('spicy-fallback'), key: 'LOCAL_SPICY_FALLBACK', load: d => d.spicy_fallback, read: el => el.checked },
-    { el: localGguf, key: 'LOCAL_TRANSLATION_GGUF_PATH', load: (d) => {
-      const selected = d.local_gguf || '';
-      const files = new Set(d.local_models || []);
-      if (selected) files.add(selected);
-      sakuraModels = d.sakura_models || [];
-      javBtn.disabled = false;
-      localGguf.replaceChildren(new Option(d.default_model_file || '默认模型', ''));
-      for (const path of files) localGguf.add(new Option(path.split(/[\\/]/).pop(), path));
-      return selected;
-    } },
-    { el: workSel, key: 'SAKURA_WORK_ID', load: (d) => d.work_id || '' },
-    { el: backendSel, key: 'TRANSLATION_BACKEND', load: (d) => d.translation_backend || 'llamacpp', read: (el) => el.value, afterLoad: syncBackendVisibility },
-    { el: baseUrlInput, key: 'OPENAI_COMPATIBILITY_BASE_URL', load: (d) => d.base_url || 'https://openrouter.ai/api/v1' },
-    { el: modelInput, key: 'LLM_MODEL_NAME', load: (d) => d.model || '', afterLoad: (d) => { modelInput.disabled = !d.has_api_key && !d.model; } },
-    { el: workersInput, key: 'TRANSLATION_MAX_WORKERS', load: (d) => String(d.max_workers || 4), read: (el) => Math.max(1, Math.min(64, Number(el.value || 4))) },
-    { el: targetLangSel, key: 'TARGET_LANG', load: (d) => d.target_lang || '简体中文', read: (el) => el.value, afterLoad: () => syncSubtitleModeLabels(targetLangSel.value) },
-    { el: styleInput, key: 'TRANSLATION_STYLE', load: (d) => d.translation_style ?? '', afterLoad: () => { stylePresetSel.value = resolveStylePreset(styleInput.value); }, styleField: true },
-    { el: termMaleInput, key: 'TRANSLATION_TERM_MALE', load: (d) => d.term_male ?? DEFAULT_TERM_MALE, styleField: true },
-    { el: termFemaleInput, key: 'TRANSLATION_TERM_FEMALE', load: (d) => d.term_female ?? DEFAULT_TERM_FEMALE, styleField: true },
-    { el: glossaryInput, key: 'TRANSLATION_CUSTOM_GLOSSARY', load: (d) => formatGlossaryForTextarea(d.custom_glossary ?? ''), styleField: true },
-  ];
-
-  for (const b of [{ el: apiKeyInput }, ...translationBindings]) {
-    const markDirty = () => {
-      dirtyFields.add(b.el.id);
-      syncDirtyUi();
-      if (b.styleField) {
-        if (b.el === styleInput) stylePresetSel.value = resolveStylePreset(styleInput.value);
-        syncStyleUi();
-      }
-    };
-    b.el.addEventListener('input', markDirty);
-    b.el.addEventListener('change', markDirty);
+  modelInput.addEventListener('input', () => dirty.add(modelInput));
+  for (const el of [localGguf, modelInput, targetLangSel, workSel]) {
+    el.addEventListener('change', () => {
+      dirty.add(el);
+      if (el === targetLangSel) englishElsewhere = false;
+      syncUi();
+      autosave();
+    });
   }
-
+  originalFilter.addEventListener('change', () => {
+    change(filterBox, originalFilter.checked);
+    rememberFilter();
+    autosave();
+  });
   stylePresetSel.addEventListener('change', () => {
     const choice = stylePresetSel.value;
     if (choice === 'custom') {
-      if (tunePanel.hidden) {
-        tuneAutoOpened = true;
-        setTunePanelOpen(true);
-      }
+      dialog.open('engine', stylePresetSel);
       styleInput.focus();
-      syncStyleUi();
       return;
     }
-    styleInput.value = choice === 'natural' ? NATURAL_STYLE_PROMPT : choice === 'spicy' ? SPICY_STYLE_PROMPT : '';
-    if (tuneAutoOpened) {
-      tuneAutoOpened = false;
-      setTunePanelOpen(false);
+    change(styleInput, { natural: NATURAL_STYLE_PROMPT, spicy: SPICY_STYLE_PROMPT }[choice] || '');
+    syncUi();
+    autosave();
+  });
+  for (const [id, page] of [['btn-open-settings', ''], ['btn-open-translation', 'engine'], ['btn-open-subtitle', 'subtitle']]) {
+    byId(id).addEventListener('click', () => dialog.open(page, byId(id)));
+  }
+
+  btnFetchModels.addEventListener('click', async () => {
+    btnFetchModels.disabled = true;
+    try {
+      await flush();
+      const q = encodeURIComponent(baseUrlInput.value.trim());
+      const { data } = await requestJson(`/api/models?base_url=${q}`, { noCoalesce: true });
+      const models = data.models || [];
+      combobox.setOptions(models);
+      modelInput.disabled = false;
+      modelInput.focus();
+      showToast(`已获取 ${models.length} 个可用模型`, 'ok');
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      btnFetchModels.disabled = false;
     }
-    dirtyFields.add('api-translation-style');
-    syncStyleUi();
-    syncDirtyUi();
   });
 
-  btnToggleStyleTune.addEventListener('click', () => {
-    tuneAutoOpened = false;
-    setTunePanelOpen(tunePanel.hidden);
-  });
+  // --- Dialog ---
 
-  btnResetStyle.addEventListener('click', () => {
-    styleInput.value = '';
-    stylePresetSel.value = 'default';
-    dirtyFields.add('api-translation-style');
+  for (const el of [...bindings.map((b) => b.el), ...proxyFields].filter(dialog.contains)) {
+    el.addEventListener('input', () => {
+      dirty.add(el);
+      if (proxyFields.includes(el)) clearProxyTestFeedback();
+      syncUi();
+    });
+  }
+
+  byId('btn-reset-style').addEventListener('click', () => {
+    change(styleInput, '');
     if (isChineseTargetLang(targetLangSel.value)) {
-      termMaleInput.value = DEFAULT_TERM_MALE;
-      termFemaleInput.value = DEFAULT_TERM_FEMALE;
-      dirtyFields.add('api-term-male');
-      dirtyFields.add('api-term-female');
+      change(termMaleInput, DEFAULT_TERM_MALE);
+      change(termFemaleInput, DEFAULT_TERM_FEMALE);
     }
-    syncStyleUi();
-    syncDirtyUi();
+    syncUi();
+  });
+
+  byId('btn-show-key').addEventListener('click', () => {
+    apiKeyInput.type = apiKeyInput.type === 'password' ? 'text' : 'password';
   });
 
   const review = initReviewDialog();
@@ -1033,10 +1261,10 @@ export function initSettingsController() {
     async reloadSettings() {
       applyLoadedSettings((await requestJson('/api/settings', { noCoalesce: true })).data);
     },
-    flushSettings: flushIfDirty,
+    flushSettings: flush,
   });
-  workSel.addEventListener('change', syncTranslationSummary);
-  btnManageWorks.addEventListener('click', () => workDialog.open());
+  byId('btn-manage-works').addEventListener('click', () => workDialog.open());
+  byId('btn-settings-works').addEventListener('click', () => workDialog.open());
 
   byId('btn-jav-candidates').addEventListener('click', async () => {
     try {
@@ -1054,251 +1282,70 @@ export function initSettingsController() {
         })),
       });
       if (!picked) return;
-      glossaryInput.value = [
+      change(glossaryInput, [
         formatGlossaryForTextarea(glossaryInput.value),
         ...picked.map((r) => `${r.source}->${r.target}`),
-      ].filter(Boolean).join('\n');
-      glossaryInput.dispatchEvent(new Event('input'));
-      showToast(`已追加 ${picked.length} 条，保存翻译设置后生效`, 'ok');
+      ].filter(Boolean).join('\n'));
+      syncUi();
+      showToast(`已追加 ${picked.length} 条，点「保存设置」后生效`, 'ok');
     } catch (err) {
       showToast(err.message, 'error');
     }
   });
 
-  backendSel.addEventListener('change', syncBackendVisibility);
-  targetLangSel.addEventListener('change', () => {
-    syncSubtitleModeLabels(targetLangSel.value);
-    syncLocalPreset();
-    syncStyleUi();
-  });
-  if (modeSel) {
-    modeSel.addEventListener('change', syncTranslationSummary);
+  function clearProxyTestFeedback() {
+    proxyResult.textContent = '';
+    proxyResult.className = 'test-feedback';
   }
-
-  filterVocCheckbox.addEventListener('change', async () => {
-    // Keep a preset and its manual override in one settings write.
-    if (dirtyFields.has(filterVocCheckbox.id)) {
-      syncTranslationSummary();
-      return;
-    }
-    const nextVal = Boolean(filterVocCheckbox.checked);
-    savingFilterVoc = true;
-    filterVocCheckbox.disabled = true;
-    try {
-      const { data } = await requestJson('/api/settings', {
-        method: 'POST',
-        body: { SUBTITLE_FILTER_VOCALISATIONS: nextVal },
-      });
-      if (!dirtyFields.has(filterVocCheckbox.id)) {
-        filterVocCheckbox.checked = Boolean(data.filter_vocalisations);
-      }
-      syncTranslationSummary();
-      showToast(
-        filterVocCheckbox.checked ? '已开启语气词过滤' : '已关闭语气词过滤',
-        'ok'
-      );
-    } catch (err) {
-      if (!dirtyFields.has(filterVocCheckbox.id)) filterVocCheckbox.checked = !nextVal;
-      syncTranslationSummary();
-      showToast(err.message, 'error');
-    } finally {
-      savingFilterVoc = false;
-      filterVocCheckbox.disabled = false;
-    }
-  });
-
-  if (stripPunctCheckbox) {
-    stripPunctCheckbox.addEventListener('change', async () => {
-      const nextVal = Boolean(stripPunctCheckbox.checked);
-      savingStripPunct = true;
-      stripPunctCheckbox.disabled = true;
-      try {
-        const { data } = await requestJson('/api/settings', {
-          method: 'POST',
-          body: { SUBTITLE_STRIP_PUNCTUATION: nextVal },
-        });
-        stripPunctCheckbox.checked = Boolean(data.strip_punctuation);
-        syncTranslationSummary();
-        showToast(
-          stripPunctCheckbox.checked ? '已开启去除标点符号' : '已关闭去除标点符号',
-          'ok'
-        );
-      } catch (err) {
-        stripPunctCheckbox.checked = !nextVal;
-        syncTranslationSummary();
-        showToast(err.message, 'error');
-      } finally {
-        savingStripPunct = false;
-        stripPunctCheckbox.disabled = false;
-      }
-    });
-  }
-
-  btnShowKey.addEventListener('click', () => {
-    apiKeyInput.type = apiKeyInput.type === 'password' ? 'text' : 'password';
-  });
-
-  for (const el of [proxyProto, proxyHost, proxyPort]) {
-    el.addEventListener('input', () => {
-      clearProxyTestFeedback();
-      updateProxyUiState();
-    });
-  }
-
-  proxyEnabled.addEventListener('change', async () => {
-    clearProxyTestFeedback();
-    if (proxyEnabled.checked && (!proxyHost.value.trim() || !proxyPort.value.trim())) {
-      proxyEnabled.checked = false;
-      updateProxyUiState();
-      showToast('请先填写代理主机与端口后再开启代理开关', 'warn');
-      return;
-    }
-    try {
-      const payload = proxyEnabled.checked
-        ? {
-            PROXY_ENABLED: true,
-            PROXY_PROTOCOL: proxyProto.value,
-            PROXY_HOST: proxyHost.value.trim(),
-            PROXY_PORT: proxyPort.value.trim(),
-          }
-        : { PROXY_ENABLED: false };
-      await requestJson('/api/settings', { method: 'POST', body: payload });
-      updateProxyUiState();
-      showToast(proxyEnabled.checked ? '网络代理已启用' : '网络代理已关闭', 'ok');
-    } catch (err) {
-      proxyEnabled.checked = !proxyEnabled.checked;
-      updateProxyUiState();
-      showToast(err.message, 'error');
-    }
-  });
 
   btnProxyTest.addEventListener('click', async () => {
     testingProxy = true;
     clearProxyTestFeedback();
     proxyResult.textContent = '正在测试...';
-    updateProxyUiState();
+    syncUi();
+    const tested = { protocol: proxyProto.value, host: proxyHost.value.trim(), port: proxyPort.value.trim() };
     try {
-      const { data } = await requestJson('/api/proxy/test', {
-        method: 'POST',
-        body: {
-          protocol: proxyProto.value,
-          host: proxyHost.value.trim(),
-          port: proxyPort.value.trim(),
-        },
-      });
+      const { data } = await requestJson('/api/proxy/test', { method: 'POST', body: tested });
+      let message = data.message;
       if (data.ok) {
+        for (const el of proxyFields) dirty.add(el);
         proxyEnabled.checked = true;
+        // The server stores a proxy that worked. Then there is nothing left to save or to take back.
+        const { data: now } = await requestJson('/api/settings', { noCoalesce: true });
+        if (now.proxy_enabled && now.proxy_protocol === tested.protocol && now.proxy_host === tested.host && now.proxy_port === tested.port) {
+          for (const el of proxyFields) {
+            dirty.delete(el);
+            beforeEditing.set(el, read(el));
+          }
+          message += '，已保存并启用';
+        }
       }
-      proxyResult.textContent = data.message;
+      proxyResult.textContent = message;
       proxyResult.className = `test-feedback ${data.ok ? 'ok' : 'err'}`;
     } catch (err) {
       proxyResult.textContent = err.message;
       proxyResult.className = 'test-feedback err';
     } finally {
       testingProxy = false;
-      updateProxyUiState();
+      syncUi();
     }
   });
-
-  btnFetchModels.addEventListener('click', async () => {
-    btnFetchModels.disabled = true;
-    try {
-      if (apiKeyInput.value.trim() || dirtyFields.has('api-base-url')) {
-        await saveTranslationSettings(false);
-      }
-      const q = encodeURIComponent(baseUrlInput.value.trim());
-      const { data } = await requestJson(`/api/models?base_url=${q}`, { noCoalesce: true });
-      const models = data.models || [];
-      combobox.setOptions(models);
-      modelInput.disabled = false;
-      modelInput.focus();
-      showToast(`已获取 ${models.length} 个可用模型`, 'ok');
-    } catch (err) {
-      showToast(err.message, 'error');
-    } finally {
-      btnFetchModels.disabled = false;
-    }
-  });
-
-  async function saveTranslationSettings(notify = true) {
-    const payload = {};
-    if (dirtyFields.has(filterVocCheckbox.id)) {
-      payload.SUBTITLE_FILTER_VOCALISATIONS = filterVocCheckbox.checked;
-    }
-    for (const b of translationBindings) {
-      payload[b.key] = b.read ? b.read(b.el) : b.el.value.trim();
-    }
-    if (apiKeyInput.value.trim()) {
-      payload.API_KEY = apiKeyInput.value.trim();
-    }
-    const { data } = await requestJson('/api/settings', { method: 'POST', body: payload });
-    dirtyFields.clear();
-    syncDirtyUi();
-    apiKeyInput.value = '';
-    applyLoadedSettings(data);
-    await refreshModelRequirements(false);
-    if (notify) showToast('翻译设置已保存', 'ok');
-  }
-
-  btnSaveQuick.addEventListener('click', () => btnSave.click());
-  btnSave.addEventListener('click', async () => {
-    btnSave.disabled = true;
-    try {
-      await saveTranslationSettings(true);
-    } catch (err) {
-      showToast(err.message, 'error');
-    } finally {
-      btnSave.disabled = false;
-    }
-  });
-
-  async function flushIfDirty() {
-    if (dirtyFields.size > 0) {
-      await saveTranslationSettings(false);
-    }
-  }
-
-  function applyLoadedSettings(data) {
-    renderWorks(data);
-    for (const b of translationBindings) {
-      if (!dirtyFields.has(b.el.id)) {
-        if (b.el.type === 'checkbox') b.el.checked = b.load(data);
-        else b.el.value = b.load(data);
-        if (b.afterLoad) b.afterLoad(data);
-      }
-    }
-    apiKeyPreview.textContent = data.has_api_key ? `当前已保存密钥：${data.api_key_preview}` : '尚未保存密钥';
-    modelPreview.textContent = data.model ? `当前模型：${data.model}` : '';
-    syncStyleUi();
-
-    if (!savingFilterVoc && !dirtyFields.has(filterVocCheckbox.id)) {
-      filterVocCheckbox.checked = Boolean(data.filter_vocalisations);
-    }
-    if (stripPunctCheckbox && !savingStripPunct) {
-      stripPunctCheckbox.checked = Boolean(data.strip_punctuation);
-    }
-
-    if (!testingProxy) {
-      proxyProto.value = data.proxy_protocol || 'http';
-      if (data.proxy_host) proxyHost.value = data.proxy_host;
-      if (data.proxy_port) proxyPort.value = data.proxy_port;
-      proxyEnabled.checked = Boolean(data.proxy_enabled);
-      updateProxyUiState();
-    }
-    syncLocalPreset();
-    syncDirtyUi();
-  }
 
   return {
     async loadInitial() {
-      loadFormPreferences();
+      loadPrefs();
+      output.restore();
       const { data } = await requestJson('/api/settings');
       applyLoadedSettings(data);
+      rememberFilter();
+      keepLanguageUsable();
+      syncUi();
+      autosave();
       void refreshModelRequirements(true);
     },
-    flushIfDirty,
-    getMaxWorkers() {
-      return Math.max(1, Math.min(64, Number(workersInput.value || 4)));
-    },
+    flushIfDirty: () => flush(),
+    getMaxWorkers,
+    setSources: output.setSources,
+    readOutput: output.read,
   };
 }

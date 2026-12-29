@@ -6,17 +6,19 @@ import {
   applyJobEvent,
   applyJobsSnapshot,
   createJobsState,
+  exportFormat,
+  fileExt,
   hasUnfinishedJobs,
+  isTextSource,
   renderGpuBanner,
   renderJobsView,
 } from './jobs.js';
 import {
   initSettingsController,
   refreshModelRequirements,
-  saveFormPreferences,
   syncModelUpdatePanel,
-  syncSegmentedModeUi,
 } from './settings.js';
+import { initCompareDialog } from './compare.js';
 
 const jobsState = createJobsState();
 let pendingVideoPaths = [];
@@ -24,13 +26,9 @@ let latestUpdateStatus = null;
 let latestModelUpdateStatus = null;
 let appVersionText = '--';
 let jobViewHandlers = {};
-
-function isSrtPath(p) {
-  return String(p || '').trim().toLowerCase().endsWith('.srt');
-}
+let settingsCtrl = null;
 
 function renderPendingQueue() {
-  const box = byId('pending-files-box');
   const countEl = byId('pending-files-count');
   const listEl = byId('pending-files-list');
   const btnSubmit = byId('btn-submit');
@@ -38,16 +36,10 @@ function renderPendingQueue() {
   btnSubmit.disabled = pendingVideoPaths.length === 0;
   btnSubmit.textContent = pendingVideoPaths.length > 0 ? `开始任务 (${pendingVideoPaths.length})` : '开始任务';
 
-  if (pendingVideoPaths.length === 0) {
-    box.hidden = true;
-    listEl.textContent = '';
-    return;
-  }
-  box.hidden = false;
-  const hasSrt = pendingVideoPaths.some(isSrtPath);
-  countEl.textContent = hasSrt
-    ? `待提交 ${pendingVideoPaths.length} 项`
-    : `待提交 ${pendingVideoPaths.length} 个视频`;
+  settingsCtrl.setSources(pendingVideoPaths);
+
+  countEl.textContent = pendingVideoPaths.length ? `待提交 · ${pendingVideoPaths.length}` : '添加文件';
+  byId('btn-clear-pending').hidden = !pendingVideoPaths.length;
   listEl.textContent = '';
   pendingVideoPaths.forEach((p, idx) => {
     const li = document.createElement('li');
@@ -60,16 +52,13 @@ function renderPendingQueue() {
 
     const textWrap = document.createElement('span');
     textWrap.className = 'pending-name-wrap';
+    const extTag = document.createElement('span');
+    extTag.className = 'pending-ext-tag';
+    extTag.textContent = fileExt(name).toUpperCase();
     const nameEl = document.createElement('span');
     nameEl.className = 'pending-name';
     nameEl.textContent = name;
-    textWrap.appendChild(nameEl);
-    if (isSrtPath(p)) {
-      const srtTag = document.createElement('span');
-      srtTag.className = 'pending-ext-tag';
-      srtTag.textContent = 'SRT';
-      textWrap.appendChild(srtTag);
-    }
+    textWrap.append(extTag, nameEl);
     if (parent) {
       const parentEl = document.createElement('span');
       parentEl.className = 'pending-parent';
@@ -97,7 +86,7 @@ function addVideoPaths(paths) {
   if (!Array.isArray(paths) || !paths.length) return;
   const existing = new Set(pendingVideoPaths.map((p) => p.toLowerCase()));
   let added = 0;
-  let addedSrt = 0;
+  let addedTexts = 0;
   for (const raw of paths) {
     const cleaned = String(raw || '').trim();
     if (!cleaned) continue;
@@ -106,12 +95,12 @@ function addVideoPaths(paths) {
       existing.add(key);
       pendingVideoPaths.push(cleaned);
       added += 1;
-      if (isSrtPath(cleaned)) addedSrt += 1;
+      if (isTextSource(cleaned)) addedTexts += 1;
     }
   }
   renderPendingQueue();
   if (added > 0) {
-    showToast(addedSrt > 0 ? `已添加 ${added} 个文件` : `已添加 ${added} 个视频文件`, 'ok');
+    showToast(addedTexts > 0 ? `已添加 ${added} 个文件` : `已添加 ${added} 个视频文件`, 'ok');
   }
 }
 
@@ -201,8 +190,8 @@ function initConflictModal() {
       const newCount = Number(preflight.new_count || 0);
       const hasBatchDup = (preflight.existing || []).some((it) => it.reason === 'batch' || it.reason === 'active');
       summaryEl.textContent = hasBatchDup
-        ? `已选择 ${total} 个文件，其中 ${existingCount} 个存在目标字幕冲突（已有文件或同输出名撞车），${newCount} 个无冲突。`
-        : `已选择 ${total} 个文件，其中 ${existingCount} 个目标位置已存在同名字幕，${newCount} 个待处理。`;
+        ? `已选择 ${total} 个文件，其中 ${existingCount} 个存在输出冲突（已有文件或输出同名），${newCount} 个无冲突。`
+        : `已选择 ${total} 个文件，其中 ${existingCount} 个目标位置已存在同名文件，${newCount} 个待处理。`;
       detailsEl.open = false;
       detailsSummaryEl.textContent = `查看存在冲突的 ${existingCount} 个文件`;
       filesListEl.textContent = '';
@@ -234,6 +223,7 @@ function initReexportModal() {
   const segEl = byId('reexport-mode-segmented');
   const modeInput = byId('reexport-mode');
   const noTrHintEl = byId('reexport-no-tr-hint');
+  const formatEl = byId('reexport-format');
   const outDirInput = byId('reexport-output-dir');
 
   let activeJob = null;
@@ -299,7 +289,7 @@ function initReexportModal() {
         method: 'POST',
         body: { mode: modeInput.value, output_dir: outDir },
       });
-      showToast(`已另存字幕 -> ${data.output_name || data.output_path}`, 'ok');
+      showToast(`已另存 -> ${data.output_name || data.output_path}`, 'ok');
       busy = false;
       close();
     } catch (err) {
@@ -307,7 +297,7 @@ function initReexportModal() {
     } finally {
       busy = false;
       btnConfirm.disabled = false;
-      btnConfirm.textContent = '导出字幕';
+      btnConfirm.textContent = '导出';
     }
   });
 
@@ -316,16 +306,9 @@ function initReexportModal() {
       activeJob = job;
       titleEl.textContent = job.video_name || job.id;
       const hasTr = Boolean(job.archive_has_translation);
-      const langLabel = job.target_lang || '简体中文';
-      const btnZh = segEl.querySelector('[data-mode="zh"]');
-      const btnBi = segEl.querySelector('[data-mode="bilingual"]');
-      if (btnZh) {
-        btnZh.textContent = langLabel;
-        btnZh.disabled = !hasTr;
-      }
-      if (btnBi) {
-        btnBi.disabled = !hasTr;
-      }
+      for (const mode of ['zh', 'bilingual']) segEl.querySelector(`[data-mode="${mode}"]`).disabled = !hasTr;
+      const { ext, noun } = exportFormat(job);
+      formatEl.textContent = `沿用任务的格式：${ext.toUpperCase()} ${noun}${hasTr ? `，译文为${job.target_lang || '简体中文'}` : ''}。`;
       noTrHintEl.hidden = hasTr;
       setMode(hasTr ? (job.mode === 'bilingual' ? 'bilingual' : 'zh') : 'ja_only');
       outDirInput.value = job.output_dir || '';
@@ -549,13 +532,12 @@ function initMuxModal() {
   };
 }
 
-function initFilePickerAndSubmit(settingsCtrl, conflictModal) {
+function initFilePickerAndSubmit(conflictModal) {
   const dropZone = byId('drop-zone');
   const btnFolder = byId('btn-add-folder');
   const btnBrowseOutDir = byId('btn-browse-output-dir');
   const btnClearPending = byId('btn-clear-pending');
   const btnSubmit = byId('btn-submit');
-  const modeSel = byId('r-mode');
   const outDirInput = byId('f-output-dir');
   let picking = false;
 
@@ -576,7 +558,7 @@ function initFilePickerAndSubmit(settingsCtrl, conflictModal) {
         body: { paths: rawPaths },
       });
       if (!(data.paths || []).length) {
-        showToast('拖入的内容中没有支持的视频或 SRT 文件', 'info');
+        showToast('拖入的内容中没有支持的视频、字幕或 TXT 文件', 'info');
       } else {
         addVideoPaths(data.paths);
       }
@@ -629,7 +611,7 @@ function initFilePickerAndSubmit(settingsCtrl, conflictModal) {
         const { data } = await requestJson('/api/pick-output-dir', { method: 'POST' });
         if (data && data.path) {
           outDirInput.value = data.path;
-          saveFormPreferences();
+          outDirInput.dispatchEvent(new Event('change'));
         }
       } catch (err) {
         showToast(err.message, 'error');
@@ -645,7 +627,7 @@ function initFilePickerAndSubmit(settingsCtrl, conflictModal) {
     try {
       const { data } = await requestJson('/api/pick-folder', { method: 'POST' });
       if (!(data.paths || []).length) {
-        showToast('未在所选文件夹中找到支持的视频文件', 'info');
+        showToast('未在所选文件夹中找到支持的视频、字幕或 TXT 文件', 'info');
       } else {
         addVideoPaths(data.paths);
       }
@@ -661,41 +643,18 @@ function initFilePickerAndSubmit(settingsCtrl, conflictModal) {
     renderPendingQueue();
   });
 
-  const segEl = byId('mode-segmented');
-  if (segEl) {
-    segEl.addEventListener('click', (ev) => {
-      const btn = ev.target.closest('.seg-btn');
-      if (!btn || !btn.dataset.mode) return;
-      modeSel.value = btn.dataset.mode;
-      syncSegmentedModeUi(modeSel.value);
-      modeSel.dispatchEvent(new Event('change', { bubbles: true }));
-    });
-  }
-  modeSel.addEventListener('change', () => {
-    syncSegmentedModeUi(modeSel.value);
-    saveFormPreferences();
-  });
-  outDirInput.addEventListener('change', saveFormPreferences);
-
   btnSubmit.addEventListener('click', async () => {
     if (!pendingVideoPaths.length) return;
-    const mode = modeSel.value;
-    if (mode === 'ja_only' && pendingVideoPaths.some(isSrtPath)) {
-      showToast('导入日文 SRT 仅支持翻译导出，请先切换为译文或双语模式', 'warn', 4500);
-      return;
-    }
     btnSubmit.disabled = true;
-    saveFormPreferences();
-    const outDir = outDirInput.value.trim();
     try {
+      const output = settingsCtrl.readOutput();
       await settingsCtrl.flushIfDirty();
       let onExists = 'rename';
       const { data: preflight } = await requestJson('/api/jobs/preflight', {
         method: 'POST',
         body: {
           video_paths: pendingVideoPaths,
-          mode,
-          output_dir: outDir,
+          ...output,
         },
       });
       if (preflight && Number(preflight.existing_count || 0) > 0) {
@@ -710,8 +669,7 @@ function initFilePickerAndSubmit(settingsCtrl, conflictModal) {
         method: 'POST',
         body: {
           video_paths: pendingVideoPaths,
-          mode,
-          output_dir: outDir,
+          ...output,
           max_workers: settingsCtrl.getMaxWorkers(),
           on_exists: onExists,
         },
@@ -721,7 +679,7 @@ function initFilePickerAndSubmit(settingsCtrl, conflictModal) {
       const skippedCount = Number(created?.skipped_count || 0);
       const createdCount = Array.isArray(created?.ids) ? created.ids.length : 0;
       if (skippedCount > 0) {
-        showToast(`已提交 ${createdCount} 个任务，跳过 ${skippedCount} 个已有字幕的文件`, 'ok');
+        showToast(`已提交 ${createdCount} 个任务，跳过 ${skippedCount} 个已有输出的文件`, 'ok');
       }
       await fetchFullJobsSnapshot();
     } catch (err) {
@@ -922,7 +880,7 @@ function initUpdateModal() {
     }
   }
 
-  trigger.addEventListener('click', async () => {
+  async function open() {
     modal.hidden = false;
     const blockedHint = byId('update-blocked-hint');
     if (blockedHint) blockedHint.hidden = !hasUnfinishedJobs(jobsState);
@@ -936,13 +894,18 @@ function initUpdateModal() {
     } catch (err) {
       showToast(err.message, 'error');
     }
-  });
+  }
+  trigger.addEventListener('click', open);
+  byId('btn-settings-models').addEventListener('click', open);
 
   btnClose.addEventListener('click', () => {
     modal.hidden = true;
   });
   modal.addEventListener('click', (ev) => {
     if (ev.target === modal) modal.hidden = true;
+  });
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') modal.hidden = true;
   });
 
   btnCheck.addEventListener('click', async () => {
@@ -1367,12 +1330,14 @@ function createStorageController() {
     }
   }
 
-  btnTrigger.addEventListener('click', () => {
+  function open() {
     modal.hidden = false;
     advDetailsEl.open = false;
     resetConfirm();
     refreshSummary({ showLoading: true });
-  });
+  }
+  btnTrigger.addEventListener('click', open);
+  byId('btn-settings-storage').addEventListener('click', open);
 
   function tryCloseModal() {
     if (cleaning) return;
@@ -1453,14 +1418,18 @@ async function bootstrapApp() {
   const conflictModal = initConflictModal();
   const reexportModal = initReexportModal();
   const muxModal = initMuxModal();
+  const compareDialog = initCompareDialog();
 
-  const settingsCtrl = initSettingsController();
+  settingsCtrl = initSettingsController();
   jobViewHandlers = {
     onOpenSaveAs(job) {
       reexportModal.open(job);
     },
     onOpenMux(job) {
       muxModal.open(job);
+    },
+    onOpenCompare(job) {
+      compareDialog.open(job);
     },
     async onRetranslate(job, mode) {
       try {
@@ -1488,7 +1457,7 @@ async function bootstrapApp() {
       }
     },
   };
-  initFilePickerAndSubmit(settingsCtrl, conflictModal);
+  initFilePickerAndSubmit(conflictModal);
 
   try {
     const { data: cfg } = await requestJson('/api/config');

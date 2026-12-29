@@ -134,7 +134,7 @@ STORAGE_CATEGORIES: tuple[StorageCategorySpec, ...] = (
         id="outputs",
         group="advanced",
         label="历史任务归档",
-        description="仅清理软件内部归档副本（自动保留未完成/导出失败任务与含自定义文件的目录），不影响已导出 .srt。",
+        description="仅清理软件内部归档副本（自动保留未完成/导出失败任务与含自定义文件的目录），不影响已导出的字幕或文本。",
         default_checked=False,
     ),
 )

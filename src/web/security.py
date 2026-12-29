@@ -13,7 +13,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from core.media import INPUT_EXTENSIONS, VIDEO_EXTENSIONS
+from core.media import INPUT_EXTENSIONS, SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS
 
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
@@ -166,6 +166,7 @@ def scan_video_folder(folder: Path, *, max_depth: int = 4, limit: int = 500) -> 
     if not root.is_dir():
         raise FileNotFoundError(f"文件夹不存在：{root}")
     found: list[Path] = []
+    documents: list[Path] = []
 
     def _walk(curr: Path, depth: int) -> None:
         if depth > max_depth or len(found) >= limit:
@@ -180,28 +181,33 @@ def scan_video_folder(folder: Path, *, max_depth: int = 4, limit: int = 500) -> 
             if entry.name.startswith("."):
                 continue
             if entry.is_dir():
-                if entry.name.upper() in {"BACKUP", "CLIPINF", "PLAYLIST", "META", "AUXDATA"}:
+                if entry.name.upper() in {"BACKUP", "CLIPINF", "PLAYLIST", "META", "AUXDATA", "译文"}:
                     continue
                 _walk(entry, depth + 1)
-            elif entry.is_file() and entry.suffix.lower() in VIDEO_EXTENSIONS:
-                found.append(entry.resolve())
+            elif entry.is_file():
+                if entry.suffix.lower() in VIDEO_EXTENSIONS:
+                    found.append(entry.resolve())
+                elif entry.suffix.lower() in SUBTITLE_EXTENSIONS and len(documents) < limit:
+                    documents.append(entry.resolve())
 
     _walk(root, 0)
-    return [str(p) for p in found]
+    # Avoid importing existing sidecars alongside videos.
+    return [str(p) for p in (found or documents)]
 
 
 def pick_native_videos() -> list[str]:
     if os.name != "nt":
         return []
     video_exts = ";".join(f"*{e}" for e in sorted(VIDEO_EXTENSIONS))
+    doc_exts = ";".join(f"*{e}" for e in sorted(SUBTITLE_EXTENSIONS))
     all_exts = ";".join(f"*{e}" for e in sorted(INPUT_EXTENSIONS))
     script = (
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
         "Add-Type -AssemblyName System.Windows.Forms; "
         "$dlg = New-Object System.Windows.Forms.OpenFileDialog; "
         "$dlg.Multiselect = $true; "
-        "$dlg.Title = '选择视频或日文 SRT 文件'; "
-        f"$dlg.Filter = '视频与字幕 ({all_exts})|{all_exts}|视频文件 ({video_exts})|{video_exts}|日文字幕 (*.srt)|*.srt|所有文件 (*.*)|*.*'; "
+        "$dlg.Title = '选择视频、日文字幕或文本'; "
+        f"$dlg.Filter = '视频、字幕与文本 ({all_exts})|{all_exts}|视频文件 ({video_exts})|{video_exts}|日文字幕与文本|{doc_exts}|所有文件 (*.*)|*.*'; "
         "if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { "
         "  ConvertTo-Json -Compress @($dlg.FileNames) "
         "} else { '[]' }"
@@ -218,7 +224,7 @@ def pick_native_videos() -> list[str]:
     if not raw:
         return []
     parsed = json.loads(raw)
-    return [str(Path(p).resolve()) for p in parsed if isinstance(p, str) and p.strip()]
+    return resolve_dropped_video_paths([p for p in parsed if isinstance(p, str)])
 
 
 def pick_native_directory(title: str = "选择文件夹") -> str:
@@ -248,14 +254,14 @@ def pick_native_directory(title: str = "选择文件夹") -> str:
 
 
 def pick_native_folder() -> list[str]:
-    selected = pick_native_directory("选择包含视频文件的文件夹")
+    selected = pick_native_directory("选择文件夹（优先视频，没有视频时导入字幕和 TXT）")
     if not selected:
         return []
     return scan_video_folder(Path(selected))
 
 
 def resolve_dropped_video_paths(raw_paths: list[str]) -> list[str]:
-    """Expand dropped files (video or `.srt`) and folders (video only) into resolved paths."""
+    """Expand dropped files and folders into resolved paths."""
     found: list[str] = []
     seen: set[str] = set()
     for raw in raw_paths:

@@ -60,6 +60,7 @@ from core.store import (
     NewJobRequest,
     compute_output_srt_path,
     compute_unique_output_srt_path,
+    next_translation_path,
     plan_batch_outputs,
 )
 from pipeline.job_options import freeze_job_options, pinned_model_files
@@ -174,6 +175,7 @@ def _validate_explicit_output_srt(
     raw_output: str,
     *,
     protected_inputs: set[str],
+    source: Path,
     forbidden_dir: Path | None = None,
     json_output: bool,
     stream: bool,
@@ -181,15 +183,19 @@ def _validate_explicit_output_srt(
     out_path = Path(raw_output).expanduser().resolve()
     if out_path.is_dir():
         rc = _emit_error(
-            f"--output 必须是目标 .srt 文件路径，不能是目录：{out_path}",
+            f"--output 必须是目标文件路径，不能是目录：{out_path}",
             code="INVALID_ARGS",
             json_output=json_output,
             stream=stream,
         )
         return (None, rc)
-    if out_path.suffix.lower() != ".srt":
+    ext = source.suffix.lower()
+    allowed = {ext} if ext in SUBTITLE_EXTENSIONS else set()
+    if ext != ".txt":
+        allowed.add(".srt")
+    if out_path.suffix.lower() not in allowed:
         rc = _emit_error(
-            f"--output 目标文件必须以 .srt 结尾：{out_path}",
+            f"--output 目标文件必须以 {'/'.join(sorted(allowed))} 结尾：{out_path}",
             code="INVALID_ARGS",
             json_output=json_output,
             stream=stream,
@@ -444,17 +450,17 @@ def _build_parser() -> _JsonFriendlyArgumentParser:
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
     # --- run ---
-    p_run = sub.add_parser("run", help="无头处理一个或多个视频、目录或日文 SRT 并导出字幕")
-    p_run.add_argument("videos", nargs="+", help="输入视频文件、目录或日文 .srt 文件路径")
+    p_run = sub.add_parser("run", help="无头处理一个或多个视频、目录、日文字幕或 TXT 并导出")
+    p_run.add_argument("videos", nargs="+", help="输入视频文件、目录或日文 .srt/.ass/.ssa/.vtt/.txt 文件路径")
     p_run.add_argument("--recursive", "-r", action="store_true", help="输入为目录时递归扫描子目录中的视频")
     p_run.add_argument("--mode", choices=VALID_SUBTITLE_MODES, default="zh", help="字幕输出模式")
-    p_run.add_argument("--output", default="", help="单文件模式下的精确目标 .srt 路径（不可与 --output-dir 同用）")
+    p_run.add_argument("--output", default="", help="单文件模式下的精确目标文件路径（不可与 --output-dir 同用）")
     p_run.add_argument("--output-dir", default="", help="输出目录（默认保存到源文件所在目录）")
     p_run.add_argument(
         "--on-exists",
         choices=("overwrite", "skip", "rename"),
-        default="overwrite",
-        help="目标字幕已存在时的处理策略：overwrite（默认覆盖）/ skip（跳过）/ rename（另存新名）",
+        default=None,
+        help="目标已存在时默认自动编号另存（rename），也可跳过（skip）或覆盖（overwrite）",
     )
     _add_common_override_args(p_run, include_asr=True)
     p_run.add_argument("--dry-run", action="store_true", help="仅预演输入展开、目标路径、冲突与生效参数，不执行推理")
@@ -492,16 +498,16 @@ def _build_parser() -> _JsonFriendlyArgumentParser:
     p_jsub.add_argument("job_id", help="任务 ID")
     p_jsub.add_argument("--json", action="store_true", dest="json_output", help="输出 JSON 格式")
 
-    p_jrex = jobs_sub.add_parser("reexport", help="基于内部归档重新格式化并导出 SRT（无需 GPU）")
+    p_jrex = jobs_sub.add_parser("reexport", help="基于内部归档重新格式化并导出（无需 GPU）")
     p_jrex.add_argument("job_id", help="源任务 ID")
     p_jrex.add_argument("--mode", choices=VALID_SUBTITLE_MODES, default="", help="导出模式（默认沿用源任务模式）")
-    p_jrex.add_argument("--output", default="", help="精确目标 .srt 路径（不可与 --output-dir 同用）")
+    p_jrex.add_argument("--output", default="", help="精确目标文件路径（不可与 --output-dir 同用）")
     p_jrex.add_argument("--output-dir", default="", help="输出目录（默认沿用源任务输出目录）")
     p_jrex.add_argument(
         "--on-exists",
         choices=("overwrite", "skip", "rename"),
-        default=None,
-        help="目标已存在策略（未指定时：沿用原输出路径覆盖，新路径自动编号另存）",
+        default="rename",
+        help="目标已存在时默认自动编号另存（rename），也可跳过（skip）或覆盖（overwrite）",
     )
     p_jrex.add_argument(
         "--strip-punctuation",
@@ -539,13 +545,13 @@ def _build_parser() -> _JsonFriendlyArgumentParser:
     p_jrt = jobs_sub.add_parser("retranslate", help="基于历史归档跳过识别，按当前或单次覆盖参数重新翻译")
     p_jrt.add_argument("job_id", help="源任务 ID")
     p_jrt.add_argument("--mode", choices=("zh", "bilingual"), default="", help="输出模式（zh 或 bilingual）")
-    p_jrt.add_argument("--output", default="", help="精确目标 .srt 路径（不可与 --output-dir 同用）")
+    p_jrt.add_argument("--output", default="", help="精确目标文件路径（不可与 --output-dir 同用）")
     p_jrt.add_argument("--output-dir", default="", help="输出目录（默认沿用源任务输出目录）")
     p_jrt.add_argument(
         "--on-exists",
         choices=("overwrite", "skip", "rename"),
-        default=None,
-        help="目标已存在策略（未指定时：沿用原输出路径覆盖，新路径自动编号另存）",
+        default="rename",
+        help="目标已存在时默认自动编号另存（rename），也可跳过（skip）或覆盖（overwrite）",
     )
     _add_common_override_args(p_jrt, include_asr=False)
     p_jrt.add_argument("--dry-run", action="store_true", help="仅预演重译目标路径与生效参数，不执行推理")
@@ -1160,6 +1166,7 @@ def _handle_jobs(ws: WorkspacePaths, settings: SettingsManager, args: argparse.N
         if args.output:
             target_srt_opt, out_rc = _validate_explicit_output_srt(
                 args.output,
+                source=vp,
                 protected_inputs=protected_for_explicit,
                 forbidden_dir=ws.outputs_dir,
                 json_output=args.json_output,
@@ -1191,6 +1198,7 @@ def _handle_jobs(ws: WorkspacePaths, settings: SettingsManager, args: argparse.N
                     mode=mode,
                     target_lang=str(job.get("target_lang") or "简体中文"),
                     job_kind=str(job.get("job_kind") or "video"),
+                    output_format="srt" if orig_out_str.lower().endswith(".srt") else "source",
                 )
             if target_srt.is_relative_to(ws.outputs_dir.resolve()):
                 return _emit_error(
@@ -1205,15 +1213,8 @@ def _handle_jobs(ws: WorkspacePaths, settings: SettingsManager, args: argparse.N
                     json_output=args.json_output,
                 )
 
-        orig_out_str = str(job.get("output_path") or "").strip()
-        same_target_as_orig = bool(
-            orig_out_str
-            and str(target_srt).lower() == str(Path(orig_out_str).expanduser().resolve()).lower()
-        )
-        eff_on_exists = args.on_exists or ("overwrite" if same_target_as_orig else "rename")
-
         reserved_outs = store.active_output_srt_norms()
-        if str(target_srt).lower() in reserved_outs and eff_on_exists == "overwrite":
+        if str(target_srt).lower() in reserved_outs and args.on_exists == "overwrite":
             return _emit_error(
                 f"目标路径与进行中任务冲突：{target_srt}。请改用 --on-exists rename 或指定其他路径。",
                 code="OUTPUT_CONFLICT",
@@ -1233,7 +1234,7 @@ def _handle_jobs(ws: WorkspacePaths, settings: SettingsManager, args: argparse.N
                     mode=mode,
                     target_srt_path=target_srt,
                     target_lang=str(job.get("target_lang") or ""),
-                    on_exists=eff_on_exists,
+                    on_exists=args.on_exists,
                     protected_norms=protected,
                     reserved_output_norms=reserved_outs,
                     strip_punctuation=strip_punct,
@@ -1267,7 +1268,8 @@ def _handle_jobs(ws: WorkspacePaths, settings: SettingsManager, args: argparse.N
         if args.json_output:
             _emit_json(out_payload)
         else:
-            print(f"已重新导出 {cue_count} 条字幕 -> {actual_dest}")
+            unit = "段文本" if actual_dest.suffix.lower() == ".txt" else "条字幕"
+            print(f"已重新导出 {cue_count} {unit} -> {actual_dest}")
         return 0
     finally:
         store.close()
@@ -1336,6 +1338,7 @@ def _plan_retranslate_request(
     if args.output:
         base_srt_opt, out_rc = _validate_explicit_output_srt(
             args.output,
+            source=src_video,
             protected_inputs=protected_inputs,
             forbidden_dir=ws.outputs_dir,
             json_output=args.json_output,
@@ -1353,6 +1356,7 @@ def _plan_retranslate_request(
             mode=mode,
             target_lang=target_lang,
             job_kind="retranslate",
+            output_format="srt" if orig_out_str.lower().endswith(".srt") else "source",
         )
     if not args.output and base_srt.is_relative_to(ws.outputs_dir.resolve()):
         rc = _emit_error(
@@ -1371,12 +1375,6 @@ def _plan_retranslate_request(
         )
         return (None, None, rc)
 
-    same_target_as_orig = bool(
-        orig_out_str
-        and str(base_srt).lower() == str(Path(orig_out_str).expanduser().resolve()).lower()
-    )
-    eff_on_exists = args.on_exists or ("overwrite" if same_target_as_orig else "rename")
-
     norm = str(base_srt).lower()
     in_active = norm in active_outs
     on_disk = base_srt.is_file()
@@ -1384,11 +1382,14 @@ def _plan_retranslate_request(
     resolved_srt: Path | None = base_srt
     skipped = False
     if conflict_reason:
-        if eff_on_exists == "skip":
+        if args.on_exists == "skip":
             resolved_srt = None
             skipped = True
-        elif eff_on_exists == "rename":
-            resolved_srt = compute_unique_output_srt_path(base_srt, active_outs | protected_srts)
+        elif args.on_exists == "rename":
+            if args.output:
+                resolved_srt = compute_unique_output_srt_path(base_srt, active_outs | protected_srts)
+            else:
+                resolved_srt = next_translation_path(base_srt, src_video, active_outs | protected_srts)
         elif in_active:
             rc = _emit_error(
                 f"输出路径与队列中未结束任务冲突：{base_srt}。请使用 --on-exists rename 或指定其他路径。",
@@ -1404,7 +1405,7 @@ def _plan_retranslate_request(
         "mode": mode,
         "base_srt": str(base_srt),
         "output_path": str(resolved_srt) if resolved_srt is not None else str(base_srt),
-        "on_exists": eff_on_exists,
+        "on_exists": args.on_exists,
         "conflict": bool(conflict_reason),
         "conflict_reason": conflict_reason,
         "skipped": skipped,
@@ -1422,7 +1423,7 @@ def _plan_retranslate_request(
         job_kind="retranslate",
         source_generation_dir=str(gen_dir),
         explicit_output_srt=str(resolved_srt),
-        on_exists=eff_on_exists,
+        on_exists=args.on_exists,
     )
     return (info, req, 0)
 
@@ -1835,6 +1836,7 @@ def _plan_run_requests(
         protected_inputs = set(protected_srts) | {str(inp).lower()}
         out_path_opt, out_rc = _validate_explicit_output_srt(
             args.output,
+            source=inp,
             protected_inputs=protected_inputs,
             forbidden_dir=ws.outputs_dir,
             json_output=args.json_output,
@@ -1853,7 +1855,7 @@ def _plan_run_requests(
             if args.on_exists == "skip":
                 resolved = None
                 skipped = True
-            elif args.on_exists == "rename":
+            elif args.on_exists == "rename" or (args.on_exists is None and not in_active):
                 resolved = compute_unique_output_srt_path(out_path, active_outs | protected_srts)
             elif in_active:
                 has_blocking_conflict = True
@@ -1903,7 +1905,7 @@ def _plan_run_requests(
                     max_workers=workers,
                     job_kind="srt" if is_srt else "video",
                     explicit_output_srt=str(resolved),
-                    on_exists=args.on_exists,
+                    on_exists=args.on_exists or "rename",
                 )
             )
     else:
@@ -1917,7 +1919,7 @@ def _plan_run_requests(
             active_input_srt_norms=active_in_srts,
         )
         for item in planned:
-            is_blocking = item.conflict_reason in ("batch", "active") and not item.skipped and args.on_exists == "overwrite"
+            is_blocking = item.conflict_reason in ("batch", "active") and not item.skipped and args.on_exists in (None, "overwrite")
             dry_items.append(
                 {
                     "input_path": str(item.input_path),
@@ -1978,7 +1980,7 @@ def _plan_run_requests(
                     max_workers=workers,
                     job_kind=item.job_kind,
                     explicit_output_srt=explicit_out,
-                    on_exists=args.on_exists,
+                    on_exists=args.on_exists or "rename",
                 )
             )
     return (reqs, pre_skipped, dry_items, has_blocking_conflict, 0)
@@ -2013,7 +2015,7 @@ def _handle_run(ws: WorkspacePaths, settings: SettingsManager, args: argparse.Na
 
     for vp in raw_paths:
         if vp.suffix.lower() in SUBTITLE_EXTENSIONS and args.mode == "ja_only":
-            msg = f"[{vp.name}] 导入日文 SRT 仅支持译文或双语模式，无法使用 --mode ja_only"
+            msg = f"[{vp.name}] 导入字幕或文本仅支持译文或双语模式，无法使用 --mode ja_only"
             return _emit_error(msg, code="INVALID_MODE", json_output=args.json_output, stream=stream)
 
     snap = settings.current()
@@ -2046,7 +2048,7 @@ def _handle_run(ws: WorkspacePaths, settings: SettingsManager, args: argparse.Na
             "source_lang": eff_snap.asr_source_lang,
             "target_lang": target_lang,
             "max_workers": workers,
-            "on_exists": args.on_exists,
+            "on_exists": args.on_exists or "rename",
             "overrides": _mask_overrides_for_output(overrides),
             "items": dry_items,
         }
@@ -2058,7 +2060,7 @@ def _handle_run(ws: WorkspacePaths, settings: SettingsManager, args: argparse.Na
                 f"源语言={eff_snap.asr_source_lang or '默认(日语)'}，目标语言={target_lang}）"
             )
             for item in dry_items:
-                tag = "SKIP" if item["skipped"] else ("CONFLICT" if item["conflict_reason"] in ("batch", "active") and args.on_exists == "overwrite" else "PLAN")
+                tag = "SKIP" if item["skipped"] else ("CONFLICT" if item["conflict_reason"] in ("batch", "active") and args.on_exists in (None, "overwrite") else "PLAN")
                 print(f"  [{tag}] {item['input_path']} -> {item['output_path']}")
         return 0 if not has_blocking_conflict else 2
 

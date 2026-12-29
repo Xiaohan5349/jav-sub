@@ -119,13 +119,20 @@ def test_resolve_dropped_video_paths_expands_folders_and_filters_extensions(tmp_
     sub.mkdir()
     v1 = tmp_path / "sample-a.mp4"
     v2 = sub / "sample-b.mkv"
-    ignored = sub / "readme.txt"
+    ignored = sub / "readme.pdf"
     v1.write_bytes(b"a")
     v2.write_bytes(b"b")
     ignored.write_text("hi", encoding="utf-8")
 
     resolved = resolve_dropped_video_paths([str(v1), str(sub), str(ignored), str(v1)])
     assert resolved == [str(v1.resolve()), str(v2.resolve())]
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    files = [docs / f"sample.{ext}" for ext in ("ass", "srt", "ssa", "txt", "vtt")]
+    for path in files:
+        path.write_bytes(b"example")
+    assert resolve_dropped_video_paths([str(docs)]) == [str(p) for p in files]
+    assert resolve_dropped_video_paths([str(tmp_path)]) == [str(v2.resolve()), str(v1.resolve())]
 
 
 def test_cli_cmd_propagates_nonzero_exit_code_and_bootstrap_doctor_and_gui_failure(
