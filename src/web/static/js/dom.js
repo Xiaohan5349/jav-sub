@@ -181,7 +181,6 @@ export function createModelCombobox(inputEl, listEl) {
   return {
     setOptions(models) {
       allModels = Array.isArray(models) ? models.slice() : [];
-      inputEl.disabled = allModels.length === 0 && !inputEl.value;
     },
   };
 }

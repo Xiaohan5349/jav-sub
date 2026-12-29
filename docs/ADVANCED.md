@@ -27,6 +27,7 @@
 | `--keep-console` | 打开主窗口后保留控制台，便于查看实时日志 |
 | `--no-window` | 仅启动本地 HTTP / SSE 服务，不打开桌面窗口（用于外部工具对接） |
 | `--proxy <地址>` | 指定本次启动使用的 HTTP / HTTPS / SOCKS5 代理 |
+| `--cn-mirror` | 开启国内镜像加速（依赖与模型下载），自动保存到 `config/config.json` |
 | `--yes` | 安装、自检和升级过程中跳过交互确认 |
 | `--reinstall` | 重新安装 `.venv` 运行环境 |
 | `--install-only` | 仅执行安装、自检或升级，不打开主窗口 |
@@ -35,12 +36,41 @@
 
 ### 下载慢或连接失败
 
-首次启动时程序会测速并询问是否配置代理。安装完成后，也可在控制台左侧展开 **网络代理**，选择 `http`、`https` 或 `socks5`，填写主机与端口后开启开关，点击 **测试连接** 验证 Hugging Face 连通性；如需使用 Hugging Face 镜像站，可在 `config/config.json` 中设置 `HF_ENDPOINT`。启动时也可直接通过命令行传入代理：
+首次启动时程序会自动测速：若直连较慢或超时，可直接输入 `m` 开启 **国内镜像加速**，或输入 `y` 配置本地代理（也可在命令行直接执行 `.\jav-sub-cli.cmd --cn-mirror` 或 `.\jav-sub-cli.cmd --proxy <地址>`）。
+
+安装完成后，也可在控制台左侧展开 **网络设置**：
+
+- **国内镜像加速**（配置键 `CN_MIRROR_ENABLED`，默认关闭，可与网络代理同时开启）：
+  - Python 依赖与运行时使用清华 PyPI 与南京大学 / 阿里云国内镜像（保持锁定哈希校验）；
+  - 本地翻译模型 `Hy-MT3-7B-GGUF` 优先通过魔搭社区腾讯官方仓国内镜像下载并校验 SHA-256，失败自动回退 Hugging Face；
+  - 语音识别模型默认切换至 `https://hf-mirror.com`（若在 `config/config.json` 中显式填写了 `HF_ENDPOINT`，始终以手动填写地址为最高优先级）；
+  - 模型与运行库下载均支持 HTTP `Range` 断点续传，中断后再次运行可从已下载进度继续。
+- **网络代理**：选择 `http`、`https` 或 `socks5`，填写主机与端口后开启开关，点击 **测试连接** 验证连通性；也可通过命令行临时传入：
 
 ```powershell
+.\jav-sub-cli.cmd --cn-mirror
 .\jav-sub-cli.cmd --proxy http://127.0.0.1:7890
 .\jav-sub-cli.cmd --proxy socks5://127.0.0.1:1080
 ```
+
+#### 离线手动放置模型与运行库
+
+如果网络环境无法稳定拉取 GitHub Releases（`llama.cpp` 运行库）或 Hugging Face 模型，可用外部下载工具下载后直接放入 `models/` 对应目录，程序会自动识别并跳过下载：
+
+```text
+models/
+├── tencent-Hy-MT3-7B-GGUF/
+│   └── Hy-MT3-7B-Q4_K_M.gguf
+├── jaykwok-MOSS-Transcribe-Diarize-JA-NSFW-GGUF/
+│   ├── MOSS-Transcribe-Diarize-JA-NSFW-BF16.gguf
+│   └── mmproj-MOSS-Transcribe-Diarize-JA-NSFW-BF16.gguf
+└── runtime/
+    └── llama-cpp/
+        ├── llama-server.exe
+        └── 对应后端（CUDA / Vulkan）的全部 DLL 文件
+```
+
+> NVIDIA CUDA 用户需同时下载并解压同版本（`b12977`）的 `llama-b12977-bin-win-cuda-13.5-x64.zip` 与 `cudart-llama-bin-win-cuda-13.5-x64.zip` 到 `models/runtime/llama-cpp/`；AMD / Intel Arc / 旧款 N 卡用户解压 `llama-b12977-bin-win-vulkan-x64.zip` 即可。
 
 ### 在线升级
 
@@ -58,7 +88,7 @@
 
 ## API 翻译
 
-API 翻译使用标准 OpenAI 兼容 Chat Completions 协议（`/chat/completions`），不发送思考/推理参数；字幕翻译场景推荐使用速度快、成本低的非思考模型。
+API 翻译使用标准 OpenAI 兼容 Chat Completions 协议（`/chat/completions`），请求仅发送协议必填字段 `model` 与 `messages`，温度、输出上限等其余参数均由服务商按模型默认策略处理，以兼容各类官方及第三方兼容端点。
 
 ### 常见服务配置
 
@@ -70,19 +100,9 @@ API 翻译使用标准 OpenAI 兼容 Chat Completions 协议（`/chat/completion
 
 切换服务商时，先填写 API Key 与 Base URL，再点击模型旁的 **获取** 重新选择模型并保存。Base URL 包含路径段（如 `/v1`、`/api/v3`、`/api/paas/v4`、`/v1beta/openai`）时直接追加 `/chat/completions`，仅填写域名时自动补全 `/v1/chat/completions`。
 
-### 结构化输出兼容
-
-默认使用严格 JSON Schema 输出（DeepSeek 官方地址自动切换为 `json_object`）。如第三方中转端点不支持严格 Schema，可在 `config/config.json` 中手动指定：
-
-```json
-{
-  "LLM_STRUCTURED_OUTPUT": "json_object"
-}
-```
-
 ### 翻译分批与复译
 
-API 翻译与本地翻译均按批处理，遇到空译文、原文回显、假名残留或术语漏用时会自动触发局部复译。API 默认每批 200 条（6000 字上限，结构化 JSON 输出）；本地翻译采用 Hy-MT3 官方分隔符小批协议（默认每批 12 条 / 1200 字上限，遇到超过 15 秒的静默场景切换自动断批），遇到分隔符数量不匹配或局部复译时自动退回官方原生单句上下文模板。
+API 翻译与本地翻译均按批处理，遇到空译文、原文回显、假名残留或术语漏用时会自动触发局部复译。API 默认每批 200 条（6000 字上限，JSON 批量输出，遇截断或格式异常自动拆批重试）；本地翻译采用 Hy-MT3 官方分隔符小批协议（默认每批 12 条 / 1200 字上限，遇到超过 15 秒的静默场景切换自动断批），遇到分隔符数量不匹配或局部复译时自动退回官方原生单句上下文模板。
 
 ## 本地翻译
 
@@ -115,7 +135,7 @@ API 翻译与本地翻译均按批处理，遇到空译文、原文回显、假�
 - `ASR_PARALLEL`：语音识别并发槽位数（默认 `auto`，按显卡类型与可用显存自动选择多路 F16 共享 KV 池并发，8 GB NVIDIA 显卡通常自动启用 4 路、12–16 GB 自动扩展至 6 路、24 GB+ 自动扩展至 8 路，并按每块最坏上下文预算动态准入与补位）；也可在 `config/config.json` 或 CLI `--set` 中手动指定 `1`–`8`（设为 `1` 可切回单路串行便于兼容性排查）。
 - `ASR_SOURCE_LANG`：指定源视频语音语言（如 `en`、`ru`、`ko`、`auto`，留空默认按日语优化），同步控制多音轨匹配、ASR 提示词与翻译提示词；也可在命令行通过 `--source-lang` 单次覆盖。
 - `ASR_HOTWORDS`：补充人名、专有名词等识别热词。
-- `SUBTITLE_FILTER_VOCALISATIONS`：设为 `"1"` 开启语气词过滤（默认 `"0"` 关闭，也可在控制台左侧 **翻译设置** 中直接切换）；在分句后、翻译与排版前生效，规则阈值位于 `src/subtitles/vocalisation.py` 顶部常量。
+- `SUBTITLE_FILTER_VOCALISATIONS`：设为 `"1"` 开启纯喘息 / 语气词过滤（默认 `"0"` 关闭，也可在控制台左侧 **翻译设置** 中直接切换）；在分句后、翻译与排版前生效，保留独立回答、问句及正常对白，规则阈值位于 `src/subtitles/vocalisation.py` 顶部常量。
 - `SUBTITLE_STRIP_PUNCTUATION`：设为 `"1"` 开启导出 SRT 时去除标点符号并以空格替代（默认 `"0"` 关闭，也可在控制台左侧 **翻译设置** 中直接切换）；仅作用于导出排版，保留内部归档原文，切换后可直接对已完成任务执行 **重新导出** 即时生效。
 
 ### 取消任务与 GPU 释放
@@ -164,7 +184,7 @@ API 翻译与本地翻译均按批处理，遇到空译文、原文回显、假�
 | `outputs/` | 历史任务归档（SRT、`.bilingual.json`、`.run.log`） | 删除任务卡不删归档，可通过「存储与清理」按清单安全清理 |
 | `cache/` | 任务状态库（`cache/web/state.db`）、单文件语音识别缓存（`cache/asr/chunks.db`，自动 LRU 上限 50,000 条 / 512 MB）与翻译缓存（`cache/llm/`） | 升级保留，用于中断续跑与复译复用；旧版 `v1.1.x` 识别 JSON 命中后会自动迁入 SQLite；发布版同步依赖不再沉淀 `cache/uv/` |
 | `models/` | 受管模型权重（`asr-managed/`、`hub/`）与推理运行库（`runtime/llama-cpp/`） | 升级保留，详见 [模型目录说明](../models/README.md) |
-| `tmp/` | 临时工作目录（提取音频、分块、升级暂存） | 成功任务自动清理，失败保留音频便于重试；可通过「存储与清理」释放残留 |
+| `tmp/` | 临时工作目录（提取音频、分块、升级暂存） | 成功任务自动清理，失败保留音频便于重试；超过约 32 小时的超长视频会自动改用原始 PCM16 提取（安全上限 16 GiB），请确保临时目录所在磁盘留足对应空间；可通过「存储与清理」释放残留 |
 
 ## 配置校验
 

@@ -13,7 +13,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from core.media import INPUT_EXTENSIONS, SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS
+from core.media import AUDIO_EXTENSIONS, INPUT_EXTENSIONS, SUBTITLE_EXTENSIONS, MEDIA_EXTENSIONS, VIDEO_EXTENSIONS
 
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
@@ -129,7 +129,7 @@ def _discover_windows_associated_player(ext: str) -> str | None:
 def open_video_with_subtitle(video_path: Path, subtitle_path: Path | None) -> None:
     vpath = Path(video_path).resolve()
     if not vpath.is_file():
-        raise FileNotFoundError(f"视频文件不存在：{vpath}")
+        raise FileNotFoundError(f"源文件不存在：{vpath}")
     spath = Path(subtitle_path).resolve() if subtitle_path and Path(subtitle_path).is_file() else None
 
     if os.name == "nt":
@@ -143,40 +143,123 @@ def open_video_with_subtitle(video_path: Path, subtitle_path: Path | None) -> No
     subprocess.Popen(["xdg-open", str(vpath)], close_fds=True)
 
 
+def _normalize_windows_shell_path(target_path: Path | str) -> str:
+    """Normalize a Windows path for Shell APIs, stripping `\\\\?\\` / `\\\\?\\UNC\\` prefixes."""
+    raw = str(target_path or "").strip().replace("/", "\\")
+    if raw.upper().startswith("\\\\?\\UNC\\"):
+        raw = "\\\\" + raw[8:]
+    elif raw.startswith("\\\\?\\"):
+        raw = raw[4:]
+    if raw.startswith("\\\\"):
+        return os.path.normpath(raw)
+    return os.path.normpath(os.path.abspath(os.path.expanduser(raw)))
+
+
+def _win_select_in_explorer(file_path: str) -> bool:
+    """Highlight `file_path` in Explorer via Win32 `SHOpenFolderAndSelectItems`."""
+    try:
+        import ctypes
+
+        ole32 = ctypes.windll.ole32
+        shell32 = ctypes.windll.shell32
+        ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        ole32.CoInitializeEx.restype = ctypes.c_long
+        ole32.CoUninitialize.argtypes = []
+        ole32.CoUninitialize.restype = None
+        shell32.ILCreateFromPathW.argtypes = [ctypes.c_wchar_p]
+        shell32.ILCreateFromPathW.restype = ctypes.c_void_p
+        shell32.ILFree.argtypes = [ctypes.c_void_p]
+        shell32.ILFree.restype = None
+        shell32.SHOpenFolderAndSelectItems.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_void_p,
+            ctypes.c_uint,
+        ]
+        shell32.SHOpenFolderAndSelectItems.restype = ctypes.c_long
+
+        coinit_apartment = 0x2
+        hr_init = int(ole32.CoInitializeEx(None, coinit_apartment))
+        need_uninit = hr_init in (0, 1)  # S_OK / S_FALSE
+        pidl = None
+        try:
+            pidl = shell32.ILCreateFromPathW(file_path)
+            if not pidl:
+                return False
+            hr = int(shell32.SHOpenFolderAndSelectItems(pidl, 0, None, 0))
+            return hr == 0
+        finally:
+            if pidl:
+                shell32.ILFree(pidl)
+            if need_uninit:
+                ole32.CoUninitialize()
+    except Exception:
+        return False
+
+
+def _open_windows_dir(dir_path: Path) -> None:
+    if not dir_path.is_dir():
+        raise FileNotFoundError(f"目录不存在或无法访问：{dir_path}")
+    try:
+        os.startfile(str(dir_path))  # type: ignore[attr-defined]
+    except OSError as exc:
+        raise OSError(f"无法打开目标目录，请检查网络共享或目录权限：{dir_path}") from exc
+
+
 def reveal_in_folder(target_path: Path) -> None:
-    resolved = Path(target_path).resolve()
     if os.name == "nt":
-        if resolved.is_file():
-            subprocess.Popen(["explorer.exe", f"/select,{resolved}"], close_fds=True)
-        elif resolved.is_dir():
-            subprocess.Popen(["explorer.exe", str(resolved)], close_fds=True)
-        else:
-            parent = resolved.parent
-            if parent.is_dir():
-                subprocess.Popen(["explorer.exe", str(parent)], close_fds=True)
-            else:
-                raise FileNotFoundError(f"目录不存在：{resolved}")
+        clean_str = _normalize_windows_shell_path(target_path)
+        clean = Path(clean_str)
+        if clean.is_file():
+            if _win_select_in_explorer(clean_str):
+                return
+            _open_windows_dir(clean.parent)
+            return
+        if clean.is_dir():
+            _open_windows_dir(clean)
+            return
+        _open_windows_dir(clean.parent)
         return
+    resolved = Path(target_path).expanduser().resolve()
     folder = resolved if resolved.is_dir() else resolved.parent
+    if not folder.is_dir():
+        raise FileNotFoundError(f"目录不存在：{resolved}")
     subprocess.Popen(["xdg-open", str(folder)], close_fds=True)
 
 
-def scan_video_folder(folder: Path, *, max_depth: int = 4, limit: int = 500) -> list[str]:
+MAX_BATCH_VIDEO_PATHS = 2000
+MAX_FOLDER_SCAN_DEPTH = 8
+
+
+def scan_video_folder_with_status(
+    folder: Path,
+    *,
+    max_depth: int = MAX_FOLDER_SCAN_DEPTH,
+    limit: int = MAX_BATCH_VIDEO_PATHS,
+) -> tuple[list[str], bool]:
     root = Path(folder).expanduser().resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"文件夹不存在：{root}")
+    eff_limit = max(1, int(limit))
     found: list[Path] = []
     documents: list[Path] = []
+    truncated = False
 
     def _walk(curr: Path, depth: int) -> None:
-        if depth > max_depth or len(found) >= limit:
+        nonlocal truncated
+        if depth > max_depth or truncated:
             return
         try:
             entries = sorted(curr.iterdir(), key=lambda p: p.name.lower())
         except OSError:
             return
+        video_stems = {
+            e.stem.lower()
+            for e in entries
+            if not e.name.startswith(".") and e.is_file() and e.suffix.lower() in VIDEO_EXTENSIONS
+        }
         for entry in entries:
-            if len(found) >= limit:
+            if truncated:
                 return
             if entry.name.startswith("."):
                 continue
@@ -184,15 +267,19 @@ def scan_video_folder(folder: Path, *, max_depth: int = 4, limit: int = 500) -> 
                 if entry.name.upper() in {"BACKUP", "CLIPINF", "PLAYLIST", "META", "AUXDATA", "译文"}:
                     continue
                 _walk(entry, depth + 1)
-            elif entry.is_file():
-                if entry.suffix.lower() in VIDEO_EXTENSIONS:
-                    found.append(entry.resolve())
-                elif entry.suffix.lower() in SUBTITLE_EXTENSIONS - {".json", ".csv"} and len(documents) < limit:
+            elif entry.is_file() and entry.suffix.lower() in MEDIA_EXTENSIONS:
+                if entry.suffix.lower() in AUDIO_EXTENSIONS and entry.stem.lower() in video_stems:
+                    continue
+                if len(found) >= eff_limit:
+                    truncated = True
+                    return
+                found.append(entry.resolve())
+            elif entry.is_file() and entry.suffix.lower() in SUBTITLE_EXTENSIONS - {".json", ".csv"}:
+                if len(documents) <= eff_limit:
                     documents.append(entry.resolve())
 
     _walk(root, 0)
-    # Avoid importing existing sidecars alongside videos.
-    return [str(p) for p in (found or documents)]
+    return ([str(p) for p in (found or documents[:eff_limit])], truncated or (not found and len(documents) > eff_limit))
 
 
 def pick_native_videos() -> list[str]:
@@ -200,14 +287,15 @@ def pick_native_videos() -> list[str]:
         return []
     video_exts = ";".join(f"*{e}" for e in sorted(VIDEO_EXTENSIONS))
     doc_exts = ";".join(f"*{e}" for e in sorted(SUBTITLE_EXTENSIONS))
+    audio_exts = ";".join(f"*{e}" for e in sorted(AUDIO_EXTENSIONS))
     all_exts = ";".join(f"*{e}" for e in sorted(INPUT_EXTENSIONS))
     script = (
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
         "Add-Type -AssemblyName System.Windows.Forms; "
         "$dlg = New-Object System.Windows.Forms.OpenFileDialog; "
         "$dlg.Multiselect = $true; "
-        "$dlg.Title = '选择视频、日文字幕或文本'; "
-        f"$dlg.Filter = '视频、字幕与文本 ({all_exts})|{all_exts}|视频文件 ({video_exts})|{video_exts}|日文字幕与文本|{doc_exts}|所有文件 (*.*)|*.*'; "
+        "$dlg.Title = '选择视频、音频、日文字幕或文档'; "
+        f"$dlg.Filter = '音视频、字幕与文档 ({all_exts})|{all_exts}|视频文件|{video_exts}|音频文件|{audio_exts}|日文字幕与文本|{doc_exts}|所有文件 (*.*)|*.*'; "
         "if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { "
         "  ConvertTo-Json -Compress @($dlg.FileNames) "
         "} else { '[]' }"
@@ -224,7 +312,10 @@ def pick_native_videos() -> list[str]:
     if not raw:
         return []
     parsed = json.loads(raw)
-    return resolve_dropped_video_paths([p for p in parsed if isinstance(p, str)])
+    # Let the API report overflow instead of silently trimming the native selection.
+    return resolve_dropped_video_paths_with_status(
+        [p for p in parsed if isinstance(p, str)], limit=MAX_BATCH_VIDEO_PATHS + 1
+    )[0]
 
 
 def pick_native_directory(title: str = "选择文件夹") -> str:
@@ -253,17 +344,32 @@ def pick_native_directory(title: str = "选择文件夹") -> str:
     return str(Path(selected).resolve()) if selected else ""
 
 
-def pick_native_folder() -> list[str]:
-    selected = pick_native_directory("选择文件夹（优先视频，没有视频时导入字幕、TXT、EPUB 和 PDF）")
+def pick_native_folder_with_status(
+    *,
+    max_depth: int = MAX_FOLDER_SCAN_DEPTH,
+    limit: int = MAX_BATCH_VIDEO_PATHS,
+) -> tuple[list[str], bool]:
+    selected = pick_native_directory("选择文件夹（优先音视频，其次字幕、TXT、EPUB 和 PDF）")
     if not selected:
-        return []
-    return scan_video_folder(Path(selected))
+        return ([], False)
+    return scan_video_folder_with_status(Path(selected), max_depth=max_depth, limit=limit)
 
 
 def resolve_dropped_video_paths(raw_paths: list[str]) -> list[str]:
-    """Expand dropped files and folders into resolved paths."""
+    return resolve_dropped_video_paths_with_status(raw_paths)[0]
+
+
+def resolve_dropped_video_paths_with_status(
+    raw_paths: list[str],
+    *,
+    max_depth: int = MAX_FOLDER_SCAN_DEPTH,
+    limit: int = MAX_BATCH_VIDEO_PATHS,
+) -> tuple[list[str], bool]:
+    """Expand supported files and folders into unique paths and report truncation."""
+    eff_limit = max(1, int(limit))
     found: list[str] = []
     seen: set[str] = set()
+    truncated = False
     for raw in raw_paths:
         text = str(raw or "").strip()
         if not text:
@@ -272,16 +378,27 @@ def resolve_dropped_video_paths(raw_paths: list[str]) -> list[str]:
             p = Path(text).expanduser().resolve()
         except OSError:
             continue
-        candidates: list[str]
         if p.is_dir():
-            candidates = scan_video_folder(p)
+            candidates, folder_truncated = scan_video_folder_with_status(
+                p,
+                max_depth=max_depth,
+                limit=eff_limit,
+            )
+            if folder_truncated:
+                truncated = True
         elif p.is_file() and p.suffix.lower() in INPUT_EXTENSIONS:
             candidates = [str(p)]
         else:
             continue
         for item in candidates:
             key = item.lower()
-            if key not in seen:
-                seen.add(key)
-                found.append(item)
-    return found
+            if key in seen:
+                continue
+            if len(found) >= eff_limit:
+                truncated = True
+                break
+            seen.add(key)
+            found.append(item)
+        if truncated and len(found) >= eff_limit:
+            break
+    return (found, truncated)

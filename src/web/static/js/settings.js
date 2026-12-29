@@ -63,6 +63,36 @@ export function describeSources(paths) {
 
 let prefs = {};
 
+export function inspectGlossaryText(raw) {
+  const normalized = String(raw || '').replace(/\r\n?/g, '\n');
+  if (!normalized.trim()) return { count: 0, invalidLines: [] };
+  const isMulti = normalized.includes('\n');
+  const chunks = isMulti
+    ? normalized.split('\n').map((s, idx) => ({ item: s.trim(), line: idx + 1 }))
+    : normalized.trim().split(/[,，;；]+/).map((s) => ({ item: s.trim(), line: 1 }));
+  const seen = new Set();
+  const invalidLines = [];
+  const explicitSepRe = /\s*(?:->|=>|→|=)\s*/;
+  const fallbackSepRe = /\s*(?::|：|-)\s*/;
+  for (const { item, line } of chunks) {
+    if (!item || item.startsWith('#')) continue;
+    const m = explicitSepRe.exec(item) || fallbackSepRe.exec(item);
+    if (!m) {
+      if (!invalidLines.includes(line)) invalidLines.push(line);
+      continue;
+    }
+    const srcGroup = item.slice(0, m.index).trim();
+    const dst = item.slice(m.index + m[0].length).trim();
+    const sources = srcGroup.split(/\s*[/／]\s*/).map((s) => s.trim()).filter(Boolean);
+    if (!dst || !sources.length) {
+      if (!invalidLines.includes(line)) invalidLines.push(line);
+      continue;
+    }
+    for (const src of sources) seen.add(src);
+  }
+  return { count: seen.size, invalidLines };
+}
+
 function loadPrefs() {
   try {
     prefs = JSON.parse(localStorage.getItem(UI_MEMORY_KEY)) || {};
@@ -183,6 +213,7 @@ function initOutputControls(onChange) {
 
 let readinessHasWarnings = false;
 let latestSidebarModelUpdate = null;
+let modelUpdateSeq = 0;
 
 function updateReadinessPanelVisibility() {
   const panel = byId('panel-model-requirements');
@@ -256,6 +287,7 @@ function keepSidebarStill() {
 
 export function syncModelUpdatePanel(modelUpdateState) {
   keepSidebarStill();
+  modelUpdateSeq += 1;
   latestSidebarModelUpdate = modelUpdateState || null;
   updateReadinessPanelVisibility();
 }
@@ -264,6 +296,7 @@ export async function refreshModelRequirements(probeCuda = false) {
   const panel = byId('panel-model-requirements');
   const notice = byId('model-requirements-notice');
   if (!panel || !notice) return;
+  const startSeq = modelUpdateSeq;
   try {
     const { data } = await requestJson(`/api/model-requirements?probe_cuda=${probeCuda ? 'true' : 'false'}`);
     const missing = (data.items || []).filter((it) => !it.ready);
@@ -295,7 +328,7 @@ export async function refreshModelRequirements(probeCuda = false) {
       notice.appendChild(infoDiv);
     }
     readinessHasWarnings = Boolean(missing.length || cudaWarn);
-    if (data.asr_model_update) {
+    if (data.asr_model_update && startSeq === modelUpdateSeq) {
       latestSidebarModelUpdate = data.asr_model_update;
     }
     updateReadinessPanelVisibility();
@@ -921,6 +954,7 @@ export function initSettingsController() {
   let unsavedBefore = new Set(); // A save from the sidebar that failed or is still running.
 
   const bindings = [
+    { el: byId('cn-mirror-enabled'), key: 'CN_MIRROR_ENABLED', load: (d) => Boolean(d.cn_mirror_enabled) },
     { el: backendInput, key: 'TRANSLATION_BACKEND', load: (d) => d.translation_backend || 'llamacpp' },
     { el: localGguf, key: 'LOCAL_TRANSLATION_GGUF_PATH', load: (d) => d.local_gguf || '' },
     { el: modelInput, key: 'LLM_MODEL_NAME', load: (d) => d.model || '' },
@@ -1171,6 +1205,14 @@ export function initSettingsController() {
 
     for (const el of proxyFields) el.disabled = testingProxy;
     btnProxyTest.disabled = testingProxy || !hasProxyEndpoint();
+    const proxyFieldsDirty = proxyFields.some((el) => dirty.has(el));
+    if (proxyFieldsDirty && !proxyResult.textContent) proxyResult.textContent = '代理设置尚未保存';
+    const info = inspectGlossaryText(glossaryInput.value);
+    const hint = byId('glossary-status-hint');
+    hint.textContent = info.invalidLines.length
+      ? '请检查术语表第 ' + info.invalidLines.join('、') + ' 行'
+      : info.count ? '已识别 ' + info.count + ' 条映射' : '';
+    hint.classList.toggle('is-warn', info.invalidLines.length > 0);
     syncStyleUi();
     syncWorkNotes();
   }

@@ -12,7 +12,12 @@ import pytest
 
 from core.paths import WorkspacePaths
 from web.app import create_app
-from web.security import build_player_launch_command, scan_video_folder, validate_local_request
+from web.security import (
+    build_player_launch_command,
+    resolve_dropped_video_paths_with_status,
+    scan_video_folder_with_status,
+    validate_local_request,
+)
 
 
 def test_loopback_security_guard_rules() -> None:
@@ -75,7 +80,8 @@ def test_scan_video_folder_skips_bdmv_metadata_dirs(tmp_path: Path) -> None:
     (tmp_path / "sample-a.mp4").write_bytes(b"1")
     (tmp_path / "BACKUP").mkdir()
     (tmp_path / "BACKUP" / "ignored.m2ts").write_bytes(b"2")
-    found = scan_video_folder(tmp_path)
+    found, truncated = scan_video_folder_with_status(tmp_path)
+    assert truncated is False
     assert len(found) == 1 and found[0].endswith("sample-a.mp4")
 
 
@@ -164,6 +170,16 @@ def test_web_api_settings_readiness_and_job_routes_over_asgi(tmp_path: Path) -> 
             r_proto = await client.post("/api/settings", json={"PROXY_PROTOCOL": "socks5"})
             assert r_proto.status_code == 200
             assert r_proto.json()["proxy_protocol"] == "socks5"
+
+            # CN_MIRROR_ENABLED toggles cleanly and independently of proxy settings.
+            assert r_proto.json()["cn_mirror_enabled"] is False
+            r_mirror_on = await client.post("/api/settings", json={"CN_MIRROR_ENABLED": True})
+            assert r_mirror_on.status_code == 200
+            assert r_mirror_on.json()["cn_mirror_enabled"] is True
+            assert r_mirror_on.json()["proxy_enabled"] is False
+            r_mirror_off = await client.post("/api/settings", json={"CN_MIRROR_ENABLED": False})
+            assert r_mirror_off.status_code == 200
+            assert r_mirror_off.json()["cn_mirror_enabled"] is False
 
             # Failed proxy test must NOT persist or enable the broken proxy.
             r_bad_proxy = await client.post(
@@ -294,6 +310,7 @@ def test_web_api_settings_readiness_and_job_routes_over_asgi(tmp_path: Path) -> 
         asyncio.run(_scenario())
     finally:
         app.state.runtime.shutdown()
+
 
 
 def test_web_api_pause_resume_move_next_and_update_block(tmp_path: Path, monkeypatch: Any) -> None:
@@ -643,16 +660,11 @@ def test_storage_api_cleanup_paused_protection_and_mutual_exclusion(tmp_path: Pa
 @pytest.mark.e2e
 def test_web_api_preflight_conflict_strategies_reexport_retranslate_and_srt_import(tmp_path: Path) -> None:
     from pipeline.publisher import publish_job_outputs
-    from web.security import resolve_dropped_video_paths
 
     ws = WorkspacePaths(tmp_path / "v117_api_ws")
     ws.ensure_runtime_dirs()
-    app = create_app(paths=ws, start_background_probes=False)
+    app = create_app(paths=ws, start_background_probes=False, start_worker=False)
     rt = app.state.runtime
-    with rt._queue_cv:
-        rt._closed = True
-        rt._queue_cv.notify_all()
-    rt._worker_thread.join(timeout=2.0)
 
     v1 = tmp_path / "sample-a.mp4"
     v2 = tmp_path / "sample-b.mp4"
@@ -664,8 +676,8 @@ def test_web_api_preflight_conflict_strategies_reexport_retranslate_and_srt_impo
     existing_srt.write_text("1\n00:00:00,000 --> 00:00:01,000\n手工字幕\n", encoding="utf-8")
 
     # Dropping a folder ignores sidecar `.srt`, while directly dropping `.srt` includes it.
-    assert str(s_in.resolve()) not in scan_video_folder(tmp_path)
-    assert str(s_in.resolve()) in resolve_dropped_video_paths([str(s_in)])
+    assert str(s_in.resolve()) not in scan_video_folder_with_status(tmp_path)[0]
+    assert str(s_in.resolve()) in resolve_dropped_video_paths_with_status([str(s_in)])[0]
 
     async def _scenario() -> None:
         transport = httpx.ASGITransport(app=app)
@@ -894,12 +906,8 @@ def test_web_api_job_subtitles_and_generation_id_contract(tmp_path: Path) -> Non
 
     ws = WorkspacePaths(tmp_path / "subtitles_api_ws")
     ws.ensure_runtime_dirs()
-    app = create_app(paths=ws, start_background_probes=False)
+    app = create_app(paths=ws, start_background_probes=False, start_worker=False)
     rt = app.state.runtime
-    with rt._queue_cv:
-        rt._closed = True
-        rt._queue_cv.notify_all()
-    rt._worker_thread.join(timeout=2.0)
 
     v1 = tmp_path / "sample-a.mp4"
     v2 = tmp_path / "sample-b.mp4"
@@ -1213,7 +1221,6 @@ def test_web_api_model_requirements_reports_amd_vulkan_backend(
 ) -> None:
     from core import hub as hub_mod
     from core.gpu import GpuDeviceInfo
-    import web.runtime as web_rt_mod
 
     ws = WorkspacePaths(tmp_path / "web_amd_ws")
     amd_8g = GpuDeviceInfo(
@@ -1226,10 +1233,8 @@ def test_web_api_model_requirements_reports_amd_vulkan_backend(
         vendor="amd",
     )
     monkeypatch.setattr(hub_mod, "probe_gpus", lambda _s=None: [amd_8g])
-    monkeypatch.setattr(web_rt_mod, "probe_gpus", lambda _s=None: [amd_8g])
 
-    app = create_app(paths=ws, start_background_probes=False)
-    app.state.runtime._closed = True
+    app = create_app(paths=ws, start_background_probes=False, start_worker=False)
 
     async def _scenario() -> None:
         transport = httpx.ASGITransport(app=app)
@@ -1249,3 +1254,438 @@ def test_web_api_model_requirements_reports_amd_vulkan_backend(
         asyncio.run(_scenario())
     finally:
         app.state.runtime.shutdown()
+
+
+
+def test_reveal_in_folder_windows_shell_api_unc_normalization_and_parent_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import os
+
+    from web import security as sec_mod
+
+    # 1. UNC and extended-length prefix normalization.
+    if os.name == "nt":
+        assert (
+            sec_mod._normalize_windows_shell_path(r"\\?\UNC\nas-box\media\my folder\sample-a.srt")
+            == r"\\nas-box\media\my folder\sample-a.srt"
+        )
+        assert (
+            sec_mod._normalize_windows_shell_path(r"\\?\D:\videos\sample-a.srt")
+            == r"D:\videos\sample-a.srt"
+        )
+        assert (
+            sec_mod._normalize_windows_shell_path(r"\\nas-box\share\a b\sample-a.srt")
+            == r"\\nas-box\share\a b\sample-a.srt"
+        )
+
+        # 2. File reveal: uses native Win32 SHOpenFolderAndSelectItems first without calling startfile.
+        srt = tmp_path / "dir with space, comma" / "sample-a.srt"
+        srt.parent.mkdir(parents=True)
+        srt.write_text("1\n00:00:00,000 --> 00:00:01,000\nhello\n", encoding="utf-8")
+
+        selected_calls: list[str] = []
+        started_dirs: list[str] = []
+        monkeypatch.setattr(sec_mod, "_win_select_in_explorer", lambda p: selected_calls.append(p) or True)
+        monkeypatch.setattr(os, "startfile", lambda p: started_dirs.append(str(p)))
+
+        sec_mod.reveal_in_folder(srt)
+        assert selected_calls == [str(srt)]
+        assert started_dirs == []
+
+        # 3. When Shell API returns False, falls back to os.startfile(parent) cleanly.
+        selected_calls.clear()
+        monkeypatch.setattr(sec_mod, "_win_select_in_explorer", lambda p: selected_calls.append(p) or False)
+        sec_mod.reveal_in_folder(srt)
+        assert selected_calls == [str(srt)]
+        assert started_dirs == [str(srt.parent)]
+
+        # 4. Directory reveal calls os.startfile directly.
+        started_dirs.clear()
+        sec_mod.reveal_in_folder(srt.parent)
+        assert started_dirs == [str(srt.parent)]
+
+        # 5. Inaccessible parent raises clear OSError and `/api/open-folder` surfaces HTTP 400 (not 500).
+        def _fail_startfile(_p: str) -> None:
+            raise OSError("network path not found")
+
+        monkeypatch.setattr(os, "startfile", _fail_startfile)
+        with pytest.raises(OSError, match="无法打开目标目录"):
+            sec_mod.reveal_in_folder(srt)
+
+    # Verify `/api/open-folder` executes `Path.exists()` off the event-loop thread and maps OSError to HTTP 400.
+    import threading
+
+    from core.store import NewJobRequest
+    import web.app as app_mod
+
+    ws = WorkspacePaths(tmp_path / "open_folder_ws")
+    ws.ensure_runtime_dirs()
+    app = create_app(paths=ws, start_background_probes=False, start_worker=False)
+    vid = tmp_path / "sample-nas.mp4"
+    vid.write_bytes(b"v")
+    ids, _, _ = app.state.runtime.store.submit_batch(
+        [NewJobRequest(video_path=vid, output_dir="", mode="zh", target_lang="简体中文", backend="llamacpp")]
+    )
+    exists_threads: list[int] = []
+    orig_exists = Path.exists
+
+    def _tracked_exists(self: Path) -> bool:
+        if self.name == "sample-nas.srt":
+            exists_threads.append(threading.get_ident())
+        return orig_exists(self)
+
+    monkeypatch.setattr(Path, "exists", _tracked_exists)
+    monkeypatch.setattr(
+        app_mod,
+        "reveal_in_folder",
+        lambda _p: (_ for _ in ()).throw(OSError("无法打开目标目录，请检查网络共享或目录权限")),
+    )
+
+    async def _scenario() -> None:
+        loop_tid = threading.get_ident()
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:2233") as client:
+            resp = await client.post("/api/open-folder", json={"job_id": ids[0]})
+            assert resp.status_code == 400
+            assert "无法打开目标目录" in resp.json()["detail"]
+        assert exists_threads and all(tid != loop_tid for tid in exists_threads)
+
+    try:
+        asyncio.run(_scenario())
+    finally:
+        app.state.runtime.shutdown()
+
+
+
+def test_large_batch_folder_scan_offloop_submit_and_coalesced_sse(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import threading
+    import web.security as sec_mod
+
+    assert sec_mod.MAX_BATCH_VIDEO_PATHS == 2000
+    assert sec_mod.MAX_FOLDER_SCAN_DEPTH == 8
+
+    # 1. Deep directory scanning reaches depth 8 and accurately reports truncation.
+    deep_root = tmp_path / "deep_lib"
+    cur = deep_root
+    for level in range(1, 8):
+        cur = cur / f"lv{level}"
+    cur.mkdir(parents=True)
+    deep_vid = cur / "deep-sample.mp4"
+    deep_vid.write_bytes(b"v")
+    too_deep = cur / "lv8" / "lv9"
+    too_deep.mkdir(parents=True)
+    (too_deep / "too-deep.mp4").write_bytes(b"v")
+
+    found_deep, trunc_deep = sec_mod.scan_video_folder_with_status(deep_root)
+    assert [Path(p).name for p in found_deep] == ["deep-sample.mp4"]
+    assert trunc_deep is False
+
+    # Overlapping dropped file + folder returns full `limit` unique items and sets `truncated=True`.
+    flat_dir = tmp_path / "flat_lib"
+    flat_dir.mkdir()
+    flat_vids = []
+    for i in range(6):
+        vp = flat_dir / f"v{i:02d}.mp4"
+        vp.write_bytes(b"v")
+        flat_vids.append(vp)
+    dropped, dropped_trunc = sec_mod.resolve_dropped_video_paths_with_status(
+        [str(flat_vids[0]), str(flat_dir)],
+        limit=4,
+    )
+    assert len(dropped) == 4
+    assert dropped_trunc is True
+
+    # 2. `/api/jobs/preflight` & `/api/jobs` accept > 500 paths, reject > 2000, run stat off-loop,
+    #    and coalesce > 20 newly submitted jobs into a single `submitted_batch` SSE resync event.
+    ws = WorkspacePaths(tmp_path / "batch_2k_ws")
+    ws.ensure_runtime_dirs()
+    app = create_app(paths=ws, start_background_probes=False, start_worker=False)
+
+    batch_dir = tmp_path / "batch_505"
+    batch_dir.mkdir()
+    vids_505: list[str] = []
+    for i in range(505):
+        vp = batch_dir / f"sample-{i:04d}.mp4"
+        vp.write_bytes(b"v")
+        vids_505.append(str(vp))
+
+    is_file_tids: list[int] = []
+    orig_is_file = Path.is_file
+
+    def _tracked_is_file(self: Path) -> bool:
+        if self.name == "sample-0000.mp4":
+            is_file_tids.append(threading.get_ident())
+        return orig_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", _tracked_is_file)
+
+    async def _scenario() -> None:
+        loop_tid = threading.get_ident()
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:2233") as client:
+            # 2001 items rejected by Pydantic max_length=2000.
+            r_over = await client.post(
+                "/api/jobs/preflight",
+                json={"video_paths": [vids_505[0]] * 2001, "mode": "zh"},
+            )
+            assert r_over.status_code == 422
+
+            # 505 items accepted cleanly (old 500 cap lifted) and stat runs off event loop.
+            r_pre = await client.post(
+                "/api/jobs/preflight",
+                json={"video_paths": vids_505, "mode": "zh"},
+            )
+            assert r_pre.status_code == 200
+            assert r_pre.json()["total"] == 505
+
+            seen_job_events: list[dict[str, Any]] = []
+            unsub = app.state.runtime.event_bus.subscribe_sync(
+                lambda ev: seen_job_events.append(ev.to_dict()) if ev.kind == "job" else None
+            )
+            try:
+                r_sub = await client.post(
+                    "/api/jobs",
+                    json={"video_paths": vids_505[:25], "mode": "zh", "on_exists": "overwrite"},
+                )
+            finally:
+                unsub()
+            assert r_sub.status_code == 200
+            assert len(r_sub.json()["ids"]) == 25
+            assert len(seen_job_events) == 1
+            assert seen_job_events[0]["stage"] == "submitted_batch"
+
+            # `/api/resolve-dropped` returns `truncated` and `limit` metadata.
+            r_drop = await client.post("/api/resolve-dropped", json={"paths": [str(flat_dir)]})
+            assert r_drop.status_code == 200
+            drop_data = r_drop.json()
+            assert len(drop_data["paths"]) == 6
+            assert drop_data["truncated"] is False
+            assert drop_data["limit"] == 2000
+
+            # Direct audio inputs (mp3/wav/flac/m4a/aac/ogg/wma) are accepted by folder scan, drop, preflight, and submit.
+            audio_dir = tmp_path / "audio_drop"
+            audio_dir.mkdir()
+            audio_exts = [".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".wma"]
+            audio_paths = []
+            for ext in audio_exts:
+                ap = audio_dir / f"sample-a{ext}"
+                ap.write_bytes(b"audio")
+                audio_paths.append(str(ap))
+            (audio_dir / "sample-a.srt").write_text("1\n00:00:00,500 --> 00:00:01,500\nテスト\n", encoding="utf-8")
+
+            scanned_audio, _ = sec_mod.scan_video_folder_with_status(audio_dir)
+            assert {Path(p).suffix.lower() for p in scanned_audio} == set(audio_exts)
+
+            r_drop_audio = await client.post("/api/resolve-dropped", json={"paths": [str(audio_dir)]})
+            assert r_drop_audio.status_code == 200
+            assert {Path(p).suffix.lower() for p in r_drop_audio.json()["paths"]} == set(audio_exts)
+
+            r_drop_single_audio = await client.post("/api/resolve-dropped", json={"paths": [audio_paths[0]]})
+            assert r_drop_single_audio.status_code == 200
+            assert r_drop_single_audio.json()["paths"] == [str(Path(audio_paths[0]).resolve())]
+
+            # Same-directory same-stem audio+video: folder scan prefers video, explicit drop preserves both.
+            same_stem_dir = tmp_path / "same_stem_web"
+            same_stem_dir.mkdir()
+            ss_mp3 = same_stem_dir / "sample-a.mp3"
+            ss_mp4 = same_stem_dir / "sample-a.mp4"
+            ss_only_mp3 = same_stem_dir / "sample-b.mp3"
+            ss_mp3.write_bytes(b"a")
+            ss_mp4.write_bytes(b"v")
+            ss_only_mp3.write_bytes(b"b")
+            ss_scanned, _ = sec_mod.scan_video_folder_with_status(same_stem_dir)
+            assert [Path(p).name for p in ss_scanned] == ["sample-a.mp4", "sample-b.mp3"]
+            r_drop_explicit = await client.post(
+                "/api/resolve-dropped",
+                json={"paths": [str(ss_mp3), str(ss_mp4)]},
+            )
+            assert r_drop_explicit.status_code == 200
+            assert [Path(p).name for p in r_drop_explicit.json()["paths"]] == ["sample-a.mp3", "sample-a.mp4"]
+
+            r_pre_audio = await client.post(
+                "/api/jobs/preflight",
+                json={"video_paths": [audio_paths[0]], "mode": "ja_only"},
+            )
+            assert r_pre_audio.status_code == 200
+            assert r_pre_audio.json()["total"] == 1
+            assert r_pre_audio.json()["has_srt"] is False
+
+            r_sub_audio = await client.post(
+                "/api/jobs",
+                json={"video_paths": [audio_paths[0]], "mode": "ja_only", "on_exists": "overwrite"},
+            )
+            assert r_sub_audio.status_code == 200
+            assert len(r_sub_audio.json()["ids"]) == 1
+
+            # Issue #32: Web API `/reexport` rescues an `export_failed` job to another folder and flips it to `done`.
+            from core.store import NewJobRequest
+            from pipeline import publisher as pub_mod
+
+            rt = app.state.runtime
+            rescue_src = tmp_path / "sample-rescue.mp4"
+            rescue_src.write_bytes(b"fake")
+            rescue_dir = tmp_path / "rescue_folder"
+            rescue_dir.mkdir()
+            r_jids, _, _ = rt.store.submit_batch(
+                [NewJobRequest(video_path=rescue_src, output_dir="", mode="zh", target_lang="简体中文", backend="llamacpp")]
+            )
+            r_jid = r_jids[0]
+            r_started = rt.store.start_run(r_jid)
+            assert r_started is not None
+            r_pub = pub_mod.publish_job_outputs(
+                ws,
+                job_id=r_jid,
+                run_id=str(r_started["run_id"]),
+                video_path=rescue_src,
+                target_srt_path=tmp_path / "sample-rescue.srt",
+                mode="zh",
+                target_lang="简体中文",
+                cues=[{"start": 0.5, "end": 1.5, "speaker": "S01", "text": "はい"}],
+                translations=["好的"],
+                run_log_path=None,
+            )
+            (tmp_path / "sample-rescue.srt").unlink(missing_ok=True)
+            rt.store.finish_run(
+                r_jid,
+                str(r_started["run_id"]),
+                status="export_failed",
+                generation_dir=str(r_pub.generation_dir),
+                error_code="EXPORT_FAILED",
+                error_message="nas filename too long",
+            )
+
+            before_rescue = (await client.get(f"/api/jobs/{r_jid}")).json()
+            assert before_rescue["status"] == "export_failed"
+            assert before_rescue["generation_id"] == r_pub.generation_dir.name
+            assert before_rescue["archive_available"] is False
+
+            r_rescue = await client.post(
+                f"/api/jobs/{r_jid}/reexport",
+                json={"mode": "zh", "output_dir": str(rescue_dir)},
+            )
+            assert r_rescue.status_code == 200
+            rescue_body = r_rescue.json()
+            assert rescue_body["ok"] is True and rescue_body["recovered"] is True
+            assert Path(rescue_body["output_path"]).parent == rescue_dir.resolve()
+            assert Path(rescue_body["output_path"]).is_file()
+
+            after_rescue = (await client.get(f"/api/jobs/{r_jid}")).json()
+            assert after_rescue["status"] == "done" and after_rescue["archive_available"] is True
+            assert Path(after_rescue["output_path"]) == Path(rescue_body["output_path"])
+            assert (await client.get(f"/api/jobs/{r_jid}/subtitles")).status_code == 200
+
+            # P1-01 (round 2): Web `/retry` must reject an already-recovered `done` job with HTTP 409 and preserve archive.
+            r_late_retry = await client.post(f"/api/jobs/{r_jid}/retry")
+            assert r_late_retry.status_code == 409
+            after_late_retry = (await client.get(f"/api/jobs/{r_jid}")).json()
+            assert after_late_retry["status"] == "done" and after_late_retry["archive_available"] is True
+
+            # P1-01 Web: `export_failed` job created with `on_exists=skip` must NOT overwrite existing subtitle on `/reexport`.
+            skip_src = tmp_path / "sample-web-skip.mp4"
+            skip_src.write_bytes(b"fake")
+            skip_existing = tmp_path / "sample-web-skip.srt"
+            skip_existing.write_text("1\n00:00:00,500 --> 00:00:01,500\nWEB_KEEP\n", encoding="utf-8")
+            sk_jids, _, _ = rt.store.submit_batch(
+                [
+                    NewJobRequest(
+                        video_path=skip_src,
+                        output_dir="",
+                        mode="zh",
+                        target_lang="简体中文",
+                        backend="llamacpp",
+                        on_exists="skip",
+                    )
+                ]
+            )
+            sk_jid = sk_jids[0]
+            sk_started = rt.store.start_run(sk_jid)
+            assert sk_started is not None
+            sk_pub = pub_mod.publish_job_outputs(
+                ws,
+                job_id=sk_jid,
+                run_id=str(sk_started["run_id"]),
+                video_path=skip_src,
+                target_srt_path=skip_existing,
+                mode="zh",
+                target_lang="简体中文",
+                cues=[{"start": 0.5, "end": 1.5, "speaker": "S01", "text": "はい"}],
+                translations=["不应覆盖"],
+                run_log_path=None,
+                on_exists="skip",
+            )
+            rt.store.finish_run(
+                sk_jid,
+                str(sk_started["run_id"]),
+                status="export_failed",
+                generation_dir=str(sk_pub.generation_dir),
+                error_code="TARGET_EXISTS",
+                error_message=sk_pub.export_error,
+            )
+            r_skip_re = await client.post(f"/api/jobs/{sk_jid}/reexport", json={"mode": "zh", "output_dir": ""})
+            assert r_skip_re.status_code == 409
+            assert r_skip_re.json()["code"] == "TARGET_EXISTS"
+            assert "WEB_KEEP" in skip_existing.read_text(encoding="utf-8")
+
+        assert is_file_tids and all(tid != loop_tid for tid in is_file_tids)
+
+    try:
+        asyncio.run(_scenario())
+    finally:
+        app.state.runtime.shutdown()
+
+
+def test_web_api_rejects_outputs_dir_and_guards_settings_and_mux(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    ws = WorkspacePaths(tmp_path / "web_audit_guards_ws")
+    ws.ensure_runtime_dirs()
+    app = create_app(paths=ws, start_background_probes=False, start_worker=False)
+    rt = app.state.runtime
+    vid = tmp_path / "sample-guard.mp4"
+    vid.write_bytes(b"v")
+
+    async def _scenario() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:2233") as client:
+            # 1. `outputs/` internal archive dir is rejected upfront on both preflight and submit.
+            r_pre = await client.post(
+                "/api/jobs/preflight",
+                json={"video_paths": [str(vid)], "mode": "zh", "output_dir": str(ws.outputs_dir / "nested")},
+            )
+            assert r_pre.status_code == 400 and r_pre.json()["code"] == "INVALID_OUTPUT_PATH"
+            r_sub = await client.post(
+                "/api/jobs",
+                json={"video_paths": [str(vid)], "mode": "zh", "output_dir": str(ws.outputs_dir)},
+            )
+            assert r_sub.status_code == 400 and r_sub.json()["code"] == "INVALID_OUTPUT_PATH"
+
+            # 2. Invalid `HF_ENDPOINT` is rejected cleanly with HTTP 400.
+            r_bad_hf = await client.post("/api/settings", json={"HF_ENDPOINT": "ftp://invalid.example"})
+            assert r_bad_hf.status_code == 400
+
+            # 3. Settings writes are blocked with 409 while storage cleanup is active.
+            rt._storage_cleaning = True
+            try:
+                r_busy = await client.post("/api/settings", json={"TARGET_LANG": "English"})
+                assert r_busy.status_code == 409 and r_busy.json()["code"] == "STORAGE_CLEANUP_IN_PROGRESS"
+                r_auto = await client.post("/api/update/auto-check", json={"enabled": False})
+                assert r_auto.status_code == 409 and r_auto.json()["code"] == "STORAGE_CLEANUP_IN_PROGRESS"
+            finally:
+                rt._storage_cleaning = False
+
+            # 4. MKV mux rejects while software or model update is running.
+            monkeypatch.setattr(rt.updater, "is_updating", lambda: True)
+            r_mux_u = await client.post("/api/jobs/any-id/mux", json={"mode": "zh"})
+            assert r_mux_u.status_code == 409 and r_mux_u.json()["code"] == "UPDATE_IN_PROGRESS"
+            monkeypatch.setattr(rt.updater, "is_updating", lambda: False)
+            monkeypatch.setattr(rt.model_updater, "is_updating", lambda: True)
+            r_mux_m = await client.post("/api/jobs/any-id/mux", json={"mode": "zh"})
+            assert r_mux_m.status_code == 409 and r_mux_m.json()["code"] == "MODEL_UPDATE_IN_PROGRESS"
+
+    try:
+        asyncio.run(_scenario())
+    finally:
+        rt.shutdown()

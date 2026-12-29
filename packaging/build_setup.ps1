@@ -101,7 +101,7 @@ New-Item -ItemType Directory -Force -Path (Join-Path $Payload "bin") | Out-Null
 
 Move-Item -LiteralPath $EntryExe -Destination (Join-Path $Payload "jav-sub.exe") -Force
 if ($UvSource) {
-    Copy-Item -LiteralPath $UvSource -Destination (Join-Path $Payload "uv.exe") -Force
+    Copy-Item -LiteralPath $UvSource -Destination (Join-Path $Payload "bin/uv.exe") -Force
 }
 
 Copy-Item -LiteralPath $FfmpegSource -Destination (Join-Path $Payload "bin") -Force

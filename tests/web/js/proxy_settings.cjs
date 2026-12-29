@@ -9,8 +9,13 @@ const source = fs.readFileSync(targetPath, 'utf8');
 assert.ok(source.includes('export function formatGlossaryForTextarea'), 'missing formatGlossaryForTextarea');
 assert.ok(source.includes('/api/proxy/test'), 'missing proxy test endpoint');
 assert.ok(source.includes('/api/settings'), 'missing settings save endpoint');
+assert.ok(source.includes('CN_MIRROR_ENABLED'), 'missing CN_MIRROR_ENABLED setting binding');
 assert.ok(!source.includes('config/config.json'), 'toast should not leak internal config path');
 assert.ok(!source.includes('alert('), 'settings.js must not call blocking alert()');
+assert.ok(
+  source.includes('proxyFieldsDirty && !proxyResult.textContent'),
+  'unsaved proxy hint must not overwrite active proxy test error feedback'
+);
 
 // Verify glossary single-line vs multi-line formatting rules via dynamic import.
 (async () => {
@@ -59,6 +64,12 @@ assert.ok(!source.includes('alert('), 'settings.js must not call blocking alert(
   assert.deepEqual(mod.describeSources(['a.mp4', 'b.srt', 'c.ass', 'd.txt']), {
     hasVideo: true, hasText: true, hasSubtitles: true, formats: ['srt', 'ass', 'txt'], convertible: true,
   });
+  assert.deepEqual(mod.inspectGlossaryText(''), { count: 0, invalidLines: [] });
+  assert.deepEqual(mod.inspectGlossaryText('# 注释\n先輩/せんぱい-前辈\n田中:Tanaka'), { count: 3, invalidLines: [] });
+  assert.deepEqual(mod.inspectGlossaryText('まんこ 小穴\n先輩-前辈\nちんこ-'), { count: 1, invalidLines: [1, 3] });
+  assert.deepEqual(mod.inspectGlossaryText('\n\n先輩-前辈\n无效行'), { count: 1, invalidLines: [4] });
+  assert.deepEqual(mod.inspectGlossaryText('ちんぽ-肉棒, チンポ-肉棒'), { count: 2, invalidLines: [] });
+  assert.deepEqual(mod.inspectGlossaryText('Wi-Fi = 无线网\nWi-Fi6 = 无线网6'), { count: 2, invalidLines: [] });
   console.log('ok - settings.js contract verified');
 })().catch((err) => {
   console.error(err);

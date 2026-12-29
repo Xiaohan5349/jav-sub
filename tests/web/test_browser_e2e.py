@@ -502,6 +502,11 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                     await _eval("document.getElementById('preset-api').click()")
                     await _saved("translation_backend", "openai")
                     await _eval("document.getElementById('btn-open-translation').click()")
+                    await _eval("document.querySelector('button[data-page=proxy]').click()")
+                    await _eval("document.getElementById('cn-mirror-enabled').click()")
+                    await _save_settings()
+                    await _saved("cn_mirror_enabled", True)
+                    await _eval("document.getElementById('btn-open-translation').click()")
                     await _type("api-key", "sk-e2e-test")
                     await _save_settings()
                     await _saved("has_api_key", True)
@@ -667,6 +672,7 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                             break
                         await asyncio.sleep(0.05)
                     assert await _eval("!document.getElementById('conflict-modal').hidden") is True
+                    assert await _eval("document.getElementById('btn-clear-pending').disabled") is True
                     assert await _eval("document.getElementById('btn-conflict-confirm').disabled") is True
                     await _eval("document.getElementById('conflict-opt-rename').click()")
                     assert await _eval("document.getElementById('btn-conflict-confirm').disabled") is False
@@ -781,6 +787,97 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                     await _eval("document.getElementById('btn-storage-close').click()")
                     await asyncio.sleep(0.15)
                     assert await _eval("document.getElementById('storage-modal').hidden") is True
+
+                    # Issue #32 E2E: export_failed card shows "另存到其他文件夹…" button, saves to rescue dir, and turns done.
+                    from core.events import AppEvent
+                    from core.store import NewJobRequest
+                    from pipeline import publisher as pub_mod
+
+                    rescue_vid = tmp_path / "sample-export-fail.mp4"
+                    rescue_vid.write_bytes(b"fake-e2e-video")
+                    rescue_dir = tmp_path / "e2e-rescue-out"
+                    rescue_dir.mkdir()
+                    rt_e2e = app.state.runtime
+                    ef_ids, _, _ = rt_e2e.store.submit_batch(
+                        [
+                            NewJobRequest(
+                                video_path=rescue_vid,
+                                output_dir="",
+                                mode="zh",
+                                target_lang="简体中文",
+                                backend="llamacpp",
+                            )
+                        ]
+                    )
+                    ef_jid = ef_ids[0]
+                    ef_started = rt_e2e.store.start_run(ef_jid)
+                    assert ef_started is not None
+                    ef_pub = pub_mod.publish_job_outputs(
+                        ws,
+                        job_id=ef_jid,
+                        run_id=str(ef_started["run_id"]),
+                        video_path=rescue_vid,
+                        target_srt_path=tmp_path / "sample-export-fail.srt",
+                        mode="zh",
+                        target_lang="简体中文",
+                        cues=[{"start": 0.5, "end": 1.5, "speaker": "S01", "text": "はい"}],
+                        translations=["好的"],
+                        run_log_path=None,
+                    )
+                    (tmp_path / "sample-export-fail.srt").unlink(missing_ok=True)
+                    ef_job = rt_e2e.store.finish_run(
+                        ef_jid,
+                        str(ef_started["run_id"]),
+                        status="export_failed",
+                        generation_dir=str(ef_pub.generation_dir),
+                        error_code="EXPORT_FAILED",
+                        error_message="nas path too long",
+                    )
+                    assert ef_job is not None
+                    rt_e2e.event_bus.publish(
+                        AppEvent(
+                            kind="job",
+                            job_id=ef_jid,
+                            run_id=str(ef_job["run_id"]),
+                            stage="export_failed",
+                            label="字幕导出失败",
+                            revision=int(ef_job["revision"]),
+                            epoch=rt_e2e.store.epoch,
+                            extra={"job": ef_job},
+                        )
+                    )
+                    for _ in range(40):
+                        has_btn = await _eval(
+                            f"Array.from(document.querySelectorAll('.job-card[data-job-id=\"{ef_jid}\"] button'))"
+                            ".some(b => b.textContent === '另存到其他文件夹…')"
+                        )
+                        if has_btn:
+                            break
+                        await asyncio.sleep(0.05)
+                    assert has_btn is True
+                    await _eval(
+                        f"Array.from(document.querySelectorAll('.job-card[data-job-id=\"{ef_jid}\"] button'))"
+                        ".find(b => b.textContent === '另存到其他文件夹…').click()"
+                    )
+                    assert await _eval("document.getElementById('reexport-modal').hidden") is False
+                    assert await _eval("document.getElementById('reexport-mode').value") == "zh"
+                    rescue_dir_js = json.dumps(str(rescue_dir))
+                    await _eval(
+                        f"document.getElementById('reexport-output-dir').value = {rescue_dir_js};"
+                        "document.getElementById('btn-reexport-confirm').click();"
+                    )
+                    for _ in range(50):
+                        if await _eval(
+                            f"document.querySelector('.job-card[data-job-id=\"{ef_jid}\"] .status-pill')?.classList.contains('done')"
+                        ):
+                            break
+                        await asyncio.sleep(0.05)
+                    assert await _eval("document.getElementById('reexport-modal').hidden") is True
+                    assert await _eval(
+                        f"document.querySelector('.job-card[data-job-id=\"{ef_jid}\"] .status-pill')?.classList.contains('done')"
+                    ) is True
+                    assert await _eval("document.querySelectorAll('.toast-item.error').length") == 0
+                    assert (rescue_dir / "sample-export-fail.srt").is_file()
 
                     await _eval("document.getElementById('btn-update-trigger').click()")
                     await asyncio.sleep(0.2)

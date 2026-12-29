@@ -3,25 +3,31 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
-import logging
-import re
+import os
 import threading
-from pathlib import Path
+import time
 from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
 
-from core.errors import AppError, JobCancelledError
+from core.errors import (
+    AppError,
+    JobCancelledError,
+    extract_http_error_detail,
+    redact_sensitive_text,
+)
 from core.hub import build_async_http_client, build_sync_http_client
-from core.paths import write_json_atomic
 from core.settings import ConfigSnapshot, normalize_base_url
 
-logger = logging.getLogger(__name__)
+_CONTEXT_OVERFLOW_TOKENS = (
+    "context_length_exceeded",
+    "maximum context length",
+    "context window",
+    "too many tokens",
+)
 
-_CREDENTIAL_URL_RE = re.compile(r"(https?://)([^/\s:@]+:[^/\s@]+@)")
 _POLICY_REFUSAL_TOKENS = (
     "content_filter",
     "content_policy",
@@ -30,15 +36,10 @@ _POLICY_REFUSAL_TOKENS = (
     "safety_system",
     "violates our usage",
 )
-_MAX_TOKENS_REJECT_RE = re.compile(r"(?:at most\s+|maximum[^\d]{0,24}|<=\s*|\[\s*\d+\s*,\s*)(\d{3,7})", re.I)
 
 
 class ResponseTruncatedError(RuntimeError):
-    """Raised when an LLM output hits `max_tokens` / context truncation."""
-
-
-def redact_url_credentials(text: str) -> str:
-    return _CREDENTIAL_URL_RE.sub(r"\1***@", str(text or ""))
+    """Raised when an LLM output hits length / context truncation."""
 
 
 def run_async_cancellable(
@@ -67,61 +68,6 @@ def run_async_cancellable(
     return asyncio.run(_runner())
 
 
-class MaxTokensCeilingStore:
-    """Persists learned provider `max_tokens` ceilings per `(base_url, model)`."""
-
-    def __init__(self, path: Path) -> None:
-        self.path = Path(path).resolve()
-        self._lock = threading.Lock()
-        self._ceilings: dict[str, int] = self._load()
-
-    def _load(self) -> dict[str, int]:
-        if not self.path.is_file():
-            return {}
-        try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return {str(k): int(v) for k, v in data.items() if isinstance(v, int) and v >= 256}
-        except (OSError, ValueError):
-            pass
-        return {}
-
-    @staticmethod
-    def _key(base_url: str, model: str) -> str:
-        raw = f"{base_url.rstrip('/').lower()}|{model.strip()}"
-        return hashlib.blake2b(raw.encode("utf-8"), digest_size=12).hexdigest()
-
-    def clamp(self, base_url: str, model: str, budget: int) -> int:
-        with self._lock:
-            cap = self._ceilings.get(self._key(base_url, model))
-        return min(budget, cap) if cap is not None else budget
-
-    def record_ceiling(self, base_url: str, model: str, ceiling: int) -> None:
-        if ceiling < 256:
-            return
-        key = self._key(base_url, model)
-        with self._lock:
-            prev = self._ceilings.get(key)
-            if prev == ceiling:
-                return
-            self._ceilings[key] = ceiling
-            write_json_atomic(self.path, self._ceilings)
-
-    def clear(self) -> None:
-        with self._lock:
-            self._ceilings.clear()
-
-
-def _uses_json_object_mode(base_url: str, snapshot: ConfigSnapshot) -> bool:
-    mode = str(snapshot.get("LLM_STRUCTURED_OUTPUT", "auto")).lower()
-    if mode == "json_object":
-        return True
-    if mode == "json_schema":
-        return False
-    host = (urlsplit(base_url).hostname or "").lower()
-    return host.endswith("deepseek.com")
-
-
 def _resolve_openai_endpoint(base_url: str, suffix: str) -> str:
     clean_suffix = suffix.lstrip("/")
     if base_url.endswith(f"/{clean_suffix}"):
@@ -132,8 +78,19 @@ def _resolve_openai_endpoint(base_url: str, suffix: str) -> str:
     return f"{base_url}/v1/{clean_suffix}"
 
 
-def _raise_embedded_api_error(api_err: dict[str, Any]) -> None:
-    err_msg = str(api_err.get("message") or api_err)[:240]
+def _raise_embedded_api_error(
+    api_err: dict[str, Any],
+    *,
+    extra_secrets: tuple[str, ...] = (),
+) -> None:
+    raw_msg = api_err.get("message") or api_err.get("detail")
+    if isinstance(raw_msg, str) and raw_msg.strip():
+        base_msg = raw_msg.strip()
+    elif api_err.get("code") is not None:
+        base_msg = f"code={api_err.get('code')}"
+    else:
+        base_msg = "未知服务端错误"
+    err_msg = redact_sensitive_text(base_msg, extra_secrets=extra_secrets)[:240]
     lower_err = err_msg.lower()
     if any(tok in lower_err for tok in _POLICY_REFUSAL_TOKENS):
         raise AppError(
@@ -146,17 +103,23 @@ def _raise_embedded_api_error(api_err: dict[str, Any]) -> None:
     raise AppError("API_HTTP_ERROR", f"API 返回错误：{err_msg}")
 
 
-def _extract_chat_completion_text(data: dict[str, Any]) -> str:
+def _extract_chat_completion_text(
+    data: Any,
+    *,
+    extra_secrets: tuple[str, ...] = (),
+) -> str:
+    if not isinstance(data, dict):
+        raise ResponseTruncatedError(f"API 返回了非对象 JSON 响应：{type(data).__name__}")
     top_err = data.get("error")
     if isinstance(top_err, dict):
-        _raise_embedded_api_error(top_err)
+        _raise_embedded_api_error(top_err, extra_secrets=extra_secrets)
     choices = data.get("choices") or []
     if not choices or not isinstance(choices[0], dict):
         raise ResponseTruncatedError("API 返回了空 choices")
     first = choices[0]
     choice_err = first.get("error")
     if isinstance(choice_err, dict):
-        _raise_embedded_api_error(choice_err)
+        _raise_embedded_api_error(choice_err, extra_secrets=extra_secrets)
     msg = first.get("message") if isinstance(first.get("message"), dict) else {}
     finish_reason = str(first.get("finish_reason") or "").lower()
     if finish_reason == "length":
@@ -165,8 +128,8 @@ def _extract_chat_completion_text(data: dict[str, Any]) -> str:
             isinstance(reasoning, list) and bool(reasoning)
         )
         if has_reasoning:
-            raise ResponseTruncatedError("API 思考与输出总长度达到 max_tokens 上限被截断")
-        raise ResponseTruncatedError("API 输出达到 max_tokens 上限被截断")
+            raise ResponseTruncatedError("API 思考与输出总长度达到上限被截断")
+        raise ResponseTruncatedError("API 输出达到长度上限被截断")
     if finish_reason == "content_filter":
         raise AppError(
             "CONTENT_POLICY_BLOCKED",
@@ -203,10 +166,7 @@ def _extract_chat_completion_text(data: dict[str, Any]) -> str:
 def call_openai_chat(
     messages: list[dict[str, str]],
     *,
-    schema: dict[str, Any],
-    token_budget: int,
     snapshot: ConfigSnapshot,
-    ceiling_store: MaxTokensCeilingStore,
     cancel_event: threading.Event | None = None,
 ) -> str:
     api_key = snapshot.raw("API_KEY").strip() or os.getenv("OPENAI_API_KEY", "").strip()
@@ -219,31 +179,12 @@ def call_openai_chat(
     if not model:
         raise AppError("MODEL_NAME_MISSING", "尚未选择 API 翻译模型，请在「翻译设置」中获取并保存模型。")
 
-    max_cfg_cap = int(snapshot.get("TRANSLATION_MAX_TOKENS", 65536))
-    eff_budget = ceiling_store.clamp(base_url, model, min(max_cfg_cap, int(token_budget)))
-
-    response_format: dict[str, Any] = (
-        {"type": "json_object"}
-        if _uses_json_object_mode(base_url, snapshot)
-        else {
-            "type": "json_schema",
-            "json_schema": {
-                "name": "subtitle_translations",
-                "strict": True,
-                "schema": schema,
-            },
-        }
-    )
-
     body: dict[str, Any] = {
         "model": model,
         "messages": [
             {"role": m["role"], "content": m["content"]}
             for m in messages
         ],
-        "response_format": response_format,
-        "temperature": float(snapshot.get("LLM_TEMPERATURE", 0.6)),
-        "max_tokens": eff_budget,
     }
 
     headers = {
@@ -251,15 +192,14 @@ def call_openai_chat(
         "Content-Type": "application/json",
     }
 
-    async def _send_once(current_budget: int) -> str:
-        req_body = dict(body, max_tokens=current_budget)
+    async def _send_once() -> str:
         async with build_async_http_client(
             snapshot,
             timeout_s=240.0,
             extra_headers=headers,
             use_proxy=True,
         ) as client:
-            resp = await client.post(endpoint, json=req_body)
+            resp = await client.post(endpoint, json=body)
             if resp.status_code >= 400:
                 err_text = resp.text[:600]
                 lower_err = err_text.lower()
@@ -268,25 +208,15 @@ def call_openai_chat(
                         "CONTENT_POLICY_BLOCKED",
                         f"API 服务商内容策略拦截了请求（HTTP {resp.status_code}），建议更换无审查模型或使用本地翻译。",
                     )
-                if resp.status_code == 400 and "max_tokens" in lower_err:
-                    m = _MAX_TOKENS_REJECT_RE.search(err_text)
-                    if m:
-                        reported_cap = int(m.group(1))
-                        if 256 <= reported_cap < current_budget:
-                            resp2 = await client.post(
-                                endpoint,
-                                json=dict(body, max_tokens=reported_cap),
-                            )
-                            resp2.raise_for_status()
-                            ceiling_store.record_ceiling(base_url, model, reported_cap)
-                            return _extract_chat_completion_text(resp2.json())
+                if resp.status_code == 400 and any(tok in lower_err for tok in _CONTEXT_OVERFLOW_TOKENS):
+                    raise ResponseTruncatedError("API 请求超出模型上下文窗口")
                 resp.raise_for_status()
-            return _extract_chat_completion_text(resp.json())
+            return _extract_chat_completion_text(resp.json(), extra_secrets=(api_key,))
 
     last_exc: Exception | None = None
     for attempt in range(3):
         try:
-            return run_async_cancellable(lambda b=eff_budget: _send_once(b), cancel_event)
+            return run_async_cancellable(_send_once, cancel_event)
         except (JobCancelledError, AppError, ResponseTruncatedError):
             raise
         except httpx.HTTPStatusError as exc:
@@ -297,8 +227,12 @@ def call_openai_chat(
             if attempt == 2:
                 raise
             last_exc = exc
-        if cancel_event is not None and cancel_event.wait(timeout=1.5 * (attempt + 1)):
-            raise JobCancelledError("任务已取消")
+        delay_s = 1.5 * (attempt + 1)
+        if cancel_event is not None:
+            if cancel_event.wait(timeout=delay_s):
+                raise JobCancelledError("任务已取消")
+        else:
+            time.sleep(delay_s)
     assert last_exc is not None
     raise last_exc
 
@@ -380,8 +314,20 @@ def fetch_available_models(
             )
             resp.raise_for_status()
             data = resp.json()
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code
+        if status in (401, 403):
+            raise AppError(
+                "MODELS_FETCH_FAILED",
+                f"拉取模型列表失败（HTTP {status}）：API 鉴权失败，请检查 API Key 是否有效。",
+            ) from exc
+        detail = extract_http_error_detail(exc)
+        raise AppError(
+            "MODELS_FETCH_FAILED",
+            f"拉取模型列表失败（HTTP {status}）：{detail}",
+        ) from exc
     except Exception as exc:
-        safe_msg = redact_url_credentials(str(exc))
+        safe_msg = redact_sensitive_text(str(exc), extra_secrets=(api_key,))
         raise AppError("MODELS_FETCH_FAILED", f"拉取模型列表失败：{safe_msg}") from exc
 
     raw_list = data.get("data") if isinstance(data, dict) else None
@@ -395,6 +341,3 @@ def fetch_available_models(
         }
     )
     return models
-
-
-import os  # noqa: E402

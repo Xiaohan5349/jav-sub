@@ -36,6 +36,8 @@ def test_fatal_cuda_error_catches_ggml_and_llama_native_failures() -> None:
 
 
 def test_gpu_coordinator_evicts_previous_owner_on_stage_switch() -> None:
+    from core.errors import AppError
+
     gpu = GpuCoordinator()
     evicted: list[str] = []
     gpu.register_evict_hook("asr", lambda: evicted.append("asr") or True)
@@ -47,11 +49,14 @@ def test_gpu_coordinator_evicts_previous_owner_on_stage_switch() -> None:
 
     evicted.clear()
     with gpu.lease("llm"):
-        with gpu.lease("llm"):
-            snap = gpu.status_snapshot()
-            assert snap["owner"] == "llm"
-            assert snap["active_leases"] == 2
-    assert evicted == ["asr"]
+        snap = gpu.status_snapshot()
+        assert snap["owner"] == "llm"
+        assert snap["active_leases"] == 1
+        assert evicted == ["asr"]
+        with pytest.raises(AppError) as exc_info:
+            with gpu.lease("llm", timeout_s=0.1):
+                pass
+        assert exc_info.value.code == "GPU_WAIT_TIMEOUT"
 
 
 def test_media_fingerprint_distinguishes_different_file_sizes(tmp_path: Path) -> None:
@@ -1115,19 +1120,19 @@ def test_multitrack_audio_selection_prefers_japanese_main_track_and_maps_ffmpeg(
     import wave
 
     from core import media as media_mod
-    from core.media import AudioStreamInfo, extract_audio_16k_wav, probe_media_info, select_preferred_japanese_audio_stream
+    from core.media import AudioStreamInfo, extract_audio_16k_wav, probe_media_info, select_preferred_audio_stream
 
     s_eng = AudioStreamInfo(stream_index=1, audio_ordinal=0, language="eng", title="English Dub", is_default=True)
     s_jpn_comm = AudioStreamInfo(stream_index=2, audio_ordinal=1, language="jpn", title="Director Commentary", is_comment=True)
     s_jpn_main = AudioStreamInfo(stream_index=3, audio_ordinal=2, language="jpn", title="Japanese 2.0", is_default=False)
 
-    picked = select_preferred_japanese_audio_stream([s_eng, s_jpn_comm, s_jpn_main])
+    picked = select_preferred_audio_stream([s_eng, s_jpn_comm, s_jpn_main], preferred_lang="ja")
     assert picked == s_jpn_main
 
     # When no Japanese track exists, keep default non-commentary track.
     s_unk = AudioStreamInfo(stream_index=1, audio_ordinal=0, language="und", is_default=True)
     s_comm = AudioStreamInfo(stream_index=2, audio_ordinal=1, language="und", title="副音声")
-    assert select_preferred_japanese_audio_stream([s_unk, s_comm]) == s_unk
+    assert select_preferred_audio_stream([s_unk, s_comm], preferred_lang="ja") == s_unk
 
     # Verify probe_media_info parses ffprobe JSON and selects track #1 (jpn).
     ffprobe_json = json.dumps(
@@ -1260,7 +1265,9 @@ def test_amd_vulkan_gpu_discovery_dxgi_normalization_and_error_classification(
     assert all(a["name"] != "Microsoft Basic Render Driver" for a in normalized)
 
     monkeypatch.setattr(gpu_mod, "_enum_dxgi_hardware_adapters", lambda: normalized)
-    amd_devs = gpu_mod.probe_amd_gpus()
+    vk_devs = gpu_mod.probe_vulkan_gpus(include_non_amd=False)
+    amd_devs = [d for d in vk_devs if d.vendor == "amd"]
+    assert len(vk_devs) == 3
     assert len(amd_devs) == 2
     assert amd_devs[0].name == "AMD Radeon RX 7800 XT"
     assert amd_devs[0].index == 0
@@ -1537,19 +1544,25 @@ def test_hub_vulkan_runtime_selection_legacy_cuda_compat_and_install(
     enc_forced = moss_mod.MossAudioEncoderGgml(fake_libs, tmp_path / "mmproj.gguf", allow_non_amd_vulkan=True)
     assert enc_forced.device_name == "Vulkan2" and enc_forced.gpu_dev == "dev_nv_vk"
 
-    # Model updater default trial-load forwards `allow_non_amd_vulkan` according to `GPU_BACKEND`.
+    # Model updater default trial-load runs in an isolated subprocess and forwards `allow_non_amd_vulkan`.
     from core import model_updater as mu_mod
 
     seen_trial_flags: list[bool] = []
 
-    class _FakeTrialEngine:
-        def __init__(self, **kw: Any) -> None:
-            seen_trial_flags.append(bool(kw.get("allow_non_amd_vulkan", False)))
+    def _fake_subproc_trial(
+        _rt_dir: Path,
+        _model_path: Path,
+        _mmproj_path: Path,
+        *,
+        gpu_index: int = 0,
+        backend: str = "",
+        allow_non_amd_vulkan: bool = False,
+        timeout_s: float = 120.0,
+    ) -> None:
+        del gpu_index, backend, timeout_s
+        seen_trial_flags.append(bool(allow_non_amd_vulkan))
 
-        def close(self) -> None:
-            return None
-
-    monkeypatch.setattr(moss_mod, "MossGgmlEngine", _FakeTrialEngine)
+    monkeypatch.setattr(mu_mod, "trial_load_asr_model_subprocess", _fake_subproc_trial)
     upd_mgr = mu_mod.AsrModelUpdateManager(ws, settings)
     upd_mgr._default_trial_load(rt_dir, tmp_path / "m.gguf", tmp_path / "mmproj.gguf")
     settings.save({"GPU_BACKEND": "vulkan"})
@@ -1573,20 +1586,7 @@ def test_hub_vulkan_runtime_selection_legacy_cuda_compat_and_install(
     # IGPU-only system yields zero discrete GPUs (both AMD and Intel iGPUs).
     assert hub_mod.select_ggml_discrete_devices([raw_ggml_devs[0]], backend="vulkan", allow_non_amd_vulkan=True) == ([], "")
 
-    # Text line parser accepts Intel Arc in auto mode and rejects non-AMD/Intel Vulkan in auto mode.
-    intel_lines, intel_prim = hub_mod.parse_llama_device_lines(
-        ["  Vulkan0: Intel(R) Arc(TM) A770 (16384 MiB, 14000 MiB free)"],
-        backend="vulkan",
-        allow_non_amd_vulkan=False,
-    )
-    assert len(intel_lines) == 1 and intel_prim == "Vulkan0"
-    assert hub_mod.parse_llama_device_lines(
-        ["  Vulkan0: NVIDIA GeForce GTX 1060 (6144 MiB, 5600 MiB free)"],
-        backend="vulkan",
-        allow_non_amd_vulkan=False,
-    ) == ([], "")
-
-    # Non-zero exit code from either `--list-devices` or subprocess ggml probe must fail loudly even with stdout.
+    # Non-zero exit code from subprocess ggml probe must fail loudly even with stdout.
     import subprocess as sp_mod
 
     orig_run = hub_mod.subprocess.run
@@ -1596,15 +1596,10 @@ def test_hub_vulkan_runtime_selection_legacy_cuda_compat_and_install(
         lambda cmd, **_kw: sp_mod.CompletedProcess(
             cmd,
             1,
-            stdout=(
-                "  Vulkan0: AMD Radeon RX 7800 XT (16368 MiB, 14800 MiB free)\n"
-                f'{hub_mod.GGML_PROBE_JSON_PREFIX}{{"ok": true, "devices": []}}\n'
-            ),
+            stdout=f'{hub_mod.GGML_PROBE_JSON_PREFIX}{{"ok": true, "devices": []}}\n',
             stderr="crash",
         ),
     )
-    with pytest.raises(FatalCudaError, match="异常退出"):
-        hub_mod.probe_llama_gpu_devices(rt_dir / server_name, backend="vulkan")
     with pytest.raises(FatalCudaError, match="异常退出"):
         hub_mod.probe_ggml_discrete_gpus(rt_dir, backend="vulkan")
     monkeypatch.setattr(hub_mod.subprocess, "run", orig_run)
@@ -1629,7 +1624,6 @@ def test_hub_vulkan_runtime_selection_legacy_cuda_compat_and_install(
         cudart_url="",
         cudart_sha256="",
         backend="vulkan",
-        required_backend_dll=hub_mod.REQUIRED_VULKAN_DLL,
         size_hint="~37 MB",
     )
     monkeypatch.setattr(hub_mod, "PINNED_VULKAN_RUNTIME", fake_vk_spec)
@@ -2054,3 +2048,1458 @@ def test_download_progress_logger_xet_dual_progress_throttle_retry_cancel_and_bg
             hub_mod._RUNTIME_LOCK.notify_all()
         t_rel.join(timeout=2.0)
     assert bg_logs == ["本地 Vulkan 推理运行库正在后台下载，等待准备完成..."]
+
+
+def test_sequential_read_selection_fallback_progress_and_wav_validation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import struct
+    import subprocess
+    import wave
+
+    from core import media as media_mod
+    from core.errors import AppError
+
+    def _write_valid_wav(path: Path, n_samples: int = 1600) -> None:
+        with wave.open(str(path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(b"\x01\x00" * n_samples)
+
+    # 1. probe_media_info & should_use_sequential_audio_read distinguish MP4/MOV video, audio-only, attached_pic, MKV.
+    monkeypatch.setattr(media_mod, "find_media_tool", lambda name, _p=None: Path(f"C:/bin/{name}.exe"))
+
+    def _probe_with(payload: dict[str, Any]) -> media_mod.MediaProbeInfo:
+        monkeypatch.setattr(
+            media_mod,
+            "run_cancellable_command",
+            lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr=""),
+        )
+        return media_mod.probe_media_info(tmp_path / "sample-a.mp4")
+
+    mp4_video = _probe_with(
+        {
+            "format": {"duration": "120.0", "format_name": "mov,mp4,m4a,3gp,3g2,mj2"},
+            "streams": [
+                {"index": 0, "codec_type": "video", "disposition": {"attached_pic": 0}},
+                {"index": 1, "codec_type": "audio", "channels": 2, "duration": "119.5"},
+                {"index": 2, "codec_type": "audio", "channels": 2, "duration": "N/A"},
+                {"index": 3, "codec_type": "audio", "channels": 2, "duration": "NaN"},
+                {"index": 4, "codec_type": "audio", "channels": 2, "duration": "inf"},
+                {"index": 5, "codec_type": "audio", "channels": 2},
+            ],
+        }
+    )
+    assert mp4_video.has_video_stream is True
+    assert media_mod.should_use_sequential_audio_read(mp4_video) is True
+    assert mp4_video.audio_streams[0].duration_s == pytest.approx(119.5)
+    assert [s.duration_s for s in mp4_video.audio_streams[1:]] == [None, None, None, None]
+
+    mp4_audio_only = _probe_with(
+        {
+            "format": {"duration": "120.0", "format_name": "mov,mp4,m4a,3gp,3g2,mj2"},
+            "streams": [{"index": 0, "codec_type": "audio", "channels": 2}],
+        }
+    )
+    assert mp4_audio_only.has_video_stream is False
+    assert media_mod.should_use_sequential_audio_read(mp4_audio_only) is False
+
+    mp4_cover_only = _probe_with(
+        {
+            "format": {"duration": "120.0", "format_name": "mov,mp4,m4a,3gp,3g2,mj2"},
+            "streams": [
+                {"index": 0, "codec_type": "audio", "channels": 2},
+                {"index": 1, "codec_type": "video", "disposition": {"attached_pic": 1}},
+            ],
+        }
+    )
+    assert mp4_cover_only.has_video_stream is False
+    assert media_mod.should_use_sequential_audio_read(mp4_cover_only) is False
+
+    mkv_video = _probe_with(
+        {
+            "format": {"duration": "120.0", "format_name": "matroska,webm"},
+            "streams": [
+                {"index": 0, "codec_type": "video", "disposition": {"attached_pic": 0}},
+                {"index": 1, "codec_type": "audio", "channels": 2},
+            ],
+        }
+    )
+    assert mkv_video.has_video_stream is True
+    assert media_mod.should_use_sequential_audio_read(mkv_video) is False
+
+    # 2. WAV validation: normal passes; -1 byte, -2 bytes, 0xFFFFFFFF header, and >= 4 GiB fail.
+    wav_ok = tmp_path / "ok.wav"
+    _write_valid_wav(wav_ok, 1600)
+    assert media_mod.is_valid_16k_wav(wav_ok) is True
+
+    raw_ok = wav_ok.read_bytes()
+    wav_m1 = tmp_path / "trunc1.wav"
+    wav_m1.write_bytes(raw_ok[:-1])
+    assert media_mod.is_valid_16k_wav(wav_m1) is False
+
+    wav_m2 = tmp_path / "trunc2.wav"
+    wav_m2.write_bytes(raw_ok[:-2])
+    assert media_mod.is_valid_16k_wav(wav_m2) is False
+
+    wav_ffff = tmp_path / "ffff.wav"
+    buf_ffff = bytearray(raw_ok)
+    data_idx = buf_ffff.index(b"data")
+    struct.pack_into("<I", buf_ffff, 4, 0xFFFFFFFF)
+    struct.pack_into("<I", buf_ffff, data_idx + 4, 0xFFFFFFFF)
+    wav_ffff.write_bytes(bytes(buf_ffff))
+    assert media_mod.is_valid_16k_wav(wav_ffff) is False
+
+    # 3. Sequential read appends `-map 0:V:0 -c:v copy -f null -`, monotonic progress, and whitelisted fallback.
+    seen_cmds: list[list[str]] = []
+    warns: list[str] = []
+    pcts: list[float] = []
+
+    def _fake_seq_fallback(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(list(cmd))
+        on_line = kw.get("on_stdout_line")
+        on_poll = kw.get("on_poll")
+        if "-map" in cmd and "0:V:0" in cmd:
+            if on_line and on_poll:
+                on_line("out_time_us=11881625\n")
+                on_poll()
+                on_line("out_time_us=3000000\n")  # regressed out_time_us must not decrease progress
+                on_poll()
+            return subprocess.CompletedProcess(
+                cmd, 1, stdout="", stderr="[vost#1:0/copy] Non-monotonous DTS in output stream 1:0"
+            )
+        # Fallback sparse run succeeds.
+        partial_p = Path(cmd[-1])
+        _write_valid_wav(partial_p, 1600)
+        if on_line and on_poll:
+            on_line("out_time_us=12000000\n")
+            on_poll()
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(media_mod, "run_cancellable_command", _fake_seq_fallback)
+    # Pre-seed a truncated cached WAV to confirm automatic invalidation + re-extraction!
+    target_wav = tmp_path / "cached_bad.wav"
+    target_wav.write_bytes(raw_ok[:-1])
+    out = media_mod.extract_audio_16k_wav(
+        tmp_path / "sample-a.mp4",
+        target_wav,
+        sequential_video_read=True,
+        duration_s=12.0,
+        on_progress=pcts.append,
+        on_warning=warns.append,
+    )
+    assert out == target_wav.resolve()
+    assert media_mod.is_valid_16k_wav(target_wav) is True
+    assert len(seen_cmds) == 2
+    assert seen_cmds[0][-6:] == ["-map", "0:V:0", "-c:v", "copy", "-f", "null", "-"][-6:]
+    assert "-fs" in seen_cmds[0]
+    assert seen_cmds[0][seen_cmds[0].index("-fs") + 1] == str(media_mod.WAV_MAX_STANDARD_BYTES)
+    assert "-fs" in seen_cmds[1]
+    assert "0:V:0" in seen_cmds[0] and "0:V:0" not in seen_cmds[1]
+    assert any("自动回退" in w for w in warns)
+    # Monotonic progress: strictly non-decreasing, capped <= 0.99 before finish, 1.0 at end.
+    assert pcts[-1] == pytest.approx(1.0)
+    assert all(p <= 0.99 for p in pcts[:-1])
+    assert pcts == sorted(pcts)
+
+    # 4. Non-whitelisted errors (disk full, permission, audio-track map error, unknown) must NOT trigger fallback.
+    for bad_stderr in (
+        "Error writing trailer: No space left on device",
+        "Permission denied",
+        "Stream map '' matches no streams.\nFailed to set value '0:a:9' for option 'map': Invalid argument",
+        "Invalid data found when processing input",
+    ):
+        attempts = 0
+
+        def _fake_no_fallback(
+            cmd: list[str], *, _err: str = bad_stderr, **_kw: Any
+        ) -> subprocess.CompletedProcess[str]:
+            nonlocal attempts
+            attempts += 1
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=_err)
+
+        monkeypatch.setattr(media_mod, "run_cancellable_command", _fake_no_fallback)
+        with pytest.raises(AppError) as exc_nf:
+            media_mod.extract_audio_16k_wav(
+                tmp_path / "sample-a.mp4",
+                tmp_path / f"nf_{abs(hash(bad_stderr))}.wav",
+                sequential_video_read=True,
+            )
+        assert exc_nf.value.code == "AUDIO_EXTRACT_FAILED"
+        assert attempts == 1
+
+    # 5. >= 4 GiB partial WAV triggers clear diagnostic warning with duration/sizes/stderr and clean error.
+    big_warns: list[str] = []
+    big_target = tmp_path / "overflow.wav"
+    orig_stat = Path.stat
+
+    def _fake_big_ffmpeg(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        partial_p = Path(cmd[-1])
+        _write_valid_wav(partial_p, 1600)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="[wav @ 000] Filesize 4GB exceeded")
+
+    monkeypatch.setattr(media_mod, "run_cancellable_command", _fake_big_ffmpeg)
+
+    def _fake_stat(self: Path, *args: Any, **kwargs: Any) -> Any:
+        st = orig_stat(self, *args, **kwargs)
+        if self.name == f".{big_target.stem}.partial.wav":
+            import types
+
+            return types.SimpleNamespace(
+                st_mode=st.st_mode,
+                st_size=media_mod.WAV_MAX_STANDARD_BYTES + 123,
+            )
+        return st
+
+    monkeypatch.setattr(Path, "stat", _fake_stat)
+    with pytest.raises(AppError) as exc_4g:
+        media_mod.extract_audio_16k_wav(
+            tmp_path / "sample-b.mp4",
+            big_target,
+            duration_s=7200.0,
+            on_warning=big_warns.append,
+        )
+    assert exc_4g.value.code == "AUDIO_EXTRACT_FAILED"
+    assert "4 GiB" in exc_4g.value.user_message
+    assert any(
+        "source_duration=7200.00s" in w
+        and "theoretical_pcm=230400000 bytes" in w
+        and "Filesize 4GB exceeded" in w
+        for w in big_warns
+    )
+    assert not big_target.exists()
+
+    # 6. Truncated source audio warning: warn-only when WAV is significantly shorter than audio stream duration.
+    monkeypatch.setattr(Path, "stat", orig_stat)
+
+    def _fake_short_wav_ffmpeg(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        partial_p = Path(cmd[-1])
+        _write_valid_wav(partial_p, 16000 * 6)  # 6.0s extracted
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout="", stderr="Packet corrupt (stream = 0, dts = 92672)."
+        )
+
+    monkeypatch.setattr(media_mod, "run_cancellable_command", _fake_short_wav_ffmpeg)
+    short_warns: list[str] = []
+    short_target = tmp_path / "short_warn.wav"
+    res_short = media_mod.extract_audio_16k_wav(
+        tmp_path / "truncated.mp4",
+        short_target,
+        duration_s=12.0,
+        audio_duration_s=12.0,
+        on_warning=short_warns.append,
+    )
+    assert res_short == short_target.resolve()
+    assert media_mod.is_valid_16k_wav(short_target) is True
+    assert any("6.0s" in w and "12.0s" in w and "Packet corrupt" in w for w in short_warns)
+
+    # Reusing the cached truncated WAV still emits the shortfall warning without invoking FFmpeg.
+    cache_warns: list[str] = []
+    cache_pcts: list[float] = []
+    monkeypatch.setattr(
+        media_mod,
+        "run_cancellable_command",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("cache hit should not invoke ffmpeg")),
+    )
+    res_cached = media_mod.extract_audio_16k_wav(
+        tmp_path / "truncated.mp4",
+        short_target,
+        duration_s=12.0,
+        audio_duration_s=12.0,
+        on_progress=cache_pcts.append,
+        on_warning=cache_warns.append,
+    )
+    assert res_cached == short_target.resolve()
+    assert cache_pcts == [1.0]
+    assert any("6.0s" in w and "12.0s" in w for w in cache_warns)
+    monkeypatch.setattr(media_mod, "run_cancellable_command", _fake_short_wav_ffmpeg)
+
+    # Missing/non-finite or within-tolerance audio_duration_s must skip warning cleanly.
+    for benign_dur in (None, float("nan"), float("inf"), 6.2):
+        no_warns: list[str] = []
+        benign_target = tmp_path / f"benign_{benign_dur}.wav"
+        media_mod.extract_audio_16k_wav(
+            tmp_path / "ok.mp4",
+            benign_target,
+            duration_s=12.0,
+            audio_duration_s=benign_dur,
+            on_warning=no_warns.append,
+        )
+        assert no_warns == []
+
+
+def test_raw_pcm16_ultralong_selection_disk_check_fs_cap_and_loader(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import shutil
+    import subprocess
+    import wave
+
+    import numpy as np
+
+    from core import media as media_mod
+    from core.errors import AppError
+
+    # 1. Selection & dynamic -fs cap.
+    assert media_mod.should_use_raw_pcm_audio(7200.0, 7200.0) is False
+    assert media_mod.should_use_raw_pcm_audio(None, float("nan")) is False
+    assert media_mod.should_use_raw_pcm_audio(172502.64, 172502.64) is True  # 47.92h (~5.14 GiB)
+
+    lim_wav = media_mod._compute_audio_fs_limit(raw_pcm=False, duration_s=7200.0)
+    assert lim_wav == media_mod.WAV_MAX_STANDARD_BYTES
+    lim_48h = media_mod._compute_audio_fs_limit(raw_pcm=True, duration_s=172502.64)
+    assert media_mod.WAV_MAX_STANDARD_BYTES < lim_48h < media_mod.RAW_PCM_MAX_BYTES
+    lim_huge = media_mod._compute_audio_fs_limit(raw_pcm=True, duration_s=5_000_000.0)
+    assert lim_huge == media_mod.RAW_PCM_MAX_BYTES
+
+    # 2. Stale `.partial.pcm` is cleaned BEFORE checking free space; insufficient space aborts before FFmpeg.
+    stale_partial = tmp_path / ".mega.partial.pcm"
+    stale_partial.write_bytes(b"stale-leftover")
+    stale_existed_at_disk_check: list[bool] = []
+    monkeypatch.setattr(media_mod, "find_media_tool", lambda name, _p=None: Path(f"C:/bin/{name}.exe"))
+
+    def _low_disk_usage(_p: Path) -> Any:
+        stale_existed_at_disk_check.append(stale_partial.exists())
+        return shutil._ntuple_diskusage(10 * (1 << 30), 9 * (1 << 30), 1 * (1 << 30))
+
+    monkeypatch.setattr(shutil, "disk_usage", _low_disk_usage)
+    monkeypatch.setattr(
+        media_mod,
+        "run_cancellable_command",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("ffmpeg must not run when disk space is insufficient")),
+    )
+    with pytest.raises(AppError) as exc_space:
+        media_mod.extract_audio_16k_wav(
+            tmp_path / "mega.mp4",
+            tmp_path / "mega.pcm",
+            duration_s=172502.64,
+            audio_duration_s=172502.64,
+        )
+    assert exc_space.value.code == "INSUFFICIENT_DISK_SPACE"
+    assert stale_existed_at_disk_check == [False]
+    assert not stale_partial.exists()
+
+    # 3. Raw `.pcm` extraction passes `-f s16le` + dynamic `-fs`, validates alignment, and matches WAV loader.
+    monkeypatch.setattr(
+        shutil,
+        "disk_usage",
+        lambda _p: shutil._ntuple_diskusage(100 * (1 << 30), 10 * (1 << 30), 90 * (1 << 30)),
+    )
+    pcm_samples = np.arange(-8000, 8000, dtype="<i2")
+    pcm_bytes = pcm_samples.tobytes()
+    seen_pcm_cmd: list[str] = []
+
+    def _fake_pcm_ffmpeg(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        seen_pcm_cmd.extend(cmd)
+        partial_p = Path(cmd[cmd.index("-fs") + 2])
+        partial_p.write_bytes(pcm_bytes)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(media_mod, "run_cancellable_command", _fake_pcm_ffmpeg)
+    pcm_out = tmp_path / "mega.pcm"
+    media_mod.extract_audio_16k_wav(
+        tmp_path / "mega.mp4",
+        pcm_out,
+        sequential_video_read=True,
+        duration_s=172502.64,
+        audio_duration_s=172502.64,
+    )
+    assert "-f" in seen_pcm_cmd and seen_pcm_cmd[seen_pcm_cmd.index("-f") + 1] == "s16le"
+    assert seen_pcm_cmd[seen_pcm_cmd.index("-fs") + 1] == str(lim_48h)
+    assert media_mod.is_valid_16k_wav(pcm_out, max_bytes=lim_48h) is True
+    assert media_mod.get_wav_duration(pcm_out) == pytest.approx(1.0)
+
+    # When free disk space (5.50 GiB) is above estimated PCM (5.14 GiB) but below dynamic 6.49 GiB cap,
+    # `-fs` is clamped to `free - 256 MiB` (5.25 GiB) so runaway PTS cannot fill the disk.
+    tight_free = int(5.50 * (1 << 30))
+    expected_clamped_fs = tight_free - media_mod.RAW_PCM_DISK_MARGIN_BYTES
+    monkeypatch.setattr(
+        shutil,
+        "disk_usage",
+        lambda _p: shutil._ntuple_diskusage(100 * (1 << 30), 100 * (1 << 30) - tight_free, tight_free),
+    )
+    seen_tight_cmd: list[str] = []
+
+    def _fake_tight_pcm(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        seen_tight_cmd.extend(cmd)
+        partial_p = Path(cmd[cmd.index("-fs") + 2])
+        partial_p.write_bytes(pcm_bytes)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(media_mod, "run_cancellable_command", _fake_tight_pcm)
+    media_mod.extract_audio_16k_wav(
+        tmp_path / "mega_tight.mp4",
+        tmp_path / "mega_tight.pcm",
+        duration_s=172502.64,
+        audio_duration_s=172502.64,
+    )
+    assert int(seen_tight_cmd[seen_tight_cmd.index("-fs") + 1]) == expected_clamped_fs
+    assert expected_clamped_fs < lim_48h
+
+    # Odd-byte `.pcm` is rejected by validation.
+    odd_pcm = tmp_path / "odd.pcm"
+    odd_pcm.write_bytes(pcm_bytes[:-1])
+    assert media_mod.is_valid_16k_wav(odd_pcm) is False
+
+    # `load_wav_16k_float32` on `.pcm` matches `.wav` bit-for-bit (full & frame-sliced).
+    wav_ref = tmp_path / "ref.wav"
+    with wave.open(str(wav_ref), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(pcm_bytes)
+    np.testing.assert_array_equal(
+        media_mod.load_wav_16k_float32(pcm_out),
+        media_mod.load_wav_16k_float32(wav_ref),
+    )
+    np.testing.assert_array_equal(
+        media_mod.load_wav_16k_float32(pcm_out, start_frame=123, end_frame=4567),
+        media_mod.load_wav_16k_float32(wav_ref, start_frame=123, end_frame=4567),
+    )
+
+
+def test_cn_mirror_hf_endpoint_precedence_range_resume_modelscope_and_bootstrap(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import hashlib
+    import io
+    import threading
+    import zipfile
+    import httpx
+    import bootstrap
+    import core.hub as hub_mod
+    from core.errors import AppError, JobCancelledError
+    from core.settings import CN_DEFAULT_HF_ENDPOINT, DEFAULT_HF_ENDPOINT, SettingsManager
+
+    ws = WorkspacePaths(tmp_path / "cn_mirror_ws")
+    ws.ensure_runtime_dirs()
+    mgr = SettingsManager(ws)
+
+    # 1. CN_MIRROR_ENABLED vs explicit HF_ENDPOINT priority.
+    assert mgr.current().cn_mirror_enabled is False
+    assert mgr.current().hf_endpoint == DEFAULT_HF_ENDPOINT
+
+    snap_cn = mgr.save({"CN_MIRROR_ENABLED": "1"})
+    assert snap_cn.cn_mirror_enabled is True
+    assert snap_cn.hf_endpoint == CN_DEFAULT_HF_ENDPOINT
+
+    snap_override = mgr.save({"CN_MIRROR_ENABLED": "1", "HF_ENDPOINT": "https://mirror.example.org/"})
+    assert snap_override.hf_endpoint == "https://mirror.example.org"
+
+    # Reset back to CN mirror without manual override.
+    snap_cn = mgr.save({"CN_MIRROR_ENABLED": "1", "HF_ENDPOINT": ""})
+    assert snap_cn.hf_endpoint == CN_DEFAULT_HF_ENDPOINT
+
+    # 2. True HTTP Range resume in `stream_download_verified`:
+    #    (a) Mid-stream drop preserves `.part`, retry sends `Range: bytes=N-` and completes on 206.
+    monkeypatch.setattr(hub_mod.time, "sleep", lambda _s: None)
+    first_chunk_len = 70 * 1024
+    full_blob = (b"A" * first_chunk_len) + (b"B" * (30 * 1024))
+    full_sha = hashlib.sha256(full_blob).hexdigest()
+    seen_ranges: list[str] = []
+    drop_once = [True]
+
+    class _DroppingStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield full_blob[:first_chunk_len]
+            raise httpx.ReadError("simulated mid-stream reset")
+
+    def _range_handler(req: httpx.Request) -> httpx.Response:
+        rng = req.headers.get("Range", "")
+        seen_ranges.append(rng)
+        if not rng and drop_once[0]:
+            drop_once[0] = False
+            return httpx.Response(
+                200,
+                headers={"Content-Length": str(len(full_blob))},
+                stream=_DroppingStream(),
+            )
+        if rng.startswith("bytes="):
+            start = int(rng.split("=", 1)[1].split("-", 1)[0])
+            chunk = full_blob[start:]
+            return httpx.Response(
+                206,
+                headers={
+                    "Content-Range": f"bytes {start}-{len(full_blob) - 1}/{len(full_blob)}",
+                    "Content-Length": str(len(chunk)),
+                },
+                content=chunk,
+            )
+        return httpx.Response(200, headers={"Content-Length": str(len(full_blob))}, content=full_blob)
+
+    dest_resume = tmp_path / "resumed.bin"
+    verifying_calls = [0]
+    with httpx.Client(transport=httpx.MockTransport(_range_handler)) as client:
+        hub_mod.stream_download_verified(
+            "https://mock.local/resumed.bin",
+            dest_resume,
+            client=client,
+            expected_sha256=full_sha,
+            expected_bytes=len(full_blob),
+            attempts=3,
+            on_verifying=lambda: verifying_calls.__setitem__(0, verifying_calls[0] + 1),
+        )
+    assert dest_resume.read_bytes() == full_blob
+    assert seen_ranges == ["", f"bytes={64 * 1024}-"]
+    assert verifying_calls[0] == 1
+    assert not dest_resume.with_name(f".{dest_resume.name}.part").exists()
+
+    #    (b) Server ignoring Range (200) cleanly overwrites from 0 without doubling file.
+    dest_200 = tmp_path / "ignore_range.bin"
+    dest_200.with_name(f".{dest_200.name}.part").write_bytes(full_blob[:120])
+    with httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(200, headers={"Content-Length": str(len(full_blob))}, content=full_blob)
+        )
+    ) as client:
+        hub_mod.stream_download_verified(
+            "https://mock.local/ignore_range.bin",
+            dest_200,
+            client=client,
+            expected_sha256=full_sha,
+            expected_bytes=len(full_blob),
+            attempts=2,
+        )
+    assert dest_200.read_bytes() == full_blob
+
+    #    (c) HTTP 416 resets `.part` and downloads cleanly in the same attempt.
+    dest_416 = tmp_path / "range_416.bin"
+    dest_416.with_name(f".{dest_416.name}.part").write_bytes(b"stale-prefix")
+    seen_416: list[str] = []
+
+    def _handler_416(req: httpx.Request) -> httpx.Response:
+        rng = req.headers.get("Range", "")
+        seen_416.append(rng)
+        if rng:
+            return httpx.Response(416)
+        return httpx.Response(200, headers={"Content-Length": str(len(full_blob))}, content=full_blob)
+
+    with httpx.Client(transport=httpx.MockTransport(_handler_416)) as client:
+        hub_mod.stream_download_verified(
+            "https://mock.local/range_416.bin",
+            dest_416,
+            client=client,
+            expected_sha256=full_sha,
+            expected_bytes=len(full_blob),
+            attempts=1,
+        )
+    assert dest_416.read_bytes() == full_blob
+    assert seen_416 == ["bytes=12-", ""]
+
+    #    (d) Full-length corrupt `.part` fails hash check, gets unlinked, and re-downloads cleanly.
+    dest_corrupt_part = tmp_path / "corrupt_part.bin"
+    dest_corrupt_part.with_name(f".{dest_corrupt_part.name}.part").write_bytes(b"X" * len(full_blob))
+    with httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(200, headers={"Content-Length": str(len(full_blob))}, content=full_blob)
+        )
+    ) as client:
+        hub_mod.stream_download_verified(
+            "https://mock.local/corrupt_part.bin",
+            dest_corrupt_part,
+            client=client,
+            expected_sha256=full_sha,
+            expected_bytes=len(full_blob),
+            attempts=1,
+        )
+    assert dest_corrupt_part.read_bytes() == full_blob
+
+    #    (e) Cancellation mid-stream keeps non-empty `.part` so subsequent resume succeeds.
+    dest_cancel = tmp_path / "cancel_resume.bin"
+    cancel_ev = threading.Event()
+
+    class _CancelMidStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield full_blob[:first_chunk_len]
+            cancel_ev.set()
+            yield full_blob[first_chunk_len:]
+
+    with httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(
+                200,
+                headers={"Content-Length": str(len(full_blob))},
+                stream=_CancelMidStream(),
+            )
+        )
+    ) as client:
+        with pytest.raises(JobCancelledError):
+            hub_mod.stream_download_verified(
+                "https://mock.local/cancel_resume.bin",
+                dest_cancel,
+                client=client,
+                expected_sha256=full_sha,
+                expected_bytes=len(full_blob),
+                attempts=1,
+                cancel_event=cancel_ev,
+            )
+    kept_part = dest_cancel.with_name(f".{dest_cancel.name}.part")
+    assert kept_part.is_file() and kept_part.stat().st_size == 64 * 1024
+
+    #    (f) Corrupted `.part` prefix under `retry_non_app_only=True` auto-recovers with one clean fetch from 0.
+    dest_bad_prefix = tmp_path / "bad_prefix.bin"
+    dest_bad_prefix.with_name(f".{dest_bad_prefix.name}.part").write_bytes(b"Z" * 1024)
+    seen_bad_prefix_ranges: list[str] = []
+
+    def _bad_prefix_handler(req: httpx.Request) -> httpx.Response:
+        rng = req.headers.get("Range", "")
+        seen_bad_prefix_ranges.append(rng)
+        if rng.startswith("bytes="):
+            start = int(rng.split("=", 1)[1].split("-", 1)[0])
+            chunk = full_blob[start:]
+            return httpx.Response(
+                206,
+                headers={
+                    "Content-Range": f"bytes {start}-{len(full_blob) - 1}/{len(full_blob)}",
+                    "Content-Length": str(len(chunk)),
+                },
+                content=chunk,
+            )
+        return httpx.Response(200, headers={"Content-Length": str(len(full_blob))}, content=full_blob)
+
+    with httpx.Client(transport=httpx.MockTransport(_bad_prefix_handler)) as client:
+        hub_mod.stream_download_verified(
+            "https://mock.local/bad_prefix.bin",
+            dest_bad_prefix,
+            client=client,
+            expected_sha256=full_sha,
+            expected_bytes=len(full_blob),
+            attempts=2,
+            on_mismatch=lambda exp, act: AppError("MODEL_HASH_MISMATCH", f"mismatch {exp} != {act}"),
+            retry_non_app_only=True,
+        )
+    assert dest_bad_prefix.read_bytes() == full_blob
+    assert seen_bad_prefix_ranges == ["bytes=1024-", ""]
+
+    #    (g) Server returning chunked/partial valid 206 windows advances Range without discarding progress.
+    dest_chunked_206 = tmp_path / "chunked_206.bin"
+    dest_chunked_206.with_name(f".{dest_chunked_206.name}.part").write_bytes(full_blob[:20_000])
+    seen_chunked_ranges: list[str] = []
+
+    def _chunked_206_handler(req: httpx.Request) -> httpx.Response:
+        rng = req.headers.get("Range", "")
+        seen_chunked_ranges.append(rng)
+        assert rng.startswith("bytes=")
+        start = int(rng.split("=", 1)[1].split("-", 1)[0])
+        end = min(len(full_blob), start + 45_000)
+        chunk = full_blob[start:end]
+        return httpx.Response(
+            206,
+            headers={
+                "Content-Range": f"bytes {start}-{end - 1}/{len(full_blob)}",
+                "Content-Length": str(len(chunk)),
+            },
+            content=chunk,
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(_chunked_206_handler)) as client:
+        hub_mod.stream_download_verified(
+            "https://mock.local/chunked_206.bin",
+            dest_chunked_206,
+            client=client,
+            expected_sha256=full_sha,
+            expected_bytes=len(full_blob),
+            attempts=1,
+        )
+    assert dest_chunked_206.read_bytes() == full_blob
+    assert seen_chunked_ranges == ["bytes=20000-", "bytes=65000-"]
+
+    #    (h) More than 64 valid 206 segments complete cleanly without losing progress.
+    dest_many_206 = tmp_path / "many_206.bin"
+    dest_many_206.with_name(f".{dest_many_206.name}.part").write_bytes(full_blob[:1000])
+    many_steps = [0]
+
+    def _many_206_handler(req: httpx.Request) -> httpx.Response:
+        rng = req.headers.get("Range", "")
+        assert rng.startswith("bytes=")
+        many_steps[0] += 1
+        start = int(rng.split("=", 1)[1].split("-", 1)[0])
+        end = min(len(full_blob), start + 1500)
+        chunk = full_blob[start:end]
+        return httpx.Response(
+            206,
+            headers={
+                "Content-Range": f"bytes {start}-{end - 1}/{len(full_blob)}",
+                "Content-Length": str(len(chunk)),
+            },
+            content=chunk,
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(_many_206_handler)) as client:
+        hub_mod.stream_download_verified(
+            "https://mock.local/many_206.bin",
+            dest_many_206,
+            client=client,
+            expected_sha256=full_sha,
+            expected_bytes=len(full_blob),
+            attempts=1,
+        )
+    assert dest_many_206.read_bytes() == full_blob
+    assert many_steps[0] > 64
+
+    # 3. ModelScope direct download for Hy-MT3-7B-GGUF + automatic fallback to HF.
+    ms_blob = b"GGUF-HYMT3-TEST-WEIGHTS"
+    ms_sha = hashlib.sha256(ms_blob).hexdigest()
+    ms_urls: list[str] = []
+
+    def _ms_handler(req: httpx.Request) -> httpx.Response:
+        ms_urls.append(str(req.url))
+        if "/api/v1/models/Tencent-Hunyuan/Hy-MT3-7B-GGUF/repo/files" in str(req.url):
+            return httpx.Response(
+                200,
+                json={
+                    "Data": {
+                        "Files": [
+                            {
+                                "Name": "Hy-MT3-7B-Q4_K_M.gguf",
+                                "Revision": "77aa635be52a634a6f6429d9b4243c30ddbd0dba",
+                                "Sha256": ms_sha,
+                                "Size": len(ms_blob),
+                            }
+                        ]
+                    }
+                },
+            )
+        return httpx.Response(200, headers={"Content-Length": str(len(ms_blob))}, content=ms_blob)
+
+    monkeypatch.setattr(
+        hub_mod,
+        "build_sync_http_client",
+        lambda *_a, **_kw: httpx.Client(transport=httpx.MockTransport(_ms_handler)),
+    )
+    ms_paths = hub_mod.resolve_gguf_files(
+        ws,
+        snap_cn,
+        "tencent/Hy-MT3-7B-GGUF",
+        ("Hy-MT3-7B-Q4_K_M.gguf",),
+        file_labels=("本地翻译模型",),
+    )
+    assert len(ms_paths) == 1
+    assert ms_paths[0] == (ws.models_dir / "tencent-Hy-MT3-7B-GGUF" / "Hy-MT3-7B-Q4_K_M.gguf").resolve()
+    assert ms_paths[0].read_bytes() == ms_blob
+    assert any("resolve/77aa635be52a634a6f6429d9b4243c30ddbd0dba/Hy-MT3-7B-Q4_K_M.gguf" in u for u in ms_urls)
+
+    # Fallback to HuggingFace (`hf-mirror.com`) when ModelScope errors out.
+    import huggingface_hub
+
+    ws_fb = WorkspacePaths(tmp_path / "cn_mirror_fb_ws")
+    ws_fb.ensure_runtime_dirs()
+    hf_called: list[dict[str, Any]] = []
+    fb_file = tmp_path / "hf_fallback.gguf"
+    fb_file.write_bytes(b"hf-fallback-bytes")
+
+    def _fake_hf_download(**kw: Any) -> str:
+        hf_called.append(dict(kw))
+        return str(fb_file)
+
+    monkeypatch.setattr(
+        hub_mod,
+        "build_sync_http_client",
+        lambda *_a, **_kw: httpx.Client(transport=httpx.MockTransport(lambda _r: httpx.Response(503))),
+    )
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", _fake_hf_download)
+    fb_logs: list[str] = []
+    fb_paths = hub_mod.resolve_gguf_files(
+        ws_fb,
+        snap_cn,
+        "tencent/Hy-MT3-7B-GGUF",
+        ("Hy-MT3-7B-Q8_0.gguf",),
+        file_labels=("本地翻译模型",),
+        on_status=fb_logs.append,
+    )
+    assert fb_paths == [fb_file.resolve()]
+    assert len(hf_called) == 1 and hf_called[0]["endpoint"] == CN_DEFAULT_HF_ENDPOINT
+    assert hf_called[0].get("token") is False
+    assert any("回退 Hugging Face" in line for line in fb_logs)
+
+    # Incomplete ModelScope metadata (missing Sha256 / non-40-hex revision / zero size) must reject and fall back to HF.
+    ws_bad_meta = WorkspacePaths(tmp_path / "cn_mirror_bad_meta_ws")
+    ws_bad_meta.ensure_runtime_dirs()
+    hf_called.clear()
+    monkeypatch.setattr(
+        hub_mod,
+        "build_sync_http_client",
+        lambda *_a, **_kw: httpx.Client(
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(
+                    200,
+                    json={
+                        "Data": {
+                            "Files": [
+                                {
+                                    "Name": "Hy-MT3-7B-Q4_K_M.gguf",
+                                    "Revision": "master",
+                                    "Sha256": "",
+                                    "Size": 0,
+                                }
+                            ]
+                        }
+                    },
+                )
+            )
+        ),
+    )
+    bad_meta_paths = hub_mod.resolve_gguf_files(
+        ws_bad_meta,
+        snap_cn,
+        "tencent/Hy-MT3-7B-GGUF",
+        ("Hy-MT3-7B-Q4_K_M.gguf",),
+    )
+    assert bad_meta_paths == [fb_file.resolve()]
+    assert len(hf_called) == 1 and hf_called[0].get("token") is False
+
+    # User-specified custom HF_ENDPOINT keeps default HF auth behavior (does NOT force token=False).
+    ws_custom_hf = WorkspacePaths(tmp_path / "custom_hf_ws")
+    ws_custom_hf.ensure_runtime_dirs()
+    hf_called.clear()
+    snap_custom = SettingsManager(ws_custom_hf).save(
+        {"CN_MIRROR_ENABLED": "1", "HF_ENDPOINT": "https://private-hf.example.org"}
+    )
+    hub_mod.resolve_gguf_files(ws_custom_hf, snap_custom, "org/custom-repo", ("m.gguf",))
+    assert len(hf_called) == 1
+    assert hf_called[0]["endpoint"] == "https://private-hf.example.org"
+    assert "token" not in hf_called[0]
+
+    # 4. `bootstrap.py`: first-run slow-probe mirror prompt, Tsinghua `uv` bootstrap, and hashed mirror sync.
+    boot_dir = tmp_path / "boot_mirror_dir"
+    boot_dir.mkdir(parents=True)
+
+    class _FakeStdin(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    monkeypatch.setattr(bootstrap, "http_get_bytes", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("timeout")))
+    monkeypatch.setattr(bootstrap.sys, "stdin", _FakeStdin("m\n\n"))
+    picked_proxy, picked_mirror = bootstrap.maybe_prompt_first_run_proxy(boot_dir, yes=False)
+    assert picked_proxy == "" and picked_mirror is True
+    assert json.loads((boot_dir / "config" / "config.json").read_text(encoding="utf-8"))["CN_MIRROR_ENABLED"] == "1"
+
+    # Tsinghua PEP 691 JSON `uv` wheel bootstrap picks highest stable semver (0.14.0 over lexicographically later 0.9.9,
+    # skipping pre-releases and yanked files) and verifies SHA-256.
+    uv_buf = io.BytesIO()
+    with zipfile.ZipFile(uv_buf, "w") as zf:
+        zf.writestr("uv-0.14.0.data/scripts/uv.exe", b"FAKE-UV-0.14.0")
+    uv_whl = uv_buf.getvalue()
+    uv_whl_sha = hashlib.sha256(uv_whl).hexdigest()
+    uv_fetch_urls: list[str] = []
+
+    def _fake_http_get(url: str, **_kw: Any) -> bytes:
+        uv_fetch_urls.append(url)
+        if url == bootstrap.CN_PYPI_UV_SIMPLE_URL:
+            return json.dumps(
+                {
+                    "files": [
+                        {
+                            "filename": "uv-0.14.0-py3-none-win_amd64.whl",
+                            "url": "../../packages/uv-0.14.0-py3-none-win_amd64.whl",
+                            "hashes": {"sha256": uv_whl_sha},
+                        },
+                        {
+                            "filename": "uv-0.15.0rc1-py3-none-win_amd64.whl",
+                            "url": "../../packages/uv-0.15.0rc1-py3-none-win_amd64.whl",
+                            "hashes": {"sha256": "0" * 64},
+                        },
+                        {
+                            "filename": "uv-0.99.0-py3-none-win_amd64.whl",
+                            "url": "../../packages/uv-0.99.0-py3-none-win_amd64.whl",
+                            "hashes": {"sha256": "0" * 64},
+                            "yanked": True,
+                        },
+                        {
+                            "filename": "uv-0.9.9-py3-none-win_amd64.whl",
+                            "url": "../../packages/uv-0.9.9-py3-none-win_amd64.whl",
+                            "hashes": {"sha256": "1" * 64},
+                        },
+                    ]
+                }
+            ).encode("utf-8")
+        return uv_whl
+
+    monkeypatch.setattr(bootstrap.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(bootstrap, "http_get_bytes", _fake_http_get)
+    bootstrapped_uv = bootstrap.find_or_bootstrap_uv(boot_dir, cn_mirror=True)
+    assert bootstrapped_uv == boot_dir / "bin" / "uv.exe"
+    assert bootstrapped_uv.read_bytes() == b"FAKE-UV-0.14.0"
+    assert uv_fetch_urls[0] == bootstrap.CN_PYPI_UV_SIMPLE_URL
+    assert uv_fetch_urls[1].endswith("uv-0.14.0-py3-none-win_amd64.whl")
+
+    # If downloading the wheel bytes from domestic mirror fails after index succeeds, fall back cleanly to official PyPI.
+    boot_fb_dir = tmp_path / "boot_uv_fb_dir"
+    boot_fb_dir.mkdir(parents=True)
+    fb_uv_urls: list[str] = []
+
+    def _fake_http_get_dl_fail(url: str, **_kw: Any) -> bytes:
+        fb_uv_urls.append(url)
+        if url == bootstrap.CN_PYPI_UV_SIMPLE_URL:
+            return json.dumps(
+                {
+                    "files": [
+                        {
+                            "filename": "uv-0.14.0-py3-none-win_amd64.whl",
+                            "url": "../../packages/uv-0.14.0-py3-none-win_amd64.whl",
+                            "hashes": {"sha256": uv_whl_sha},
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+        if "tuna.tsinghua.edu.cn" in url:
+            raise OSError("simulated mirror wheel download timeout")
+        if url == bootstrap.PYPI_UV_JSON_URL:
+            return json.dumps(
+                {
+                    "urls": [
+                        {
+                            "filename": "uv-0.14.0-py3-none-win_amd64.whl",
+                            "url": "https://files.pythonhosted.org/packages/uv-0.14.0-py3-none-win_amd64.whl",
+                            "digests": {"sha256": uv_whl_sha},
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+        return uv_whl
+
+    monkeypatch.setattr(bootstrap, "http_get_bytes", _fake_http_get_dl_fail)
+    boot_fb_uv = bootstrap.find_or_bootstrap_uv(boot_fb_dir, cn_mirror=True)
+    assert boot_fb_uv.read_bytes() == b"FAKE-UV-0.14.0"
+    assert bootstrap.PYPI_UV_JSON_URL in fb_uv_urls
+
+    # Missing SHA-256 or wheel missing uv.exe on domestic mirror must also fall back to official PyPI.
+    for mirror_case in ("missing_sha", "missing_exe"):
+        case_dir = tmp_path / f"boot_uv_{mirror_case}"
+        case_dir.mkdir(parents=True)
+        bad_zip_buf = io.BytesIO()
+        with zipfile.ZipFile(bad_zip_buf, "w") as zf:
+            zf.writestr("README.txt", b"no exe here")
+        bad_zip = bad_zip_buf.getvalue()
+        bad_zip_sha = hashlib.sha256(bad_zip).hexdigest()
+        case_urls: list[str] = []
+
+        def _case_http_get(
+            url: str,
+            *,
+            _case: str = mirror_case,
+            _urls: list[str] = case_urls,
+            _bad_zip: bytes = bad_zip,
+            _bad_sha: str = bad_zip_sha,
+            **_kw: Any,
+        ) -> bytes:
+            _urls.append(url)
+            if url == bootstrap.CN_PYPI_UV_SIMPLE_URL:
+                hashes = {} if _case == "missing_sha" else {"sha256": _bad_sha}
+                return json.dumps(
+                    {
+                        "files": [
+                            {
+                                "filename": "uv-0.14.0-py3-none-win_amd64.whl",
+                                "url": "../../packages/uv-0.14.0-py3-none-win_amd64.whl",
+                                "hashes": hashes,
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+            if "tuna.tsinghua.edu.cn" in url:
+                return _bad_zip
+            if url == bootstrap.PYPI_UV_JSON_URL:
+                return json.dumps(
+                    {
+                        "urls": [
+                            {
+                                "filename": "uv-0.14.0-py3-none-win_amd64.whl",
+                                "url": "https://files.pythonhosted.org/packages/uv-0.14.0-py3-none-win_amd64.whl",
+                                "digests": {"sha256": uv_whl_sha},
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+            return uv_whl
+
+        monkeypatch.setattr(bootstrap, "http_get_bytes", _case_http_get)
+        got_uv = bootstrap.find_or_bootstrap_uv(case_dir, cn_mirror=True)
+        assert got_uv.read_bytes() == b"FAKE-UV-0.14.0"
+        assert bootstrap.PYPI_UV_JSON_URL in case_urls
+
+    # `sync_environment(..., cn_mirror=True)` exports locked hashes, tries NJU -> npmmirror, and installs via Tsinghua.
+    sync_dir = tmp_path / "boot_sync_cn"
+    sync_dir.mkdir(parents=True)
+    (sync_dir / "pyproject.toml").write_text('[project]\nname = "jav-sub"\nversion = "1.1.16"\n', encoding="utf-8")
+    (sync_dir / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    seen_sync_calls: list[tuple[list[str], str]] = []
+    venv_attempts = [0]
+
+    class _RunRes:
+        def __init__(self, rc: int) -> None:
+            self.returncode = rc
+
+    def _fake_subproc_run(cmd: list[str], **kw: Any) -> _RunRes:
+        env = kw.get("env") or {}
+        seen_sync_calls.append((list(cmd), str(env.get("UV_PYTHON_INSTALL_MIRROR", ""))))
+        if len(cmd) >= 2 and cmd[1] == "export":
+            out_idx = cmd.index("-o") + 1
+            Path(cmd[out_idx]).write_text("idna==3.11 --hash=sha256:abc\n", encoding="utf-8")
+            return _RunRes(0)
+        if len(cmd) >= 2 and cmd[1] == "venv":
+            venv_attempts[0] += 1
+            if venv_attempts[0] == 1:
+                return _RunRes(1)  # Simulate NJU failure -> falls back to npmmirror
+            py = bootstrap.venv_python_exe(sync_dir)
+            py.parent.mkdir(parents=True, exist_ok=True)
+            py.write_bytes(b"py")
+            return _RunRes(0)
+        return _RunRes(0)
+
+    monkeypatch.setattr(bootstrap, "find_or_bootstrap_uv", lambda *_a, **_kw: Path("uv.exe"))
+    monkeypatch.setattr(bootstrap, "verify_venv_imports", lambda *_a, **_kw: (True, ""))
+    monkeypatch.setattr(bootstrap.subprocess, "run", _fake_subproc_run)
+    bootstrap.sync_environment(sync_dir, cn_mirror=True, yes=True)
+    assert seen_sync_calls[0][0][1:5] == ["export", "--frozen", "--no-dev", "--no-emit-project"]
+    assert seen_sync_calls[1][1] == bootstrap.CN_PYTHON_INSTALL_MIRRORS[0]
+    assert seen_sync_calls[2][1] == bootstrap.CN_PYTHON_INSTALL_MIRRORS[1]
+    pip_cmd = seen_sync_calls[3][0]
+    assert "--require-hashes" in pip_cmd
+    assert bootstrap.CN_PYPI_SIMPLE_URL in pip_cmd
+    assert "--no-cache" in pip_cmd
+
+    # 5. Offline hint appears on llama.cpp runtime download failure.
+    with pytest.raises(AppError) as rt_err:
+        with httpx.Client(transport=httpx.MockTransport(lambda _r: httpx.Response(503))) as client:
+            hub_mod._download_verified_zip(
+                client,
+                "https://mock.local/llama.zip",
+                tmp_path / "llama.zip",
+                "0" * 64,
+                label="CUDA 推理引擎",
+                offline_hint="可手动下载 llama-b12977.zip 解压至 models/runtime/llama-cpp/",
+            )
+    assert "models/runtime/llama-cpp/" in rt_err.value.user_message
+
+    # 6. Lock init failure inside `ensure_llama_runtime` must always reset `_RUNTIME_INSTALLING`.
+    import filelock
+
+    ws_lock_err = WorkspacePaths(tmp_path / "rt_lock_err_ws")
+    ws_lock_err.ensure_runtime_dirs()
+    snap_lock_err = SettingsManager(ws_lock_err).current()
+    monkeypatch.setattr(
+        hub_mod,
+        "select_runtime_spec",
+        lambda *_a, **_kw: (hub_mod.PINNED_VULKAN_RUNTIME, [object()]),
+    )
+    monkeypatch.setattr(
+        filelock,
+        "FileLock",
+        lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("simulated lock init denied")),
+    )
+    with pytest.raises(PermissionError, match="simulated lock init denied"):
+        hub_mod.ensure_llama_runtime(ws_lock_err, snap_lock_err)
+    assert hub_mod._RUNTIME_INSTALLING is False
+
+
+def test_direct_audio_input_extensions_probe_fallback_mux_guard_and_ffmpeg(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    import cli as cli_mod
+    import core.media as media_mod
+    from core.errors import AppError
+    from core.mux import validate_mux_inputs
+
+    expected_audio = {".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".wma"}
+    assert expected_audio <= media_mod.AUDIO_EXTENSIONS
+    assert media_mod.AUDIO_EXTENSIONS <= media_mod.MEDIA_EXTENSIONS
+    assert media_mod.VIDEO_EXTENSIONS <= media_mod.MEDIA_EXTENSIONS
+    assert media_mod.MEDIA_EXTENSIONS <= media_mod.INPUT_EXTENSIONS
+    assert media_mod.AUDIO_EXTENSIONS.isdisjoint(media_mod.VIDEO_EXTENSIONS)
+
+    # CLI folder expansion picks up all 7 audio formats alongside video while skipping `.srt`.
+    audio_dir = tmp_path / "audio_lib"
+    audio_dir.mkdir()
+    for ext in sorted(expected_audio):
+        (audio_dir / f"sample-a{ext}").write_bytes(b"audio")
+    (audio_dir / "sample-a.srt").write_text("1\n00:00:00,500 --> 00:00:01,500\nテスト\n", encoding="utf-8")
+    expanded = cli_mod._expand_run_inputs([str(audio_dir)], recursive=True)
+    assert {p.suffix.lower() for p in expanded} == expected_audio
+
+    # Same-directory same-stem audio is shadowed by video during folder auto-scan,
+    # while standalone audio survives and explicit file selection keeps user order.
+    mix_dir = tmp_path / "mix_same_stem"
+    mix_dir.mkdir()
+    mix_mp3 = mix_dir / "sample-a.mp3"
+    mix_mp4 = mix_dir / "sample-a.mp4"
+    mix_only_mp3 = mix_dir / "sample-b.mp3"
+    mix_mp3.write_bytes(b"a")
+    mix_mp4.write_bytes(b"v")
+    mix_only_mp3.write_bytes(b"b")
+    expanded_mix = cli_mod._expand_run_inputs([str(mix_dir)], recursive=True)
+    assert [p.name for p in expanded_mix] == ["sample-a.mp4", "sample-b.mp3"]
+    explicit_mix = cli_mod._expand_run_inputs([str(mix_mp3), str(mix_mp4)], recursive=False)
+    assert [p.name for p in explicit_mix] == ["sample-a.mp3", "sample-a.mp4"]
+
+    # Model updater displays unified `推荐版本` without doc-commit hash divergence when weights match bundled SHA-256.
+    import core.model_updater as mu_mod
+    from core.events import EventBus
+    from core.settings import SettingsManager
+
+    bundled = mu_mod.get_bundled_asr_spec()
+    doc_rev = "058cbde3a6b8bf8d1490d09fab1c21fb26559a58"
+    active_doc = mu_mod.AsrModelPairInfo(
+        repo=bundled.repo,
+        model_file=bundled.model_file,
+        mmproj_file=bundled.mmproj_file,
+        model_path=tmp_path / bundled.model_file,
+        mmproj_path=tmp_path / bundled.mmproj_file,
+        model_sha256=bundled.model_sha256,
+        mmproj_sha256=bundled.mmproj_sha256,
+        revision=doc_rev,
+        installed_via="hf_manual",
+    )
+    doc_target = mu_mod.AsrModelTargetSpec(
+        repo=bundled.repo,
+        revision=doc_rev,
+        model_file=bundled.model_file,
+        mmproj_file=bundled.mmproj_file,
+        model_sha256=bundled.model_sha256,
+        mmproj_sha256=bundled.mmproj_sha256,
+        model_bytes=bundled.model_bytes,
+        mmproj_bytes=bundled.mmproj_bytes,
+        source="hf_latest",
+    )
+    ws_mu = WorkspacePaths(tmp_path / "mu_summary_ws")
+    ws_mu.ensure_runtime_dirs()
+    mgr_mu = mu_mod.AsrModelUpdateManager(
+        ws_mu,
+        SettingsManager(ws_mu),
+        GpuCoordinator(),
+        EventBus(),
+    )
+    st_bundled = mgr_mu._evaluate_against_target(active_doc, doc_target, set(), explicit_remote=True)
+    assert st_bundled["state"] == "up_to_date"
+    assert st_bundled["active_matches_bundled"] is True
+    assert st_bundled["active_summary"] == "当前：推荐版本"
+    assert st_bundled["message"] == "当前已是推荐版本"
+    assert st_bundled["active_revision"] == doc_rev
+
+    # MKV mux validation rejects pure audio sources cleanly.
+    mp3_path = audio_dir / "sample-a.mp3"
+    with pytest.raises(AppError) as mux_err:
+        validate_mux_inputs(mp3_path, tmp_path / "out.mkv")
+    assert mux_err.value.code == "MUX_UNSUPPORTED_SOURCE"
+    assert "纯音频" in mux_err.value.user_message
+
+    # `probe_media_info` falls back to selected audio stream duration when container `format.duration` is N/A.
+    fake_probe = json.dumps(
+        {
+            "format": {"duration": "N/A", "format_name": "aac"},
+            "streams": [
+                {"index": 0, "codec_type": "audio", "codec_name": "aac", "channels": 2, "duration": "12.5"}
+            ],
+        }
+    )
+
+    class _FakeProc:
+        returncode = 0
+        stdout = fake_probe
+        stderr = ""
+
+    monkeypatch.setattr(media_mod, "find_media_tool", lambda *_a, **_kw: Path("ffprobe.exe"))
+    monkeypatch.setattr(media_mod, "run_cancellable_command", lambda *_a, **_kw: _FakeProc())
+    probed = media_mod.probe_media_info(audio_dir / "sample-a.aac")
+    assert probed.duration_s == pytest.approx(12.5)
+    assert probed.has_video_stream is False
+    assert media_mod.should_use_sequential_audio_read(probed) is False
+
+    # Restore real tools and smoke-verify FFmpeg probe + 16 kHz WAV extraction on all 7 audio formats when available.
+    monkeypatch.undo()
+    try:
+        ffmpeg_exe = str(media_mod.find_media_tool("ffmpeg"))
+    except AppError:
+        return
+    real_dir = tmp_path / "real_audio"
+    real_dir.mkdir()
+    codec_specs = [
+        ("sample-a.mp3", ["-c:a", "libmp3lame", "-b:a", "96k"]),
+        ("sample-a.wav", ["-c:a", "pcm_s16le"]),
+        ("sample-a.flac", ["-c:a", "flac"]),
+        ("sample-a.m4a", ["-c:a", "aac", "-b:a", "96k"]),
+        ("sample-a.aac", ["-c:a", "aac", "-b:a", "96k", "-f", "adts"]),
+        ("sample-a.ogg", ["-c:a", "libvorbis"]),
+        ("sample-a.wma", ["-c:a", "wmav2", "-b:a", "96k"]),
+    ]
+    for fname, args in codec_specs:
+        src_audio = real_dir / fname
+        enc = subprocess.run(
+            [
+                ffmpeg_exe,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1.2",
+                *args,
+                str(src_audio),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert enc.returncode == 0, f"failed encoding {fname}: {enc.stderr}"
+        info = media_mod.probe_media_info(src_audio)
+        assert info.duration_s > 0.5
+        assert info.has_video_stream is False
+        assert media_mod.should_use_sequential_audio_read(info) is False
+        out_wav = real_dir / f"{fname}.16k.wav"
+        media_mod.extract_audio_16k_wav(
+            src_audio,
+            out_wav,
+            sequential_video_read=False,
+            duration_s=info.duration_s,
+            audio_duration_s=info.selected_audio.duration_s if info.selected_audio else None,
+        )
+        assert media_mod.is_valid_16k_wav(out_wav)
+        assert media_mod.get_wav_duration(out_wav) == pytest.approx(1.2, abs=0.25)
+
+
+def test_network_media_path_matrix_and_runner_sequential_read_forwarding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #33: disable sequential video-track read on UNC/mapped network drives while keeping local HDD/extended paths."""
+    import numpy as np
+    from core import media as media_mod
+    from core.events import EventBus
+    from core.media import AudioStreamInfo, MediaProbeInfo
+    from core.paths import WorkspacePaths
+    from core.settings import SettingsManager
+    from core.store import JobStore, NewJobRequest
+    from pipeline import runner as runner_mod
+
+    mp4_info = MediaProbeInfo(
+        duration_s=120.0,
+        audio_streams=(AudioStreamInfo(stream_index=1, audio_ordinal=0, language="jpn", duration_s=120.0),),
+        selected_audio=AudioStreamInfo(stream_index=1, audio_ordinal=0, language="jpn", duration_s=120.0),
+        format_name="mov,mp4,m4a,3gp,3g2,mj2",
+        has_video_stream=True,
+    )
+    mkv_info = MediaProbeInfo(
+        duration_s=120.0,
+        audio_streams=mp4_info.audio_streams,
+        selected_audio=mp4_info.selected_audio,
+        format_name="matroska,webm",
+        has_video_stream=True,
+    )
+    audio_only_info = MediaProbeInfo(
+        duration_s=120.0,
+        audio_streams=mp4_info.audio_streams,
+        selected_audio=mp4_info.selected_audio,
+        format_name="mov,mp4,m4a,3gp,3g2,mj2",
+        has_video_stream=False,
+    )
+
+    drive_map = {"D:\\": 3, "Z:\\": 4}  # 3 = DRIVE_FIXED, 4 = DRIVE_REMOTE
+    monkeypatch.setattr(media_mod, "_get_windows_drive_type", lambda root: drive_map.get(root.upper(), 3))
+
+    assert media_mod.is_network_media_path(r"D:\media\sample-a.mp4") is False
+    assert media_mod.is_network_media_path(r"\\?\D:\media\sample-a.mp4") is False
+    assert media_mod.is_network_media_path(r"\\nas\share\sample-a.mp4") is True
+    assert media_mod.is_network_media_path(r"\\?\UNC\nas\share\sample-a.mp4") is True
+    assert media_mod.is_network_media_path(r"Z:\cloud\sample-a.mp4") is True
+    assert media_mod.is_network_media_path(r"\\?\Z:\cloud\sample-a.mp4") is True
+
+    assert media_mod.should_use_sequential_audio_read(mp4_info, r"D:\media\sample-a.mp4") is True
+    assert media_mod.should_use_sequential_audio_read(mp4_info, r"\\?\D:\media\sample-a.mp4") is True
+    assert media_mod.should_use_sequential_audio_read(mp4_info, r"\\nas\share\sample-a.mp4") is False
+    assert media_mod.should_use_sequential_audio_read(mp4_info, r"\\?\UNC\nas\share\sample-a.mp4") is False
+    assert media_mod.should_use_sequential_audio_read(mp4_info, r"Z:\cloud\sample-a.mp4") is False
+    assert media_mod.should_use_sequential_audio_read(mkv_info, r"D:\media\sample-a.mkv") is False
+    assert media_mod.should_use_sequential_audio_read(audio_only_info, r"D:\media\sample-a.m4a") is False
+
+    # Drive query failure (returns None) falls back to preserving existing local behavior.
+    monkeypatch.setattr(media_mod, "_get_windows_drive_type", lambda _root: None)
+    assert media_mod.is_network_media_path(r"Z:\cloud\sample-a.mp4") is False
+    assert media_mod.should_use_sequential_audio_read(mp4_info, r"Z:\cloud\sample-a.mp4") is True
+
+    # PipelineRunner forwards `video_path` into `should_use_sequential_audio_read` and logs network policy.
+    ws = WorkspacePaths(tmp_path / "ws_net_read")
+    ws.ensure_runtime_dirs()
+    settings = SettingsManager(ws)
+    bus = EventBus()
+    store = JobStore(ws.web_db_path, recover_interrupted=False)
+    vid = tmp_path / "sample-net.mp4"
+    vid.write_bytes(b"fake-net-mp4")
+
+    seen_seq_flags: list[bool] = []
+    monkeypatch.setattr(media_mod, "is_network_media_path", lambda p: Path(p).name == "sample-net.mp4")
+    monkeypatch.setattr(runner_mod, "probe_media_info", lambda *_a, **_kw: mp4_info)
+
+    def _fake_extract(_v: Path, out_wav: Path, **kw: Any) -> Path:
+        seen_seq_flags.append(bool(kw.get("sequential_video_read")))
+        out_wav.parent.mkdir(parents=True, exist_ok=True)
+        import wave
+
+        with wave.open(str(out_wav), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(np.zeros(16000 * 2, dtype="<i2").tobytes())
+        return out_wav
+
+    monkeypatch.setattr(runner_mod, "extract_audio_16k_wav", _fake_extract)
+    runner = runner_mod.PipelineRunner(ws, settings, store, event_bus=bus)
+    monkeypatch.setattr(
+        runner.asr_worker,
+        "transcribe_chunks",
+        lambda *_a, **_kw: [{"start": 0.2, "end": 1.2, "speaker": "S01", "text": "はい"}],
+    )
+    try:
+        jids, _, _ = store.submit_batch(
+            [NewJobRequest(video_path=vid, output_dir="", mode="ja_only", target_lang="简体中文", backend="llamacpp")]
+        )
+        res = runner.execute_job(jids[0])
+        assert res is not None and res.status == "done"
+        assert seen_seq_flags == [False]
+        run_log = ws.job_logs_dir / jids[0] / f"{vid.stem}.run.log"
+        assert "跳过顺序视频轨读取" in run_log.read_text(encoding="utf-8")
+    finally:
+        store.close()
+
+
+def test_audit_p0_p1_error_redaction_hf_endpoint_and_trial_load_subprocess(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import subprocess as sp_mod
+
+    import httpx
+
+    from core import hub as hub_mod
+    from core import model_updater as mu_mod
+    from core.errors import classify_job_error, is_fatal_cuda_error
+    from core.settings import SPEC_BY_KEY, SettingsManager, validate_hf_endpoint
+
+    # 1. `httpx.ProxyError` classifies as NETWORK_ERROR and redacts HTTP/SOCKS5 credentials;
+    #    AppError, ValueError, and PIPELINE_ERROR also redact credentials.
+    from core.errors import AppError
+
+    code_p, msg_p = classify_job_error(httpx.ProxyError("tunnel http://alice:supersecret@127.0.0.1:7890 failed"))
+    assert code_p == "NETWORK_ERROR" and "supersecret" not in msg_p
+    code_s, msg_s = classify_job_error(httpx.ProxyError("tunnel socks5://alice:sockspw@127.0.0.1:1080 failed"))
+    assert code_s == "NETWORK_ERROR" and "sockspw" not in msg_s
+    code_app, msg_app = classify_job_error(AppError("NET_ERR", "via socks5h://u:apppw@127.0.0.1:1080"))
+    assert code_app == "NET_ERR" and "apppw" not in msg_app
+    code_g, msg_g = classify_job_error(RuntimeError("failed via http://bob:mysecretpw@127.0.0.1:8080"))
+    assert code_g == "PIPELINE_ERROR" and "mysecretpw" not in msg_g
+    net_msg, net_raw = hub_mod.format_network_error(
+        AppError("NET_ERR", "connect socks5://u:secret99@127.0.0.1:1080"), action="下载"
+    )
+    assert "secret99" not in net_msg and "secret99" not in net_raw
+    val_msg, val_raw = hub_mod.format_network_error(
+        ValueError("bad proxy socks5h://u:valpw88@127.0.0.1:1080"), action="下载"
+    )
+    assert "valpw88" not in val_msg and "valpw88" not in val_raw
+
+    # 2. Underscore `OUT_OF_DEVICE_MEMORY` is caught by `is_fatal_cuda_error`.
+    assert is_fatal_cuda_error(RuntimeError("ggml_vulkan: VK_ERROR_OUT_OF_DEVICE_MEMORY"))
+
+    # 3. Retired `HF_HOME` is removed from SETTINGS_SPECS; `validate_hf_endpoint` validates URLs strictly.
+    assert "HF_HOME" not in SPEC_BY_KEY
+    assert validate_hf_endpoint("") == ""
+    assert validate_hf_endpoint("https://hf-mirror.com/") == "https://hf-mirror.com"
+    with pytest.raises(ValueError):
+        validate_hf_endpoint("ftp://bad.example")
+    with pytest.raises(ValueError):
+        validate_hf_endpoint("not-a-valid-url")
+
+    # 4. Real `python -m asr.worker --probe-devices` subprocess imports cleanly and emits structured JSON prefix.
+    import os
+    import sys
+
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    probe_env = dict(os.environ)
+    probe_env["PYTHONPATH"] = src_dir + os.pathsep + probe_env.get("PYTHONPATH", "")
+    probe_env["PYTHONIOENCODING"] = "utf-8"
+    empty_rt = tmp_path / "empty_rt"
+    empty_rt.mkdir()
+    real_probe = sp_mod.run(
+        [sys.executable, "-m", "asr.worker", "--probe-devices", str(empty_rt)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30.0,
+        env=probe_env,
+    )
+    assert "ImportError" not in real_probe.stderr
+    prefix_lines = [ln for ln in real_probe.stdout.splitlines() if ln.startswith(hub_mod.GGML_PROBE_JSON_PREFIX)]
+    assert len(prefix_lines) == 1
+    parsed_probe = json.loads(prefix_lines[0][len(hub_mod.GGML_PROBE_JSON_PREFIX):])
+    assert parsed_probe["ok"] is False and "error" in parsed_probe
+
+    # 5. `trial_load_asr_model_subprocess` forwards `--gpu-index`, `--backend`, and `CUDA_DEVICE_ORDER`.
+    from asr.worker import _parse_trial_load_flags
+    from core.gpu import GpuDeviceInfo
+
+    assert _parse_trial_load_flags(["--gpu-index", "1", "--backend", "cuda", "--allow-non-amd-vulkan"]) == (
+        1,
+        "cuda",
+        True,
+    )
+    seen_calls: list[tuple[list[str], dict[str, str]]] = []
+
+    def _fake_run(cmd: list[str], **kw: Any) -> sp_mod.CompletedProcess[str]:
+        seen_calls.append((list(cmd), dict(kw.get("env") or {})))
+        return sp_mod.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+    monkeypatch.setattr(mu_mod.subprocess, "run", _fake_run)
+    mu_mod.trial_load_asr_model_subprocess(
+        tmp_path / "rt",
+        tmp_path / "m.gguf",
+        tmp_path / "p.gguf",
+        gpu_index=1,
+        backend="cuda",
+        allow_non_amd_vulkan=False,
+    )
+    assert seen_calls
+    cmd0, env0 = seen_calls[0]
+    assert "--trial-load" in cmd0
+    assert cmd0[cmd0.index("--gpu-index") + 1] == "1"
+    assert cmd0[cmd0.index("--backend") + 1] == "cuda"
+    assert env0.get("CUDA_DEVICE_ORDER") == "PCI_BUS_ID"
+
+    # `_resolve_trial_load_target` passes real multi-GPU index & backend matching formal ASR selection.
+    ws_trial = WorkspacePaths(tmp_path / "trial_target_ws")
+    ws_trial.ensure_runtime_dirs()
+    snap_trial = SettingsManager(ws_trial).current()
+    rtx_idx1 = GpuDeviceInfo(index=1, name="RTX 4060 Ti", total_mb=8188, free_mb=7200, used_mb=988, compute_cap="8.9")
+    monkeypatch.setattr(
+        mu_mod,
+        "select_runtime_spec",
+        lambda *_a, **_kw: (hub_mod.PINNED_CUDA13_RUNTIME, [rtx_idx1]),
+    )
+    assert mu_mod._resolve_trial_load_target(ws_trial, snap_trial) == (1, "cuda", False)
+
+    monkeypatch.setattr(
+        mu_mod.subprocess,
+        "run",
+        lambda cmd, **_kw: sp_mod.CompletedProcess(cmd, 1, stdout="", stderr="bad gguf\n"),
+    )
+    with pytest.raises(FatalCudaError, match="bad gguf"):
+        mu_mod.trial_load_asr_model_subprocess(tmp_path / "rt", tmp_path / "m.gguf", tmp_path / "p.gguf")
+
+    # 6. `WorkspaceInstanceLock._sweep_disposable_tmp()` skips `tmp/mux/` while cross-process `mux.lock` is held.
+    from core.mux import acquire_mux_slot
+    from core.paths import WorkspaceInstanceLock
+
+    ws_mux = WorkspacePaths(tmp_path / "mux_sweep_ws")
+    ws_mux.ensure_runtime_dirs()
+    active_mux_stage = ws_mux.mux_tmp_dir / "active-stage"
+    active_mux_stage.mkdir(parents=True, exist_ok=True)
+    stage_srt = active_mux_stage / "track.srt"
+    stage_srt.write_text("1\n00:00:00,500 --> 00:00:01,500\nhi\n", encoding="utf-8")
+
+    inst_lock = WorkspaceInstanceLock(ws_mux)
+    with acquire_mux_slot(ws_mux, timeout_s=0.2):
+        inst_lock._sweep_disposable_tmp(preserve_job_ids=set())
+        assert stage_srt.is_file(), "Active mux staging dir must not be deleted while mux.lock is held"
+    inst_lock._sweep_disposable_tmp(preserve_job_ids=set())
+    assert not ws_mux.mux_tmp_dir.exists()

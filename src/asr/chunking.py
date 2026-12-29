@@ -11,7 +11,8 @@ from typing import Any
 
 import numpy as np
 
-from core.errors import JobCancelledError
+from core.errors import AppError, JobCancelledError
+from core.media import open_pcm16_audio
 
 
 @dataclass(frozen=True)
@@ -48,7 +49,7 @@ def compute_wav_rms_envelope(
     frame_ms: float = 20.0,
 ) -> tuple[np.ndarray, float, float]:
     """Stream 16-bit PCM in 60s blocks and return `(rms_per_frame, frame_s, duration_s)`."""
-    with wave.open(str(wav_path), "rb") as wf:
+    with open_pcm16_audio(wav_path) as wf:
         rate = wf.getframerate()
         n_channels = wf.getnchannels()
         sampwidth = wf.getsampwidth()
@@ -66,8 +67,12 @@ def compute_wav_rms_envelope(
         while remaining > 0:
             to_read = min(remaining, block_frames)
             raw = wf.readframes(to_read)
-            if not raw:
-                break
+            expected = to_read * n_channels * sampwidth
+            if len(raw) != expected:
+                raise AppError(
+                    "AUDIO_CORRUPT",
+                    f"音频数据不完整，预期读取 {expected} 字节，实际读取 {len(raw)} 字节。",
+                )
             samples = np.frombuffer(raw, dtype=np.int16)
             if n_channels > 1:
                 samples = samples.reshape(-1, n_channels)[:, 0]
@@ -279,7 +284,7 @@ def plan_wav_chunk_specs(
     """Build frame-ranged `AudioChunkSpec` entries directly on `wav_path` with zero chunk disk writes."""
     specs: list[AudioChunkSpec] = []
     source_path = Path(wav_path)
-    with wave.open(str(source_path), "rb") as src:
+    with open_pcm16_audio(source_path) as src:
         rate = src.getframerate()
         channels = src.getnchannels()
         sampwidth = src.getsampwidth()
@@ -353,7 +358,7 @@ def plan_seam_window_spec(
         and left.wav_path.is_file()
     ):
         try:
-            with wave.open(str(left.wav_path), "rb") as wf:
+            with open_pcm16_audio(left.wav_path) as wf:
                 rate = wf.getframerate()
                 channels = wf.getnchannels()
                 sampwidth = wf.getsampwidth()
@@ -427,7 +432,7 @@ def slice_seam_window_wav(
     if not left_wav.is_file() or not right_wav.is_file():
         return None
     try:
-        with wave.open(str(left_wav), "rb") as lw, wave.open(str(right_wav), "rb") as rw:
+        with open_pcm16_audio(left_wav) as lw, open_pcm16_audio(right_wav) as rw:
             rate = lw.getframerate()
             channels = lw.getnchannels()
             sampwidth = lw.getsampwidth()

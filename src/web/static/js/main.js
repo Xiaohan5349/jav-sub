@@ -20,28 +20,49 @@ import {
 } from './settings.js';
 import { initCompareDialog } from './compare.js';
 
+const MAX_PENDING_VIDEO_PATHS = 2000;
+const PREVIEW_LIST_LIMIT = 200;
+
 const jobsState = createJobsState();
 let pendingVideoPaths = [];
+let pendingListExpanded = false;
+let submittingJobs = false;
 let latestUpdateStatus = null;
 let latestModelUpdateStatus = null;
 let appVersionText = '--';
 let jobViewHandlers = {};
 let settingsCtrl = null;
 
+const AUDIO_EXTENSIONS = ['.mp3', '.wav', '.flac', '.m4a', '.aac', '.ogg', '.wma'];
+
+function isAudioPath(p) {
+  const low = String(p || '').trim().toLowerCase();
+  return AUDIO_EXTENSIONS.some((ext) => low.endsWith(ext));
+}
+
 function renderPendingQueue() {
   const countEl = byId('pending-files-count');
   const listEl = byId('pending-files-list');
   const btnSubmit = byId('btn-submit');
 
-  btnSubmit.disabled = pendingVideoPaths.length === 0;
-  btnSubmit.textContent = pendingVideoPaths.length > 0 ? `开始任务 (${pendingVideoPaths.length})` : '开始任务';
+  btnSubmit.disabled = submittingJobs || pendingVideoPaths.length === 0;
+  btnSubmit.textContent = submittingJobs
+    ? '正在提交...'
+    : (pendingVideoPaths.length > 0 ? `开始任务 (${pendingVideoPaths.length})` : '开始任务');
 
   settingsCtrl.setSources(pendingVideoPaths);
 
   countEl.textContent = pendingVideoPaths.length ? `待提交 · ${pendingVideoPaths.length}` : '添加文件';
   byId('btn-clear-pending').hidden = !pendingVideoPaths.length;
   listEl.textContent = '';
-  pendingVideoPaths.forEach((p, idx) => {
+
+  if (pendingVideoPaths.length <= PREVIEW_LIST_LIMIT) pendingListExpanded = false;
+  const visibleCount = pendingListExpanded
+    ? pendingVideoPaths.length
+    : Math.min(pendingVideoPaths.length, PREVIEW_LIST_LIMIT);
+  const frag = document.createDocumentFragment();
+  for (let idx = 0; idx < visibleCount; idx += 1) {
+    const p = pendingVideoPaths[idx];
     const li = document.createElement('li');
     li.className = 'pending-item';
     li.title = p;
@@ -72,35 +93,67 @@ function renderPendingQueue() {
     rmBtn.title = `移除 ${name}`;
     rmBtn.setAttribute('aria-label', `移除 ${name}`);
     rmBtn.textContent = '×';
+    rmBtn.disabled = submittingJobs;
     rmBtn.addEventListener('click', () => {
+      if (submittingJobs) return;
       pendingVideoPaths.splice(idx, 1);
       renderPendingQueue();
     });
 
     li.append(textWrap, rmBtn);
-    listEl.appendChild(li);
-  });
+    frag.appendChild(li);
+  }
+  if (pendingVideoPaths.length > visibleCount) {
+    const moreLi = document.createElement('li');
+    moreLi.className = 'list-expand-row';
+    const moreBtn = document.createElement('button');
+    moreBtn.type = 'button';
+    moreBtn.className = 'list-expand-btn';
+    moreBtn.textContent = `展开其余 ${pendingVideoPaths.length - visibleCount} 项（提交时包含全部 ${pendingVideoPaths.length} 项）`;
+    moreBtn.addEventListener('click', () => {
+      pendingListExpanded = true;
+      renderPendingQueue();
+    });
+    moreLi.appendChild(moreBtn);
+    frag.appendChild(moreLi);
+  }
+  listEl.appendChild(frag);
 }
 
-function addVideoPaths(paths) {
+function addVideoPaths(paths, { truncated = false, limit = MAX_PENDING_VIDEO_PATHS } = {}) {
+  if (submittingJobs) {
+    showToast('正在提交任务，请稍候再添加文件', 'info');
+    return;
+  }
   if (!Array.isArray(paths) || !paths.length) return;
+  const effLimit = Math.max(1, Number(limit || MAX_PENDING_VIDEO_PATHS));
   const existing = new Set(pendingVideoPaths.map((p) => p.toLowerCase()));
   let added = 0;
-  let addedTexts = 0;
+  let addedNonVideo = 0;
+  let hitCap = Boolean(truncated);
   for (const raw of paths) {
     const cleaned = String(raw || '').trim();
     if (!cleaned) continue;
     const key = cleaned.toLowerCase();
-    if (!existing.has(key)) {
-      existing.add(key);
-      pendingVideoPaths.push(cleaned);
-      added += 1;
-      if (isTextSource(cleaned)) addedTexts += 1;
+    if (existing.has(key)) continue;
+    if (pendingVideoPaths.length >= effLimit) {
+      hitCap = true;
+      break;
     }
+    existing.add(key);
+    pendingVideoPaths.push(cleaned);
+    added += 1;
+    if (isTextSource(cleaned) || isAudioPath(cleaned)) addedNonVideo += 1;
   }
   renderPendingQueue();
-  if (added > 0) {
-    showToast(addedTexts > 0 ? `已添加 ${added} 个文件` : `已添加 ${added} 个视频文件`, 'ok');
+  if (hitCap) {
+    showToast(
+      `桌面端单次最多添加 ${effLimit} 个文件（已保留前 ${pendingVideoPaths.length} 个）；更大媒体库建议使用命令行 --recursive --on-exists skip`,
+      'warn',
+      6500
+    );
+  } else if (added > 0) {
+    showToast(addedNonVideo > 0 ? `已添加 ${added} 个文件` : `已添加 ${added} 个视频文件`, 'ok');
   }
 }
 
@@ -120,6 +173,18 @@ async function fetchFullJobsSnapshot() {
   } catch {
     // Will retry on next SSE or background poll
   }
+}
+
+function bindModalDismiss(modal, closeFn, closeButtons = []) {
+  for (const btn of closeButtons) {
+    if (btn) btn.addEventListener('click', closeFn);
+  }
+  modal.addEventListener('click', (ev) => {
+    if (ev.target === modal) closeFn();
+  });
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && !modal.hidden) closeFn();
+  });
 }
 
 function initConflictModal() {
@@ -168,14 +233,7 @@ function initConflictModal() {
   [optSkip, optRename, optOverwrite].forEach((el) => {
     el.addEventListener('change', syncConfirmButton);
   });
-  btnClose.addEventListener('click', () => finish(null));
-  btnCancel.addEventListener('click', () => finish(null));
-  modal.addEventListener('click', (ev) => {
-    if (ev.target === modal) finish(null);
-  });
-  document.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Escape' && !modal.hidden) finish(null);
-  });
+  bindModalDismiss(modal, () => finish(null), [btnClose, btnCancel]);
   btnConfirm.addEventListener('click', () => {
     if (btnConfirm.disabled) return;
     finish(selectedStrategy());
@@ -194,13 +252,33 @@ function initConflictModal() {
         : `已选择 ${total} 个文件，其中 ${existingCount} 个目标位置已存在同名文件，${newCount} 个待处理。`;
       detailsEl.open = false;
       detailsSummaryEl.textContent = `查看存在冲突的 ${existingCount} 个文件`;
-      filesListEl.textContent = '';
-      for (const item of preflight.existing || []) {
-        const li = document.createElement('li');
-        li.textContent = `${item.input_name} -> ${item.output_name}`;
-        li.title = item.output_path || '';
-        filesListEl.appendChild(li);
-      }
+      const existingItems = preflight.existing || [];
+      const renderConflictItems = (expanded) => {
+        filesListEl.textContent = '';
+        if (pendingVideoPaths.length <= PREVIEW_LIST_LIMIT) pendingListExpanded = false;
+  const visibleCount = expanded ? existingItems.length : Math.min(existingItems.length, PREVIEW_LIST_LIMIT);
+        const frag = document.createDocumentFragment();
+        for (let i = 0; i < visibleCount; i += 1) {
+          const item = existingItems[i];
+          const li = document.createElement('li');
+          li.textContent = `${item.input_name} -> ${item.output_name}`;
+          li.title = item.output_path || '';
+          frag.appendChild(li);
+        }
+        if (existingItems.length > visibleCount) {
+          const moreLi = document.createElement('li');
+          moreLi.className = 'list-expand-row';
+          const moreBtn = document.createElement('button');
+          moreBtn.type = 'button';
+          moreBtn.className = 'list-expand-btn';
+          moreBtn.textContent = `展开其余 ${existingItems.length - visibleCount} 个冲突文件`;
+          moreBtn.addEventListener('click', () => renderConflictItems(true));
+          moreLi.appendChild(moreBtn);
+          frag.appendChild(moreLi);
+        }
+        filesListEl.appendChild(frag);
+      };
+      renderConflictItems(false);
       optSkip.checked = true;
       optRename.checked = false;
       optOverwrite.checked = false;
@@ -213,7 +291,7 @@ function initConflictModal() {
   };
 }
 
-function initReexportModal() {
+function initReexportModal(onRecovered = null) {
   const modal = byId('reexport-modal');
   const btnClose = byId('btn-reexport-close');
   const btnCancel = byId('btn-reexport-cancel');
@@ -265,14 +343,7 @@ function initReexportModal() {
     }
   });
 
-  btnClose.addEventListener('click', close);
-  btnCancel.addEventListener('click', close);
-  modal.addEventListener('click', (ev) => {
-    if (ev.target === modal) close();
-  });
-  document.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Escape' && !modal.hidden) close();
-  });
+  bindModalDismiss(modal, close, [btnClose, btnCancel]);
 
   btnConfirm.addEventListener('click', async () => {
     if (!activeJob || busy) return;
@@ -292,6 +363,9 @@ function initReexportModal() {
       showToast(`已另存 -> ${data.output_name || data.output_path}`, 'ok');
       busy = false;
       close();
+      if (data && data.recovered && typeof onRecovered === 'function') {
+        onRecovered();
+      }
     } catch (err) {
       showToast(err.message, 'error');
     } finally {
@@ -305,7 +379,8 @@ function initReexportModal() {
     open(job) {
       activeJob = job;
       titleEl.textContent = job.video_name || job.id;
-      const hasTr = Boolean(job.archive_has_translation);
+      const hasTr = job.status === 'export_failed' ? job.mode !== 'ja_only' : Boolean(job.archive_has_translation);
+      segEl.querySelector('[data-mode="zh"]').textContent = job.target_lang || '简体中文';
       for (const mode of ['zh', 'bilingual']) segEl.querySelector(`[data-mode="${mode}"]`).disabled = !hasTr;
       const { ext, noun } = exportFormat(job);
       formatEl.textContent = `沿用任务的格式：${ext.toUpperCase()} ${noun}${hasTr ? `，译文为${job.target_lang || '简体中文'}` : ''}。`;
@@ -424,7 +499,7 @@ function initMuxModal() {
     }
   });
 
-  btnClose.addEventListener('click', closeModal);
+  bindModalDismiss(modal, closeModal, [btnClose]);
   btnCancel.addEventListener('click', async () => {
     if (isActiveJobRunning(lastState)) {
       btnCancel.disabled = true;
@@ -444,12 +519,6 @@ function initMuxModal() {
       return;
     }
     closeModal();
-  });
-  modal.addEventListener('click', (ev) => {
-    if (ev.target === modal) closeModal();
-  });
-  document.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Escape' && !modal.hidden) closeModal();
   });
 
   btnConfirm.addEventListener('click', async () => {
@@ -543,14 +612,20 @@ function initFilePickerAndSubmit(conflictModal) {
 
   const setPicking = (busy) => {
     picking = busy;
-    dropZone.classList.toggle('picking', busy);
-    dropZone.setAttribute('aria-busy', busy ? 'true' : 'false');
-    btnFolder.disabled = busy;
-    if (btnBrowseOutDir) btnBrowseOutDir.disabled = busy;
+    const locked = busy || submittingJobs;
+    dropZone.classList.toggle('picking', locked);
+    dropZone.setAttribute('aria-busy', locked ? 'true' : 'false');
+    btnFolder.disabled = locked;
+    if (btnClearPending) btnClearPending.disabled = submittingJobs;
+    if (btnBrowseOutDir) btnBrowseOutDir.disabled = locked;
   };
 
   window.__javSubHandleNativeDrop = async (rawPaths) => {
     dropZone.classList.remove('dragover');
+    if (submittingJobs) {
+      showToast('正在提交任务，请稍候再拖入文件', 'info');
+      return;
+    }
     if (!Array.isArray(rawPaths) || !rawPaths.length) return;
     try {
       const { data } = await requestJson('/api/resolve-dropped', {
@@ -558,9 +633,12 @@ function initFilePickerAndSubmit(conflictModal) {
         body: { paths: rawPaths },
       });
       if (!(data.paths || []).length) {
-        showToast('拖入的内容中没有支持的视频、字幕或文档', 'info');
+        showToast('拖入的内容中没有支持的视频、音频、字幕或文档', 'info');
       } else {
-        addVideoPaths(data.paths);
+        addVideoPaths(data.paths, {
+          truncated: Boolean(data.truncated),
+          limit: Number(data.limit || MAX_PENDING_VIDEO_PATHS),
+        });
       }
     } catch (err) {
       showToast(err.message, 'error');
@@ -568,15 +646,25 @@ function initFilePickerAndSubmit(conflictModal) {
   };
 
   dropZone.addEventListener('click', async () => {
-    if (picking) return;
+    if (picking || submittingJobs) return;
     setPicking(true);
     try {
       const { data } = await requestJson('/api/pick-files', { method: 'POST' });
-      addVideoPaths(data.paths || []);
+      addVideoPaths(data.paths || [], {
+        truncated: Boolean(data.truncated),
+        limit: Number(data.limit || MAX_PENDING_VIDEO_PATHS),
+      });
     } catch (err) {
       showToast(err.message, 'error');
     } finally {
       setPicking(false);
+    }
+  });
+
+  dropZone.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' || ev.key === ' ') {
+      ev.preventDefault();
+      dropZone.click();
     }
   });
 
@@ -590,6 +678,10 @@ function initFilePickerAndSubmit(conflictModal) {
   dropZone.addEventListener('drop', (ev) => {
     ev.preventDefault();
     dropZone.classList.remove('dragover');
+    if (submittingJobs) {
+      showToast('正在提交任务，请稍候再拖入文件', 'info');
+      return;
+    }
     if (window.pywebview) {
       // Desktop WebView2 handles file/folder paths via pywebview DOM drop hook.
       return;
@@ -605,7 +697,7 @@ function initFilePickerAndSubmit(conflictModal) {
 
   if (btnBrowseOutDir) {
     btnBrowseOutDir.addEventListener('click', async () => {
-      if (picking) return;
+      if (picking || submittingJobs) return;
       setPicking(true);
       try {
         const { data } = await requestJson('/api/pick-output-dir', { method: 'POST' });
@@ -622,14 +714,17 @@ function initFilePickerAndSubmit(conflictModal) {
   }
 
   btnFolder.addEventListener('click', async () => {
-    if (picking) return;
+    if (picking || submittingJobs) return;
     setPicking(true);
     try {
       const { data } = await requestJson('/api/pick-folder', { method: 'POST' });
       if (!(data.paths || []).length) {
-        showToast('未在所选文件夹中找到支持的视频、字幕或文档', 'info');
+        showToast('未在所选文件夹中找到支持的视频、音频、字幕或文档', 'info');
       } else {
-        addVideoPaths(data.paths);
+        addVideoPaths(data.paths, {
+          truncated: Boolean(data.truncated),
+          limit: Number(data.limit || MAX_PENDING_VIDEO_PATHS),
+        });
       }
     } catch (err) {
       showToast(err.message, 'error');
@@ -639,13 +734,22 @@ function initFilePickerAndSubmit(conflictModal) {
   });
 
   btnClearPending.addEventListener('click', () => {
+    if (submittingJobs) return;
     pendingVideoPaths = [];
     renderPendingQueue();
   });
 
   btnSubmit.addEventListener('click', async () => {
-    if (!pendingVideoPaths.length) return;
-    btnSubmit.disabled = true;
+    if (submittingJobs || !pendingVideoPaths.length) return;
+    const batchPaths = pendingVideoPaths.slice();
+    const mode = byId('r-mode').value;
+    if (mode === 'ja_only' && batchPaths.some(isTextSource)) {
+      showToast('导入字幕或文档仅支持翻译导出，请先切换为译文或双语模式', 'warn', 4500);
+      return;
+    }
+    submittingJobs = true;
+    setPicking(picking);
+    renderPendingQueue();
     try {
       const output = settingsCtrl.readOutput();
       await settingsCtrl.flushIfDirty();
@@ -653,14 +757,13 @@ function initFilePickerAndSubmit(conflictModal) {
       const { data: preflight } = await requestJson('/api/jobs/preflight', {
         method: 'POST',
         body: {
-          video_paths: pendingVideoPaths,
+          video_paths: batchPaths,
           ...output,
         },
       });
       if (preflight && Number(preflight.existing_count || 0) > 0) {
         const chosen = await conflictModal.ask(preflight);
         if (!chosen) {
-          renderPendingQueue();
           return;
         }
         onExists = chosen;
@@ -668,14 +771,13 @@ function initFilePickerAndSubmit(conflictModal) {
       const { data: created } = await requestJson('/api/jobs', {
         method: 'POST',
         body: {
-          video_paths: pendingVideoPaths,
+          video_paths: batchPaths,
           ...output,
           max_workers: settingsCtrl.getMaxWorkers(),
           on_exists: onExists,
         },
       });
       pendingVideoPaths = [];
-      renderPendingQueue();
       const skippedCount = Number(created?.skipped_count || 0);
       const createdCount = Array.isArray(created?.ids) ? created.ids.length : 0;
       if (skippedCount > 0) {
@@ -683,8 +785,11 @@ function initFilePickerAndSubmit(conflictModal) {
       }
       await fetchFullJobsSnapshot();
     } catch (err) {
-      renderPendingQueue();
       showToast(err.message, 'error');
+    } finally {
+      submittingJobs = false;
+      setPicking(picking);
+      renderPendingQueue();
     }
   });
 
@@ -863,20 +968,30 @@ function initUpdateModal() {
   const btnSidebarModelDismiss = byId('btn-sidebar-model-dismiss');
 
   async function triggerModelUpdateStart() {
+    btnModelStart.disabled = true;
+    btnSidebarModelUpdate.disabled = true;
     try {
       const { data } = await requestJson('/api/model-update/start', { method: 'POST' });
       renderModelUpdateStatus(data);
     } catch (err) {
       showToast(err.message, 'error');
+    } finally {
+      btnModelStart.disabled = false;
+      btnSidebarModelUpdate.disabled = false;
     }
   }
 
   async function triggerModelUpdateCancel() {
+    btnModelCancel.disabled = true;
+    btnSidebarModelCancel.disabled = true;
     try {
       const { data } = await requestJson('/api/model-update/cancel', { method: 'POST' });
       renderModelUpdateStatus(data);
     } catch (err) {
       showToast(err.message, 'error');
+    } finally {
+      btnModelCancel.disabled = false;
+      btnSidebarModelCancel.disabled = false;
     }
   }
 
@@ -898,22 +1013,17 @@ function initUpdateModal() {
   trigger.addEventListener('click', open);
   byId('btn-settings-models').addEventListener('click', open);
 
-  btnClose.addEventListener('click', () => {
-    modal.hidden = true;
-  });
-  modal.addEventListener('click', (ev) => {
-    if (ev.target === modal) modal.hidden = true;
-  });
-  document.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Escape') modal.hidden = true;
-  });
+  bindModalDismiss(modal, () => { modal.hidden = true; }, [btnClose]);
 
   btnCheck.addEventListener('click', async () => {
+    btnCheck.disabled = true;
     try {
       const { data } = await requestJson('/api/update/check', { method: 'POST' });
       renderUpdateStatus(data);
     } catch (err) {
       showToast(err.message, 'error');
+    } finally {
+      btnCheck.disabled = false;
     }
   });
 
@@ -924,25 +1034,32 @@ function initUpdateModal() {
   });
 
   btnStart.addEventListener('click', async () => {
+    btnStart.disabled = true;
     try {
       const { data } = await requestJson('/api/update/start', { method: 'POST' });
       renderUpdateStatus(data);
       appendLogLine('已开始下载新版本安装包...', 'info');
     } catch (err) {
       showToast(err.message, 'error');
+    } finally {
+      btnStart.disabled = false;
     }
   });
 
   btnCancel.addEventListener('click', async () => {
+    btnCancel.disabled = true;
     try {
       const { data } = await requestJson('/api/update/cancel', { method: 'POST' });
       renderUpdateStatus(data);
     } catch (err) {
       showToast(err.message, 'error');
+    } finally {
+      btnCancel.disabled = false;
     }
   });
 
   autoCheck.addEventListener('change', async () => {
+    autoCheck.disabled = true;
     try {
       const { data } = await requestJson('/api/update/auto-check', {
         method: 'POST',
@@ -952,15 +1069,20 @@ function initUpdateModal() {
     } catch (err) {
       autoCheck.checked = !autoCheck.checked;
       showToast(err.message, 'error');
+    } finally {
+      autoCheck.disabled = false;
     }
   });
 
   btnModelCheck.addEventListener('click', async () => {
+    btnModelCheck.disabled = true;
     try {
       const { data } = await requestJson('/api/model-update/check', { method: 'POST' });
       renderModelUpdateStatus(data);
     } catch (err) {
       showToast(err.message, 'error');
+    } finally {
+      btnModelCheck.disabled = false;
     }
   });
 
@@ -969,11 +1091,14 @@ function initUpdateModal() {
   btnSidebarModelUpdate.addEventListener('click', triggerModelUpdateStart);
   btnSidebarModelCancel.addEventListener('click', triggerModelUpdateCancel);
   btnSidebarModelDismiss.addEventListener('click', async () => {
+    btnSidebarModelDismiss.disabled = true;
     try {
       const { data } = await requestJson('/api/model-update/dismiss', { method: 'POST' });
       renderModelUpdateStatus(data);
     } catch (err) {
       showToast(err.message, 'error');
+    } finally {
+      btnSidebarModelDismiss.disabled = false;
     }
   });
 }
@@ -1345,15 +1470,7 @@ function createStorageController() {
     modal.hidden = true;
   }
 
-  btnClose.addEventListener('click', tryCloseModal);
-  modal.addEventListener('click', (ev) => {
-    if (ev.target === modal) tryCloseModal();
-  });
-  document.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Escape' && !modal.hidden) {
-      tryCloseModal();
-    }
-  });
+  bindModalDismiss(modal, tryCloseModal, [btnClose]);
 
   btnRefresh.addEventListener('click', () => {
     if (cleaning || loading) return;
@@ -1416,7 +1533,9 @@ async function bootstrapApp() {
   initUpdateModal();
   const storageCtrl = createStorageController();
   const conflictModal = initConflictModal();
-  const reexportModal = initReexportModal();
+  const reexportModal = initReexportModal(() => {
+    fetchFullJobsSnapshot().catch(() => {});
+  });
   const muxModal = initMuxModal();
   const compareDialog = initCompareDialog();
 

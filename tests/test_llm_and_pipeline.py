@@ -1,8 +1,9 @@
-"""Unit tests for LLM prompt/repair, GGUF VRAM sizing, PipelineRunner, and headless CLI."""
+"""Unit tests for LLM prompt/repair, GGUF VRAM sizing, and PipelineRunner."""
 
 from __future__ import annotations
 
 import json
+import re
 import wave
 from pathlib import Path
 from typing import Any
@@ -19,9 +20,9 @@ from llm.cache import build_film_cache_key
 from llm.prompt import (
     LOCAL_BATCH_DELIMITER,
     NO_KANA_PLAIN_GBNF,
+    FormatRetryError,
     SourceContext,
     build_batch_messages,
-    build_bounded_schema,
     build_local_delimiter_messages,
     build_local_single_messages,
     check_cue_issues,
@@ -49,19 +50,49 @@ def test_prompt_v41_focus_schema_and_response_parser() -> None:
     assert "semantic_units" in msgs[1]["content"]
     assert '"role":"context_only"' in msgs[1]["content"]
 
-    schema = build_bounded_schema([1, 2])
-    items_schema = schema["properties"]["translations"]
-    assert items_schema["items"]["properties"]["id"]["enum"] == [1, 2]
-    assert "minItems" not in items_schema and "maxItems" not in items_schema
-    assert "maxLength" not in items_schema["items"]["properties"]["text"]
-    assert "pattern" not in items_schema["items"]["properties"]["text"]
-
     parsed = parse_translation_json(
         '<think>reasoning...</think>{"translations":[{"id":1,"text":"“男：今天放晴真好呢”"},{"id":2,"text":"肉棒好舒服"}]}',
         [1, 2],
     )
     assert parsed[1] == "今天放晴真好呢"
     assert parsed[2] == "肉棒好舒服"
+
+    # Without response_format, models may wrap JSON in prose or fenced blocks.
+    parsed_prose_fence = parse_translation_json(
+        '以下是翻译结果：\n```json\n{"translations":[{"id":1,"text":"今天放晴了"}]}\n```\n已完成。',
+        [1],
+    )
+    assert parsed_prose_fence == {1: "今天放晴了"}
+
+    parsed_prose_inline = parse_translation_json(
+        '说明 {保留原意}：{"translations":[{"id":1,"text":"今天放晴了"},{"id":2,"text":"好舒服"}]}（共2条）',
+        [1, 2],
+    )
+    assert parsed_prose_inline == {1: "今天放晴了", 2: "好舒服"}
+
+    with pytest.raises(FormatRetryError):
+        parse_translation_json('{"translations":[{"id":99,"text":"越界"}]}', [1, 2])
+    with pytest.raises(FormatRetryError):
+        parse_translation_json('{"translations":[{"id":1,"text":"a"},{"id":1,"text":"b"}]}', [1, 2])
+    with pytest.raises(FormatRetryError):
+        parse_translation_json("not valid json at all", [1])
+    # Multiple candidate JSON objects (e.g. example + real output) must trigger retry, not silently pick first.
+    with pytest.raises(FormatRetryError, match="多个 JSON 译文候选"):
+        parse_translation_json(
+            '格式示例：{"translations":[{"id":1,"text":"示例"}]}\n\n'
+            '```json\n{"translations":[{"id":1,"text":"真实译文"}]}\n```',
+            [1],
+        )
+    # Non-string text values or non-object entries must be rejected instead of coerced via str().
+    for bad_payload in (
+        '{"translations":[{"id":1,"text":false}]}',
+        '{"translations":[{"id":1,"text":123}]}',
+        '{"translations":[{"id":1,"text":["a"]}]}',
+        '{"translations":[{"id":1,"text":{"a":1}}]}',
+        '{"translations":["oops"]}',
+    ):
+        with pytest.raises(FormatRetryError):
+            parse_translation_json(bad_payload, [1])
 
     glossary = parse_glossary("ちんぽ-肉棒")
     assert check_cue_issues("ちんぽ", "阴茎", target_lang="简体中文", glossary_entries=glossary) == ["glossary"]
@@ -89,6 +120,32 @@ def test_prompt_style_dynamic_terms_slash_glossary_and_cache_key() -> None:
         term_female="小穴",
     )
     assert any(e.source == "マンコ" and e.target == "小穴" and e.is_auto for e in zh_entries)
+    assert any(e.source == "ちんこ" and e.target == "肉棒" and e.is_auto for e in zh_entries)
+    assert any(e.source == "チンコ" and e.target == "肉棒" and e.is_auto for e in zh_entries)
+    assert check_cue_issues(
+        "俺のちんこすごい", "我的那里好厉害", target_lang="简体中文", glossary_entries=zh_entries
+    ) == ["glossary"]
+    assert check_cue_issues(
+        "俺のちんこすごい", "我的肉棒好厉害", target_lang="简体中文", glossary_entries=zh_entries
+    ) == []
+    # Common non-sexual words containing ちんこ/チンコ must not false-match auto body terms.
+    from llm.prompt import _filter_glossary_for_text
+
+    for normal_ja, normal_zh in (
+        ("パチンコ店に行く", "去弹珠店"),
+        ("ガチンコ勝負", "认真较量"),
+        ("ぱちんこ", "弹珠机"),
+        ("がちんこ", "来真的"),
+    ):
+        assert _filter_glossary_for_text(normal_ja, zh_entries) == []
+        assert check_cue_issues(normal_ja, normal_zh, target_lang="简体中文", glossary_entries=zh_entries) == []
+    assert check_cue_issues(
+        "パチンコ帰りにチンコ出す", "从弹珠店回来掏出那里", target_lang="简体中文", glossary_entries=zh_entries
+    ) == ["glossary"]
+    custom_pachinko = resolve_glossary_entries("パチンコ-弹珠机", target_lang="简体中文", term_male="肉棒")
+    assert check_cue_issues(
+        "パチンコ店に行く", "去游戏厅", target_lang="简体中文", glossary_entries=custom_pachinko
+    ) == ["glossary"]
     assert check_cue_issues(
         "おちんちんが気持ちいい", "小鸡鸡好舒服", target_lang="简体中文", glossary_entries=zh_entries
     ) == []
@@ -151,11 +208,16 @@ def test_translator_narrows_truncated_batches_and_repairs_kana(
         }
     )
 
+    def _extract_req_ids(messages: list[dict[str, str]]) -> list[int]:
+        m = re.search(r"requested_ids\s*=\s*(\[[^\]]*\])", messages[1]["content"])
+        assert m is not None
+        return [int(x) for x in json.loads(m.group(1))]
+
     cues = [{"id": i, "text": f"台詞テスト{i}です。"} for i in range(4)]
     calls: list[list[int]] = []
 
-    def _fake_openai(messages: list[dict[str, str]], *, schema: dict[str, Any], **_kw: Any) -> str:
-        ids = schema["properties"]["translations"]["items"]["properties"]["id"]["enum"]
+    def _fake_openai(messages: list[dict[str, str]], **_kw: Any) -> str:
+        ids = _extract_req_ids(messages)
         calls.append(list(ids))
         if len(ids) > 2:
             raise translator_mod.ResponseTruncatedError("truncated")
@@ -172,7 +234,8 @@ def test_translator_narrows_truncated_batches_and_repairs_kana(
     translator = SubtitleTranslator(ws, gpu=translator_mod.GpuCoordinator())
     out = translator.translate_cues(cues, snap)
     assert out == ["测试台词 0", "测试台词 1", "测试台词 2", "测试台词 3"]
-    assert calls[0] == [0, 1, 2, 3]
+    # Truncated multi-cue batch bisects immediately without repeating the same batch.
+    assert calls[:3] == [[0, 1, 2, 3], [0, 1], [2, 3]]
 
     # HTTPStatusError (e.g., 401 auth failure) must propagate immediately without bisecting into TRANSLATION_FAILED.
     import httpx
@@ -195,8 +258,8 @@ def test_translator_narrows_truncated_batches_and_repairs_kana(
     assert classify_job_error(exc_401.value)[0] == "API_AUTH_ERROR"
 
     # Stage 1 repair TRANSLATION_FAILED on 1 suspect cue must soft-skip to Stage 2 instead of aborting.
-    def _stage1_fails_stage2_recovers(messages: list[dict[str, str]], *, schema: dict[str, Any], **_kw: Any) -> str:
-        ids = schema["properties"]["translations"]["items"]["properties"]["id"]["enum"]
+    def _stage1_fails_stage2_recovers(messages: list[dict[str, str]], **_kw: Any) -> str:
+        ids = _extract_req_ids(messages)
         user_msg = messages[1]["content"]
         if "严禁输出任何日文" in user_msg:
             return json.dumps({"translations": [{"id": i, "text": "修复成功"} for i in ids]}, ensure_ascii=False)
@@ -212,44 +275,21 @@ def test_translator_narrows_truncated_batches_and_repairs_kana(
     repaired_out = translator.translate_cues(repair_cues, snap)
     assert repaired_out == ["修复成功", "正常译文"]
 
-    # API token budget starts at 8192 and doubles up to 32768 on single-cue truncation;
-    # multi-cue batch doubles once (8192 -> 16384) unless ceiling_store already caps at <= 8192.
-    single_budgets: list[int] = []
+    # Single-cue truncation shrinks context across retries until bare cue succeeds on attempt 2.
+    single_has_prefix: list[bool] = []
 
-    def _single_escalates(_msgs: Any, *, schema: dict[str, Any], token_budget: int, **_kw: Any) -> str:
-        ids = schema["properties"]["translations"]["items"]["properties"]["id"]["enum"]
-        single_budgets.append(token_budget)
-        if token_budget < 32768:
+    def _single_shrinks_context(messages: list[dict[str, str]], **_kw: Any) -> str:
+        ids = _extract_req_ids(messages)
+        has_prefix = "【全片字幕 JSON】" in messages[1]["content"]
+        single_has_prefix.append(has_prefix)
+        if has_prefix:
             raise translator_mod.ResponseTruncatedError("truncated")
-        return json.dumps({"translations": [{"id": ids[0], "text": "单句放宽成功"}]}, ensure_ascii=False)
+        return json.dumps({"translations": [{"id": ids[0], "text": "单句缩减上下文成功"}]}, ensure_ascii=False)
 
-    monkeypatch.setattr(translator_mod, "call_openai_chat", _single_escalates)
+    monkeypatch.setattr(translator_mod, "call_openai_chat", _single_shrinks_context)
     out_single = translator.translate_cues([{"id": 0, "text": "単文テスト"}], snap)
-    assert out_single == ["单句放宽成功"]
-    assert single_budgets == [8192, 16384, 32768]
-
-    # When ceiling_store caps the endpoint at 8192, a truncated multi-cue batch bisects immediately
-    # without sending a redundant 16384 retry that would clamp back to 8192.
-    from core.settings import normalize_base_url
-
-    translator.ceiling_store.record_ceiling(
-        normalize_base_url(snap.raw("OPENAI_COMPATIBILITY_BASE_URL")),
-        snap.raw("LLM_MODEL_NAME"),
-        8192,
-    )
-    clamped_calls: list[tuple[list[int], int]] = []
-
-    def _clamped_batch(_msgs: Any, *, schema: dict[str, Any], token_budget: int, **_kw: Any) -> str:
-        ids = list(schema["properties"]["translations"]["items"]["properties"]["id"]["enum"])
-        clamped_calls.append((ids, token_budget))
-        if len(ids) > 1:
-            raise translator_mod.ResponseTruncatedError("truncated")
-        return json.dumps({"translations": [{"id": ids[0], "text": f"译{ids[0]}"}]}, ensure_ascii=False)
-
-    monkeypatch.setattr(translator_mod, "call_openai_chat", _clamped_batch)
-    out_clamped = translator.translate_cues([{"id": 0, "text": "甲"}, {"id": 1, "text": "乙"}], snap)
-    assert out_clamped == ["译0", "译1"]
-    assert clamped_calls == [([0, 1], 8192), ([0], 8192), ([1], 8192)]
+    assert out_single == ["单句缩减上下文成功"]
+    assert single_has_prefix == [True, True, False]
 
 
 def test_openai_chat_transport_endpoints_payload_and_errors(
@@ -280,11 +320,11 @@ def test_openai_chat_transport_endpoints_payload_and_errors(
         == "https://proxy.example/v1/chat/completions"
     )
 
-    with pytest.raises(transport_mod.ResponseTruncatedError, match="API 输出达到 max_tokens 上限被截断"):
+    with pytest.raises(transport_mod.ResponseTruncatedError, match="API 输出达到长度上限被截断"):
         transport_mod._extract_chat_completion_text(
             {"choices": [{"finish_reason": "length", "message": {"content": "{}"}}]}
         )
-    with pytest.raises(transport_mod.ResponseTruncatedError, match="思考与输出总长度达到 max_tokens 上限被截断"):
+    with pytest.raises(transport_mod.ResponseTruncatedError, match="思考与输出总长度达到上限被截断"):
         transport_mod._extract_chat_completion_text(
             {
                 "choices": [
@@ -310,27 +350,46 @@ def test_openai_chat_transport_endpoints_payload_and_errors(
     with pytest.raises(AppError) as embedded_policy_exc:
         transport_mod._extract_chat_completion_text({"error": {"code": 400, "message": "blocked by content_policy"}})
     assert embedded_policy_exc.value.code == "CONTENT_POLICY_BLOCKED"
-    m_ds = transport_mod._MAX_TOKENS_REJECT_RE.search("valid range of max_tokens is [1, 8192]")
-    assert m_ds is not None and m_ds.group(1) == "8192"
+    with pytest.raises(AppError) as embedded_secret_exc:
+        transport_mod._extract_chat_completion_text(
+            {
+                "error": {
+                    "code": 401,
+                    "message": "Invalid key sk-proj-9999888877776666 / custom-embedded-secret",
+                }
+            },
+            extra_secrets=("custom-embedded-secret",),
+        )
+    assert "9999888877776666" not in embedded_secret_exc.value.user_message
+    assert "custom-embedded-secret" not in embedded_secret_exc.value.user_message
 
+    # Retired API parameter keys are silently pruned from existing config.json on reload.
     ws = WorkspacePaths(tmp_path / "chat_transport_ws")
     ws.ensure_runtime_dirs()
-    snap = SettingsManager(ws).save(
-        {
-            "TRANSLATION_BACKEND": "openai",
-            "API_KEY": "sk-test-key",
-            "OPENAI_COMPATIBILITY_BASE_URL": "https://openrouter.ai/api/v1",
-            "LLM_MODEL_NAME": "gpt-4.1-mini",
-        }
+    ws.config_file.write_text(
+        json.dumps(
+            {
+                "TRANSLATION_BACKEND": "openai",
+                "API_KEY": "sk-test-key",
+                "OPENAI_COMPATIBILITY_BASE_URL": "https://api.openai.com/v1",
+                "LLM_MODEL_NAME": "gpt-6-luna",
+                "LLM_TEMPERATURE": "0.6",
+                "TRANSLATION_MAX_TOKENS": "32768",
+                "LLM_STRUCTURED_OUTPUT": "json_object",
+            }
+        ),
+        encoding="utf-8",
     )
-    store = transport_mod.MaxTokensCeilingStore(ws.llm_cache_dir / "max_tokens.json")
+    snap = SettingsManager(ws).current()
+    pruned_disk = json.loads(ws.config_file.read_text(encoding="utf-8"))
+    for retired in ("LLM_TEMPERATURE", "TRANSLATION_MAX_TOKENS", "LLM_STRUCTURED_OUTPUT"):
+        assert retired not in pruned_disk
+
     seen_reqs: list[tuple[str, dict[str, Any]]] = []
 
     def _handler(req: httpx.Request) -> httpx.Response:
         body = json.loads(req.content.decode("utf-8"))
         seen_reqs.append((str(req.url), body))
-        if body["max_tokens"] > 4096:
-            return httpx.Response(400, text="max_tokens must be at most 4096")
         return httpx.Response(
             200,
             json={
@@ -350,21 +409,122 @@ def test_openai_chat_transport_endpoints_payload_and_errors(
     )
     out = transport_mod.call_openai_chat(
         [{"role": "system", "content": "sys"}, {"role": "user", "content": "usr"}],
-        schema={"type": "object", "properties": {}},
-        token_budget=8192,
         snapshot=snap,
-        ceiling_store=store,
     )
     assert out == '{"translations":[{"id":0,"text":"你好"}]}'
-    assert len(seen_reqs) == 2
+    assert len(seen_reqs) == 1
     url, first_body = seen_reqs[0]
-    assert url == "https://openrouter.ai/api/v1/chat/completions"
-    assert first_body["response_format"]["type"] == "json_schema"
-    assert first_body["max_tokens"] == 8192
-    assert seen_reqs[1][1]["max_tokens"] == 4096
-    for forbidden_key in ("reasoning", "reasoning_effort", "thinking", "max_output_tokens"):
-        assert forbidden_key not in first_body
-    assert store.clamp("https://openrouter.ai/api/v1", "gpt-4.1-mini", 8192) == 4096
+    assert url == "https://api.openai.com/v1/chat/completions"
+    assert set(first_body.keys()) == {"model", "messages"}
+    assert first_body["model"] == "gpt-6-luna"
+
+    # classify_job_error surfaces upstream JSON error.message / redacted plain text instead of MDN URL.
+    from core.errors import classify_job_error
+
+    req_400 = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+    resp_json_400 = httpx.Response(
+        400,
+        request=req_400,
+        json={"error": {"message": "Unsupported model configuration for gpt-6-luna", "type": "invalid_request_error"}},
+    )
+    err_json_400 = httpx.HTTPStatusError(
+        "Client error '400 Bad Request' for url 'https://api.openai.com/v1/chat/completions' "
+        "For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/400",
+        request=req_400,
+        response=resp_json_400,
+    )
+    code_400, msg_400 = classify_job_error(err_json_400)
+    assert code_400 == "API_HTTP_ERROR"
+    assert "Unsupported model configuration for gpt-6-luna" in msg_400
+    assert "developer.mozilla.org" not in msg_400
+
+    resp_cred_400 = httpx.Response(
+        400,
+        request=httpx.Request(
+            "POST",
+            "https://api.openai.com/v1/chat/completions",
+            headers={"Authorization": "Bearer custom-secret-token-99"},
+        ),
+        text=(
+            "upstream via http://alice:secret123@proxy.local:8080/v1?api_key=qsec456 "
+            "rejected Bearer bear789 / sk-proj-1234567890abcdef / custom-secret-token-99"
+        ),
+    )
+    _, msg_cred = classify_job_error(
+        httpx.HTTPStatusError("400", request=resp_cred_400.request, response=resp_cred_400)
+    )
+    for leaked in ("secret123", "qsec456", "bear789", "1234567890abcdef", "custom-secret-token-99"):
+        assert leaked not in msg_cred
+    assert "http://***@proxy.local:8080/v1?api_key=***" in msg_cred
+
+    # Unknown JSON bodies (e.g. echoed request payloads) or truncated/malformed JSON must not be dumped raw.
+    resp_echo_json = httpx.Response(
+        400,
+        request=req_400,
+        json={"echo": {"authorization": "Bearer leaked-echo-key", "body": {"messages": []}}},
+    )
+    _, msg_echo = classify_job_error(httpx.HTTPStatusError("400", request=req_400, response=resp_echo_json))
+    assert "leaked-echo-key" not in msg_echo
+    assert "400 Bad Request" in msg_echo
+
+    resp_broken_json = httpx.Response(
+        400,
+        request=req_400,
+        text='{"echo": "private subtitle cue text truncated...',
+    )
+    _, msg_broken_json = classify_job_error(
+        httpx.HTTPStatusError("400", request=req_400, response=resp_broken_json)
+    )
+    assert "private subtitle cue" not in msg_broken_json
+    assert "400 Bad Request" in msg_broken_json
+
+    resp_html_502 = httpx.Response(
+        502,
+        request=req_400,
+        text="<html><head><title>502 Bad Gateway</title></head><body>nginx</body></html>",
+    )
+    _, msg_html = classify_job_error(httpx.HTTPStatusError("502", request=req_400, response=resp_html_502))
+    assert "502 Bad Gateway" in msg_html
+    assert "<html>" not in msg_html
+
+    # fetch_available_models also surfaces upstream JSON error details, while redacting 401 bodies.
+    monkeypatch.setattr(
+        transport_mod,
+        "build_sync_http_client",
+        lambda *_a, **_kw: httpx.Client(
+            transport=httpx.MockTransport(
+                lambda r: httpx.Response(
+                    400,
+                    request=r,
+                    json={"error": {"message": "Invalid organization header"}},
+                )
+            )
+        ),
+    )
+    with pytest.raises(AppError) as fetch_err:
+        transport_mod.fetch_available_models(snap)
+    assert fetch_err.value.code == "MODELS_FETCH_FAILED"
+    assert "Invalid organization header" in fetch_err.value.user_message
+    assert "developer.mozilla.org" not in fetch_err.value.user_message
+
+    monkeypatch.setattr(
+        transport_mod,
+        "build_sync_http_client",
+        lambda *_a, **_kw: httpx.Client(
+            transport=httpx.MockTransport(
+                lambda r: httpx.Response(
+                    401,
+                    request=r,
+                    json={"error": {"message": "Incorrect API key provided: sk-test-key"}},
+                )
+            )
+        ),
+    )
+    with pytest.raises(AppError) as fetch_401:
+        transport_mod.fetch_available_models(snap)
+    assert fetch_401.value.code == "MODELS_FETCH_FAILED"
+    assert "sk-test-key" not in fetch_401.value.user_message
+    assert "鉴权失败" in fetch_401.value.user_message
 
 
 def test_vram_planner_adapts_slots_to_8gb_and_16gb_cards(
@@ -381,8 +541,8 @@ def test_vram_planner_adapts_slots_to_8gb_and_16gb_cards(
 
     monkeypatch.setattr(
         vram_mod,
-        "probe_nvidia_gpus",
-        lambda: [GpuDeviceInfo(index=0, name="RTX 4060 Ti", total_mb=8188, free_mb=7600, used_mb=588)],
+        "probe_gpus",
+        lambda _s=None: [GpuDeviceInfo(index=0, name="RTX 4060 Ti", total_mb=8188, free_mb=7600, used_mb=588)],
     )
     plan_8g = plan_llama_vram(tmp_path / "missing.gguf", snap)
     assert plan_8g.ctx_per_slot == 2048 and 4 <= plan_8g.parallel <= 6
@@ -395,16 +555,16 @@ def test_vram_planner_adapts_slots_to_8gb_and_16gb_cards(
     # Tight free VRAM smoothly scales down to fewer slots without OOM.
     monkeypatch.setattr(
         vram_mod,
-        "probe_nvidia_gpus",
-        lambda: [GpuDeviceInfo(index=0, name="RTX 4060 Ti", total_mb=8188, free_mb=6200, used_mb=1988)],
+        "probe_gpus",
+        lambda _s=None: [GpuDeviceInfo(index=0, name="RTX 4060 Ti", total_mb=8188, free_mb=6200, used_mb=1988)],
     )
     plan_8g_tight = plan_llama_vram(tmp_path / "missing.gguf", snap)
     assert plan_8g_tight.ctx_per_slot == 2048 and 1 <= plan_8g_tight.parallel < plan_8g.parallel
 
     monkeypatch.setattr(
         vram_mod,
-        "probe_nvidia_gpus",
-        lambda: [GpuDeviceInfo(index=0, name="RTX 4080", total_mb=16376, free_mb=15200, used_mb=1176)],
+        "probe_gpus",
+        lambda _s=None: [GpuDeviceInfo(index=0, name="RTX 4080", total_mb=16376, free_mb=15200, used_mb=1176)],
     )
     plan_16g = plan_llama_vram(tmp_path / "missing.gguf", snap)
     assert plan_16g.parallel == 8 and plan_16g.ctx_per_slot == 2048
@@ -474,60 +634,6 @@ def test_pipeline_runner_end_to_end_and_failed_audio_retention(
     assert not (ws.jobs_tmp_dir / jid).exists()
     assert (ws.outputs_dir / jid / "latest.json").is_file()
     store.close()
-
-
-def test_headless_cli_config_and_doctor_json(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
-) -> None:
-    import io
-    import sys
-
-    from core.events import AppEvent
-    from pipeline.runner import JobRunResult, PipelineRunner
-
-    ws = WorkspacePaths(tmp_path / "cli_ws")
-    rc_set = run_cli(["config", "set", "TARGET_LANG=繁體中文", "--json"], paths=ws)
-    assert rc_set == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["settings"]["TARGET_LANG"] == "繁體中文"
-
-    run_cli(["doctor", "--json"], paths=ws)
-    doc = json.loads(capsys.readouterr().out)
-    assert "ffmpeg" in doc and "cuda" in doc and "models" in doc
-
-    # Verify `run --json` flushes stdout on every streamed JSONL event (no `write() or flush()` short-circuit).
-    sample_vid = tmp_path / "sample-flush.mp4"
-    sample_vid.write_bytes(b"fake")
-
-    class _TrackingStdout(io.StringIO):
-        def __init__(self) -> None:
-            super().__init__()
-            self.flush_count = 0
-
-        def flush(self) -> None:
-            self.flush_count += 1
-            super().flush()
-
-    def _fake_exec(self: PipelineRunner, job_id: str, **_kw: Any) -> JobRunResult:
-        self.event_bus.publish(AppEvent(kind="log", job_id=job_id, message="progress 1"))
-        self.event_bus.publish(AppEvent(kind="job", job_id=job_id, stage="done", percent=100.0))
-        return JobRunResult(
-            job_id=job_id,
-            run_id="r1",
-            status="done",
-            srt_path=str(tmp_path / "sample-flush.srt"),
-            cue_count=1,
-            duration_s=0.1,
-        )
-
-    tracker = _TrackingStdout()
-    monkeypatch.setattr(PipelineRunner, "execute_job", _fake_exec)
-    monkeypatch.setattr(sys, "stdout", tracker)
-    rc_run = run_cli(["run", str(sample_vid), "--mode", "ja_only", "--json"], paths=ws)
-    assert rc_run == 0
-    lines = [json.loads(ln) for ln in tracker.getvalue().splitlines() if ln.strip()]
-    assert [ev["kind"] for ev in lines] == ["log", "job", "summary"]
-    assert tracker.flush_count >= 3
 
 
 def test_local_translator_adapts_sampling_and_budget_on_single_cue_truncation(
@@ -845,704 +951,6 @@ def test_runner_marks_job_failed_when_log_init_raises(
         assert rec is not None and rec["status"] == "failed"
     finally:
         store.close()
-
-
-def test_asr_worker_retries_failed_chunk_once_then_aborts(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    from asr import worker as worker_mod
-    from asr.chunking import AudioChunkSpec
-    from core.errors import AppError
-
-    ws = WorkspacePaths(tmp_path / "asr_retry_ws")
-    ws.ensure_runtime_dirs()
-    wav0 = tmp_path / "c0.wav"
-    wav1 = tmp_path / "c1.wav"
-    wav0.write_bytes(b"RIFF0")
-    wav1.write_bytes(b"RIFF1")
-    chunks = [
-        AudioChunkSpec(index=0, start_s=0.0, end_s=10.0, duration_s=10.0, wav_path=wav0, pcm_sha256="sha0"),
-        AudioChunkSpec(index=1, start_s=10.0, end_s=20.0, duration_s=10.0, wav_path=wav1, pcm_sha256="sha1"),
-    ]
-    snap = SettingsManager(ws).current()
-    mgr = worker_mod.AsrWorkerManager(ws, gpu=translator_mod.GpuCoordinator())
-    from types import SimpleNamespace
-
-    monkeypatch.setattr(worker_mod, "require_cuda_gpu", lambda **_kw: None)
-    monkeypatch.setattr(worker_mod, "ensure_llama_runtime", lambda *_a, **_kw: tmp_path)
-    monkeypatch.setattr(
-        worker_mod,
-        "ensure_asr_model_pair",
-        lambda *_a, **_kw: SimpleNamespace(
-            model_path=wav0, mmproj_path=wav1, model_sha256="msha", mmproj_sha256="psha"
-        ),
-    )
-    monkeypatch.setattr(mgr, "_ensure_worker_loaded", lambda *_a, **_kw: object())
-    monkeypatch.setattr(mgr, "_schedule_idle_shutdown", lambda *_a, **_kw: None)
-
-    attempts: dict[str, int] = {}
-
-    def _fake_send(_proc: Any, payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
-        wp = payload["wav_path"]
-        attempts[wp] = attempts.get(wp, 0) + 1
-        if wp == str(wav0) and attempts[wp] == 1:
-            return {"ok": False, "error": "transient decode err"}
-        if wp == str(wav0):
-            return {"ok": True, "segments": [{"start": 1.0, "end": 2.0, "text": "テスト", "speaker": "S01"}]}
-        return {"ok": False, "error": "persistent decode err"}
-
-    monkeypatch.setattr(mgr, "_send_command", _fake_send)
-    with pytest.raises(AppError) as exc_info:
-        mgr.transcribe_chunks(chunks, snap)
-    assert exc_info.value.code == "ASR_CHUNK_FAILED"
-    assert attempts[str(wav0)] == 2
-    assert attempts[str(wav1)] == 2
-
-
-def test_asr_worker_rejects_truncated_empty_chunk_and_skips_degraded_cache(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    from types import SimpleNamespace
-
-    from asr import worker as worker_mod
-    from asr.chunking import AudioChunkSpec
-    from core.errors import AppError
-
-    ws = WorkspacePaths(tmp_path / "asr_trunc_ws")
-    ws.ensure_runtime_dirs()
-    wav_silent = tmp_path / "silent.wav"
-    wav_trunc = tmp_path / "trunc.wav"
-    wav_partial = tmp_path / "partial.wav"
-    for p in (wav_silent, wav_trunc, wav_partial):
-        p.write_bytes(b"RIFF")
-
-    snap = SettingsManager(ws).current()
-    mgr = worker_mod.AsrWorkerManager(ws, gpu=translator_mod.GpuCoordinator())
-    monkeypatch.setattr(worker_mod, "require_cuda_gpu", lambda **_kw: None)
-    monkeypatch.setattr(worker_mod, "ensure_llama_runtime", lambda *_a, **_kw: tmp_path)
-    pair = SimpleNamespace(model_path=wav_silent, mmproj_path=wav_trunc, model_sha256="msha", mmproj_sha256="psha")
-    monkeypatch.setattr(worker_mod, "inspect_local_asr_pair", lambda *_a, **_kw: pair)
-    monkeypatch.setattr(worker_mod, "ensure_asr_model_pair", lambda *_a, **_kw: pair)
-    monkeypatch.setattr(mgr, "_ensure_worker_loaded", lambda *_a, **_kw: object())
-    monkeypatch.setattr(mgr, "_schedule_idle_shutdown", lambda *_a, **_kw: None)
-
-    calls: dict[str, int] = {}
-
-    def _fake_send(_proc: Any, payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
-        wp = payload["wav_path"]
-        calls[wp] = calls.get(wp, 0) + 1
-        if wp == str(wav_silent):
-            return {"ok": True, "segments": [], "truncated_at_cap": False, "loop_detected": False}
-        if wp == str(wav_partial):
-            return {
-                "ok": True,
-                "segments": [{"start": 0.5, "end": 1.5, "text": "部分", "speaker": "S01"}],
-                "truncated_at_cap": False,
-                "loop_detected": True,
-            }
-        return {"ok": True, "segments": [], "truncated_at_cap": True, "loop_detected": False}
-
-    monkeypatch.setattr(mgr, "_send_command", _fake_send)
-    c_silent = AudioChunkSpec(index=0, start_s=0.0, end_s=5.0, duration_s=5.0, wav_path=wav_silent, pcm_sha256="sil")
-    c_trunc = AudioChunkSpec(index=1, start_s=5.0, end_s=10.0, duration_s=5.0, wav_path=wav_trunc, pcm_sha256="trn")
-    c_partial = AudioChunkSpec(index=0, start_s=0.0, end_s=5.0, duration_s=5.0, wav_path=wav_partial, pcm_sha256="prt")
-
-    with pytest.raises(AppError) as exc_info:
-        mgr.transcribe_chunks([c_silent, c_trunc], snap)
-    assert exc_info.value.code == "ASR_CHUNK_FAILED"
-    assert calls[str(wav_silent)] == 1
-    assert calls[str(wav_trunc)] == 1
-
-    # Clean silence stays cached (no second RPC), while the truncated empty chunk is not cached and runs again.
-    with pytest.raises(AppError):
-        mgr.transcribe_chunks([c_silent, c_trunc], snap)
-    assert calls[str(wav_silent)] == 1
-    assert calls[str(wav_trunc)] == 2
-
-    # Degraded non-empty output returns segments once without persisting to cache.
-    assert len(mgr.transcribe_chunks([c_partial], snap)) == 1
-    assert len(mgr.transcribe_chunks([c_partial], snap)) == 1
-    assert calls[str(wav_partial)] == 2
-
-
-def test_asr_worker_bounded_degradation_limits_cuda_fatal_seam_and_retranslate_inheritance(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    from types import SimpleNamespace
-
-    from asr import worker as worker_mod
-    from asr.chunking import AudioChunkSpec
-    from core.errors import AppError, FatalCudaError, classify_job_error
-    from pipeline.publisher import load_verified_bilingual_archive
-
-    ws = WorkspacePaths(tmp_path / "asr_deg_ws")
-    ws.ensure_runtime_dirs()
-    snap = SettingsManager(ws).current()
-    wav_base = tmp_path / "base.wav"
-    wav_base.write_bytes(b"RIFF")
-    pair = SimpleNamespace(model_path=wav_base, mmproj_path=wav_base, model_sha256="msha", mmproj_sha256="psha")
-
-    def _make_mgr() -> worker_mod.AsrWorkerManager:
-        mgr = worker_mod.AsrWorkerManager(ws, gpu=translator_mod.GpuCoordinator())
-        monkeypatch.setattr(worker_mod, "require_cuda_gpu", lambda **_kw: None)
-        monkeypatch.setattr(worker_mod, "ensure_llama_runtime", lambda *_a, **_kw: tmp_path)
-        monkeypatch.setattr(worker_mod, "inspect_local_asr_pair", lambda *_a, **_kw: pair)
-        monkeypatch.setattr(worker_mod, "ensure_asr_model_pair", lambda *_a, **_kw: pair)
-        monkeypatch.setattr(mgr, "_ensure_worker_loaded", lambda *_a, **_kw: object())
-        monkeypatch.setattr(mgr, "_schedule_idle_shutdown", lambda *_a, **_kw: None)
-        return mgr
-
-    # 1. Issue #13 scenario: 44s empty looping chunk #1 + 19 normal chunks (total 3011.5s, 1.46% <= 5% and <= 60s).
-    # Degrades with clear warning, preserves 19 chunks, skips caching chunk #1, caches remaining 19.
-    mgr1 = _make_mgr()
-    chunks_20: list[AudioChunkSpec] = [
-        AudioChunkSpec(index=0, start_s=0.0, end_s=44.0, duration_s=44.0, wav_path=wav_base, pcm_sha256="ch_bad_0")
-    ]
-    t_cur = 44.0
-    for idx in range(1, 20):
-        dur = 156.18 if idx < 19 else 3011.5 - t_cur
-        chunks_20.append(
-            AudioChunkSpec(
-                index=idx,
-                start_s=round(t_cur, 2),
-                end_s=round(t_cur + dur, 2),
-                duration_s=round(dur, 2),
-                wav_path=wav_base,
-                pcm_sha256=f"ch_ok_{idx}",
-            )
-        )
-        t_cur += dur
-
-    rpc_counts = {"bad": 0, "ok": 0}
-
-    def _send_issue13(_proc: Any, payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
-        if abs(float(payload["duration_s"]) - 44.0) < 0.2:
-            rpc_counts["bad"] += 1
-            return {
-                "ok": True,
-                "segments": [],
-                "truncated_at_cap": False,
-                "loop_detected": True,
-                "degraded_ranges": [{"start": 0.0, "end": 44.0, "reason": "loop_detected", "empty": True}],
-                "used_enhanced_retry": True,
-            }
-        rpc_counts["ok"] += 1
-        return {
-            "ok": True,
-            "segments": [{"start": 1.0, "end": 3.0, "text": "正常台詞。", "speaker": "S01"}],
-            "truncated_at_cap": False,
-            "loop_detected": False,
-            "degraded_ranges": [],
-            "used_enhanced_retry": False,
-        }
-
-    monkeypatch.setattr(mgr1, "_send_command", _send_issue13)
-    warns: list[str] = []
-    degraded_out: list[dict[str, Any]] = []
-    segs_20 = mgr1.transcribe_chunks(
-        chunks_20,
-        snap,
-        on_warning=warns.append,
-        out_degraded_ranges=degraded_out,
-    )
-    assert len(segs_20) == 19
-    assert rpc_counts == {"bad": 1, "ok": 19}
-    assert any("00:00:00–00:00:44" in w for w in warns)
-    assert degraded_out == [{"start": 0.0, "end": 44.0, "reason": "loop_detected", "empty": True}]
-
-    # Re-running hits cache for all 19 good chunks (0 RPCs) and only retries uncached chunk #1.
-    segs_20_again = mgr1.transcribe_chunks(chunks_20, snap)
-    assert len(segs_20_again) == 19
-    assert rpc_counts == {"bad": 2, "ok": 19}
-
-    # 2. Enhanced-retry clean recovery succeeds without degraded flag, and does NOT write to normal-params cache.
-    enh_calls = 0
-
-    def _send_enh(_proc: Any, _payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
-        nonlocal enh_calls
-        enh_calls += 1
-        return {
-            "ok": True,
-            "segments": [{"start": 1.0, "end": 3.0, "text": "強化回復。", "speaker": "S01"}],
-            "truncated_at_cap": False,
-            "loop_detected": False,
-            "degraded_ranges": [],
-            "used_enhanced_retry": True,
-        }
-
-    monkeypatch.setattr(mgr1, "_send_command", _send_enh)
-    c_enh = AudioChunkSpec(index=0, start_s=0.0, end_s=44.0, duration_s=44.0, wav_path=wav_base, pcm_sha256="enh_only")
-    enh_deg: list[dict[str, Any]] = []
-    assert len(mgr1.transcribe_chunks([c_enh], snap, out_degraded_ranges=enh_deg)) == 1
-    assert enh_deg == []
-    assert len(mgr1.transcribe_chunks([c_enh], snap)) == 1
-    assert enh_calls == 2  # Not cached under normal signature.
-
-    # 3. Normal pure silent video (no loop/cap) succeeds and writes empty cache normally.
-    sil_calls = 0
-
-    def _send_silent(_proc: Any, _payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
-        nonlocal sil_calls
-        sil_calls += 1
-        return {
-            "ok": True,
-            "segments": [],
-            "truncated_at_cap": False,
-            "loop_detected": False,
-            "degraded_ranges": [],
-            "used_enhanced_retry": False,
-        }
-
-    monkeypatch.setattr(mgr1, "_send_command", _send_silent)
-    c_sil = AudioChunkSpec(index=0, start_s=0.0, end_s=60.0, duration_s=60.0, wav_path=wav_base, pcm_sha256="pure_sil")
-    assert mgr1.transcribe_chunks([c_sil], snap) == []
-    assert mgr1.transcribe_chunks([c_sil], snap) == []
-    assert sil_calls == 1
-
-    # 4. Empty degraded duration > 5% (10s / 120s = 8.3%) -> raises ASR_CHUNK_FAILED.
-    def _send_over_ratio(_proc: Any, payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
-        if abs(float(payload["duration_s"]) - 10.0) < 0.2:
-            return {
-                "ok": True,
-                "segments": [],
-                "loop_detected": True,
-                "truncated_at_cap": False,
-                "degraded_ranges": [{"start": 0.0, "end": 10.0, "reason": "loop_detected", "empty": True}],
-                "used_enhanced_retry": True,
-            }
-        return {"ok": True, "segments": [{"start": 1.0, "end": 2.0, "text": "台詞", "speaker": "S01"}]}
-
-    monkeypatch.setattr(mgr1, "_send_command", _send_over_ratio)
-    with pytest.raises(AppError) as e_ratio:
-        mgr1.transcribe_chunks(
-            [
-                AudioChunkSpec(index=0, start_s=0.0, end_s=10.0, duration_s=10.0, wav_path=wav_base, pcm_sha256="r0"),
-                AudioChunkSpec(index=1, start_s=10.0, end_s=120.0, duration_s=110.0, wav_path=wav_base, pcm_sha256="r1"),
-            ],
-            snap,
-        )
-    assert e_ratio.value.code == "ASR_CHUNK_FAILED"
-
-    # 5. Empty degraded duration > 60s (65s / 3600s = 1.8% <= 5% but > 60s) -> raises ASR_CHUNK_FAILED.
-    def _send_over_60(_proc: Any, payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
-        if abs(float(payload["duration_s"]) - 65.0) < 0.2:
-            return {
-                "ok": True,
-                "segments": [],
-                "loop_detected": True,
-                "truncated_at_cap": False,
-                "degraded_ranges": [{"start": 0.0, "end": 65.0, "reason": "loop_detected", "empty": True}],
-                "used_enhanced_retry": True,
-            }
-        return {"ok": True, "segments": [{"start": 1.0, "end": 2.0, "text": "台詞", "speaker": "S01"}]}
-
-    monkeypatch.setattr(mgr1, "_send_command", _send_over_60)
-    with pytest.raises(AppError) as e_cap:
-        mgr1.transcribe_chunks(
-            [
-                AudioChunkSpec(index=0, start_s=0.0, end_s=65.0, duration_s=65.0, wav_path=wav_base, pcm_sha256="c65"),
-                AudioChunkSpec(index=1, start_s=65.0, end_s=3600.0, duration_s=3535.0, wav_path=wav_base, pcm_sha256="c3535"),
-            ],
-            snap,
-        )
-    assert e_cap.value.code == "ASR_CHUNK_FAILED"
-
-    # 6. Empty degraded range within 5%/60s, but entire video has 0 valid segments -> raises ASR_CHUNK_FAILED.
-    def _send_all_empty_with_deg(_proc: Any, payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
-        if abs(float(payload["duration_s"]) - 10.0) < 0.2:
-            return {
-                "ok": True,
-                "segments": [],
-                "loop_detected": True,
-                "truncated_at_cap": False,
-                "degraded_ranges": [{"start": 0.0, "end": 10.0, "reason": "loop_detected", "empty": True}],
-                "used_enhanced_retry": True,
-            }
-        return {"ok": True, "segments": [], "loop_detected": False, "truncated_at_cap": False}
-
-    monkeypatch.setattr(mgr1, "_send_command", _send_all_empty_with_deg)
-    with pytest.raises(AppError) as e_zero:
-        mgr1.transcribe_chunks(
-            [
-                AudioChunkSpec(index=0, start_s=0.0, end_s=10.0, duration_s=10.0, wav_path=wav_base, pcm_sha256="z0"),
-                AudioChunkSpec(index=1, start_s=10.0, end_s=1000.0, duration_s=990.0, wav_path=wav_base, pcm_sha256="z1"),
-            ],
-            snap,
-        )
-    assert e_zero.value.code == "ASR_CHUNK_FAILED"
-
-    # 7. Fatal CUDA error stays FatalCudaError -> CUDA_FATAL (never downgraded to ASR_CHUNK_FAILED or skipped).
-    monkeypatch.setattr(
-        mgr1,
-        "_send_command",
-        lambda *_a, **_kw: {"ok": False, "fatal_cuda": True, "error": "CUDA error: illegal memory access"},
-    )
-    with pytest.raises(FatalCudaError) as e_cuda:
-        mgr1.transcribe_chunks(
-            [AudioChunkSpec(index=0, start_s=0.0, end_s=10.0, duration_s=10.0, wav_path=wav_base, pcm_sha256="cuda0")],
-            snap,
-        )
-    assert classify_job_error(e_cuda.value)[0] == "CUDA_FATAL"
-
-    # 8. Seam repair using enhanced retry applies cleanly without caching, and seam failure never pollutes degraded_ranges.
-    wav_s0, wav_s1 = tmp_path / "seam_a.wav", tmp_path / "seam_b.wav"
-    wav_s0.write_bytes(b"RIFF0")
-    wav_s1.write_bytes(b"RIFF1")
-    monkeypatch.setattr(worker_mod, "has_boundary_speech", lambda *_a, **_kw: True)
-    monkeypatch.setattr(
-        worker_mod,
-        "slice_seam_window_wav",
-        lambda _l, _r, out, **_kw: (out.write_bytes(b"S"), (2.0, 2.0, "seam_enh_sha"))[1],
-    )
-    seam_enh_calls = 0
-
-    def _send_seam_enh(_proc: Any, payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
-        nonlocal seam_enh_calls
-        wp = payload["wav_path"]
-        if wp == str(wav_s0):
-            return {"ok": True, "segments": [{"start": 8.5, "end": 10.0, "text": "前半", "speaker": "S01"}]}
-        if wp == str(wav_s1):
-            return {"ok": True, "segments": [{"start": 0.0, "end": 1.5, "text": "后半", "speaker": "S01"}]}
-        seam_enh_calls += 1
-        return {
-            "ok": True,
-            "segments": [{"start": 0.8, "end": 3.2, "text": "结合句", "speaker": "S01"}],
-            "truncated_at_cap": False,
-            "loop_detected": False,
-            "degraded_ranges": [],
-            "used_enhanced_retry": True,
-        }
-
-    monkeypatch.setattr(mgr1, "_send_command", _send_seam_enh)
-    seam_chunks = [
-        AudioChunkSpec(index=0, start_s=0.0, end_s=10.0, duration_s=10.0, wav_path=wav_s0, pcm_sha256="se0", cut_kind="valley"),
-        AudioChunkSpec(index=1, start_s=10.0, end_s=20.0, duration_s=10.0, wav_path=wav_s1, pcm_sha256="se1", cut_kind="end"),
-    ]
-    seam_deg: list[dict[str, Any]] = []
-    assert [s["text"] for s in mgr1.transcribe_chunks(seam_chunks, snap, out_degraded_ranges=seam_deg)] == ["结合句"]
-    assert [s["text"] for s in mgr1.transcribe_chunks(seam_chunks, snap, out_degraded_ranges=seam_deg)] == ["结合句"]
-    assert seam_enh_calls == 2  # Enhanced-retry seam result was NOT written to normal-signature cache.
-    assert seam_deg == []
-
-    # 9. End-to-end PipelineRunner writes asr_degraded_ranges + run.log warning, and retranslate inherits it.
-    import wave
-
-    import numpy as np
-
-    import pipeline.runner as runner_mod
-
-    store = JobStore(ws.web_db_path)
-    runner = PipelineRunner(ws, SettingsManager(ws), store)
-    vid = tmp_path / "sample-deg.mp4"
-    vid.write_bytes(b"fake-video")
-
-    def _fake_extract(_video: Path, out_wav: Path, **_kw: Any) -> Path:
-        out_wav.parent.mkdir(parents=True, exist_ok=True)
-        with wave.open(str(out_wav), "wb") as wf:
-            wf.setnchannels(1)
-            wf.setsampwidth(2)
-            wf.setframerate(16000)
-            wf.writeframes(np.zeros(16000 * 3, dtype=np.int16).tobytes())
-        return out_wav
-
-    from core.media import MediaProbeInfo
-
-    monkeypatch.setattr(runner_mod, "probe_media_info", lambda *_a, **_kw: MediaProbeInfo(duration_s=3.0))
-    monkeypatch.setattr(runner_mod, "extract_audio_16k_wav", _fake_extract)
-
-    def _fake_transcribe_with_deg(
-        _chunks: Any,
-        _snap: Any,
-        *,
-        on_warning: Any = None,
-        out_degraded_ranges: Any = None,
-        **_kw: Any,
-    ) -> list[dict[str, Any]]:
-        if on_warning is not None:
-            on_warning("语音识别存在未恢复区间：00:00:00–00:00:44 已跳过。")
-        if out_degraded_ranges is not None:
-            out_degraded_ranges.append(
-                {"start": 0.0, "end": 44.0, "reason": "loop_detected", "empty": True}
-            )
-        return [{"start": 45.0, "end": 47.0, "speaker": "S01", "text": "おはよう。"}]
-
-    monkeypatch.setattr(runner.asr_worker, "transcribe_chunks", _fake_transcribe_with_deg)
-    monkeypatch.setattr(runner.translator, "translate_cues", lambda cues, *_a, **_kw: [f"译:{c['text']}" for c in cues])
-
-    ids_orig, _, _ = store.submit_batch(
-        [NewJobRequest(video_path=vid, output_dir="", mode="zh", target_lang="简体中文", backend="llamacpp")]
-    )
-    res_orig = runner.execute_job(ids_orig[0])
-    assert res_orig is not None and res_orig.status == "done"
-    rec_orig, _, _, _ = store.get_job(ids_orig[0])
-    assert rec_orig is not None
-    _man1, arch1 = load_verified_bilingual_archive(Path(rec_orig["generation_dir"]))
-    assert arch1["metadata"]["asr_degraded_ranges"] == [
-        {"start": 0.0, "end": 44.0, "reason": "loop_detected", "empty": True}
-    ]
-    run_log_txt = (ws.job_logs_dir / ids_orig[0] / "sample-deg.run.log").read_text(encoding="utf-8")
-    assert "00:00:00–00:00:44" in run_log_txt
-
-    # Retranslate inherits `asr_degraded_ranges` into the new generation archive.
-    ids_rt, _, _ = store.submit_batch(
-        [
-            NewJobRequest(
-                video_path=vid,
-                output_dir="",
-                mode="bilingual",
-                target_lang="简体中文",
-                backend="llamacpp",
-                job_kind="retranslate",
-                source_generation_dir=str(rec_orig["generation_dir"]),
-            )
-        ]
-    )
-    res_rt = runner.execute_job(ids_rt[0])
-    assert res_rt is not None and res_rt.status == "done"
-    rec_rt, _, _, _ = store.get_job(ids_rt[0])
-    assert rec_rt is not None
-    _man2, arch2 = load_verified_bilingual_archive(Path(rec_rt["generation_dir"]))
-    assert arch2["metadata"]["asr_degraded_ranges"] == [
-        {"start": 0.0, "end": 44.0, "reason": "loop_detected", "empty": True}
-    ]
-
-    # 10. Degraded job whose remaining cues filter/export down to 0 aborts BEFORE overwriting existing SRT.
-    vid_zero = tmp_path / "sample-deg-zero.mp4"
-    vid_zero.write_bytes(b"fake-video-zero")
-    existing_zero_srt = tmp_path / "sample-deg-zero.ja.srt"
-    existing_zero_srt.write_text("1\n00:00:00,000 --> 00:00:02,000\n既存の手動字幕\n", encoding="utf-8")
-
-    def _fake_transcribe_only_vocalisations(
-        _chunks: Any,
-        _snap: Any,
-        *,
-        out_degraded_ranges: Any = None,
-        **_kw: Any,
-    ) -> list[dict[str, Any]]:
-        if out_degraded_ranges is not None:
-            out_degraded_ranges.append(
-                {"start": 0.0, "end": 4.0, "reason": "loop_detected", "empty": True}
-            )
-        return [
-            {"start": 10.0, "end": 11.0, "speaker": "S01", "text": "あっ"},
-            {"start": 11.2, "end": 12.2, "speaker": "S01", "text": "あっ"},
-            {"start": 12.4, "end": 13.4, "speaker": "S01", "text": "んっ"},
-            {"start": 13.6, "end": 14.6, "speaker": "S01", "text": "ふっ"},
-        ]
-
-    runner.settings.save({"SUBTITLE_FILTER_VOCALISATIONS": "1"})
-    monkeypatch.setattr(runner.asr_worker, "transcribe_chunks", _fake_transcribe_only_vocalisations)
-    ids_zero, _, _ = store.submit_batch(
-        [NewJobRequest(video_path=vid_zero, output_dir="", mode="ja_only", target_lang="简体中文", backend="llamacpp")]
-    )
-    res_zero = runner.execute_job(ids_zero[0])
-    assert res_zero is not None and res_zero.status == "failed" and res_zero.error_code == "ASR_CHUNK_FAILED"
-    assert existing_zero_srt.read_text(encoding="utf-8") == "1\n00:00:00,000 --> 00:00:02,000\n既存の手動字幕\n"
-    store.close()
-
-
-def test_cli_run_holds_workspace_instance_lock_during_execution(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    from types import SimpleNamespace
-
-    from core.paths import WorkspaceInstanceLock
-
-    ws = WorkspacePaths(tmp_path / "cli_lock_ws")
-    video = tmp_path / "sample-a.mp4"
-    video.write_bytes(b"v")
-    observed_peers: list[int] = []
-
-    def _fake_execute(self: PipelineRunner, jid: str, **_kw: Any) -> Any:
-        observed_peers.append(WorkspaceInstanceLock(ws).active_peer_count())
-        return SimpleNamespace(job_id=jid, status="done")
-
-    monkeypatch.setattr(PipelineRunner, "execute_job", _fake_execute)
-    rc = run_cli(["run", str(video), "--json"], paths=ws)
-    assert rc == 0
-    assert observed_peers == [1]
-    assert WorkspaceInstanceLock(ws).active_peer_count() == 0
-
-    # When failed_job_ids cannot be read (e.g., locked DB), CLI releases its slot without sweeping tmp/jobs/.
-    retained = ws.jobs_tmp_dir / "failed-job" / "audio" / "keep.wav"
-    retained.parent.mkdir(parents=True, exist_ok=True)
-    retained.write_bytes(b"keep")
-    monkeypatch.setattr(JobStore, "failed_job_ids", lambda self: (_ for _ in ()).throw(OSError("db locked")))
-    assert run_cli(["run", str(video), "--json"], paths=ws) == 0
-    assert retained.is_file()
-    assert WorkspaceInstanceLock(ws).active_peer_count() == 0
-
-
-def test_asr_worker_skips_truncated_seam_repair_without_caching(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    from types import SimpleNamespace
-
-    from asr import worker as worker_mod
-    from asr.chunking import AudioChunkSpec
-
-    ws = WorkspacePaths(tmp_path / "asr_seam_ws")
-    ws.ensure_runtime_dirs()
-    wav0, wav1 = tmp_path / "s0.wav", tmp_path / "s1.wav"
-    wav0.write_bytes(b"RIFF0")
-    wav1.write_bytes(b"RIFF1")
-    pair = SimpleNamespace(model_path=wav0, mmproj_path=wav1, model_sha256="msha", mmproj_sha256="psha")
-    mgr = worker_mod.AsrWorkerManager(ws, gpu=translator_mod.GpuCoordinator())
-    monkeypatch.setattr(worker_mod, "require_cuda_gpu", lambda **_kw: None)
-    monkeypatch.setattr(worker_mod, "ensure_llama_runtime", lambda *_a, **_kw: tmp_path)
-    monkeypatch.setattr(worker_mod, "inspect_local_asr_pair", lambda *_a, **_kw: pair)
-    monkeypatch.setattr(worker_mod, "ensure_asr_model_pair", lambda *_a, **_kw: pair)
-    monkeypatch.setattr(worker_mod, "has_boundary_speech", lambda *_a, **_kw: True)
-    monkeypatch.setattr(worker_mod, "slice_seam_window_wav", lambda _l, _r, out, **_kw: (out.write_bytes(b"S"), (2.0, 2.0, "seamsha"))[1])
-    monkeypatch.setattr(mgr, "_ensure_worker_loaded", lambda *_a, **_kw: object())
-    monkeypatch.setattr(mgr, "_schedule_idle_shutdown", lambda *_a, **_kw: None)
-
-    seam_calls = 0
-
-    def _fake_send(_proc: Any, payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
-        nonlocal seam_calls
-        wp = payload["wav_path"]
-        if wp == str(wav0):
-            return {"ok": True, "segments": [{"start": 8.5, "end": 10.0, "text": "前半", "speaker": "S01"}]}
-        if wp == str(wav1):
-            return {"ok": True, "segments": [{"start": 0.0, "end": 1.5, "text": "后半", "speaker": "S01"}]}
-        seam_calls += 1
-        return {
-            "ok": True,
-            "segments": [{"start": 0.5, "end": 3.5, "text": "截断错句", "speaker": "S01"}],
-            "truncated_at_cap": True,
-            "loop_detected": False,
-        }
-
-    monkeypatch.setattr(mgr, "_send_command", _fake_send)
-    chunks = [
-        AudioChunkSpec(index=0, start_s=0.0, end_s=10.0, duration_s=10.0, wav_path=wav0, pcm_sha256="c0", cut_kind="valley"),
-        AudioChunkSpec(index=1, start_s=10.0, end_s=20.0, duration_s=10.0, wav_path=wav1, pcm_sha256="c1", cut_kind="end"),
-    ]
-    snap = SettingsManager(ws).current()
-    texts1 = [seg["text"] for seg in mgr.transcribe_chunks(chunks, snap)]
-    texts2 = [seg["text"] for seg in mgr.transcribe_chunks(chunks, snap)]
-    assert texts1 == ["前半", "后半"]
-    assert texts2 == ["前半", "后半"]
-    assert seam_calls == 2
-
-
-def test_reexport_retranslate_srt_import_and_cli_on_exists(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    from core.errors import AppError
-    from pipeline.publisher import publish_job_outputs, reexport_from_generation
-
-    ws = WorkspacePaths(tmp_path / "reuse_ws")
-    ws.ensure_runtime_dirs()
-    settings = SettingsManager(ws)
-    store = JobStore(ws.web_db_path)
-    runner = PipelineRunner(ws, settings, store)
-
-    # 1. Publish a `ja_only` generation and verify re-export rules + retranslate skipping ASR.
-    video = tmp_path / "sample-a.mp4"
-    video.write_bytes(b"fake-mp4")
-    ja_pub = publish_job_outputs(
-        ws,
-        job_id="orig-ja",
-        run_id="r1",
-        video_path=video,
-        target_srt_path=tmp_path / "sample-a.ja.srt",
-        mode="ja_only",
-        target_lang="简体中文",
-        cues=[{"start": 0.5, "end": 2.5, "speaker": "S01", "text": "おはよう。"}],
-        translations=None,
-        run_log_path=None,
-    )
-    with pytest.raises(AppError) as ei:
-        reexport_from_generation(ja_pub.generation_dir, mode="zh", target_srt_path=tmp_path / "sample-a.srt")
-    assert ei.value.code == "NO_TRANSLATION_IN_ARCHIVE"
-
-    # Retranslate skips ASR completely (assert ASR fails if touched!) and produces a new generation.
-    monkeypatch.setattr(
-        runner.asr_worker,
-        "transcribe_chunks",
-        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("ASR must not run for retranslate/srt")),
-    )
-    monkeypatch.setattr(runner.translator, "translate_cues", lambda cues, *_a, **_kw: [f"译:{c['text']}" for c in cues])
-
-    ids_rt, _, _ = store.submit_batch(
-        [
-            NewJobRequest(
-                video_path=video,
-                output_dir="",
-                mode="bilingual",
-                target_lang="简体中文",
-                backend="llamacpp",
-                job_kind="retranslate",
-                source_generation_dir=str(ja_pub.generation_dir),
-            )
-        ]
-    )
-    res_rt = runner.execute_job(ids_rt[0])
-    assert res_rt is not None and res_rt.status == "done" and res_rt.cue_count == 1
-    out_bi = (tmp_path / "sample-a.srt").read_text(encoding="utf-8")
-    assert "おはよう\n译:おはよう" in out_bi
-    # Original ja_only generation remains untouched on disk.
-    assert (ja_pub.generation_dir / "manifest.json").is_file()
-
-    # Re-export from the new bilingual generation to zh-only in another folder without GPU.
-    rec_rt, _, _, _ = store.get_job(ids_rt[0])
-    assert rec_rt is not None and rec_rt["archive_available"] is True and rec_rt["archive_has_translation"] is True
-    alt_zh = tmp_path / "other" / "sample-a.srt"
-    exported_p, cnt = reexport_from_generation(Path(rec_rt["generation_dir"]), mode="zh", target_srt_path=alt_zh)
-    assert exported_p == alt_zh.resolve() and cnt == 1
-    alt_txt = alt_zh.read_text(encoding="utf-8")
-    assert "译:おはよう" in alt_txt and "おはよう\n译:" not in alt_txt
-
-    # 2. Import standalone Japanese SRT -> skips ASR, writes safe `sample-c.zh.srt` without overwriting source.
-    src_srt = tmp_path / "sample-c.srt"
-    src_srt_raw = "1\n00:00:01,000 --> 00:00:03,000\nただいま。\n"
-    src_srt.write_text(src_srt_raw, encoding="utf-8")
-    ids_srt, _, _ = store.submit_batch(
-        [
-            NewJobRequest(
-                video_path=src_srt,
-                output_dir="",
-                mode="zh",
-                target_lang="简体中文",
-                backend="llamacpp",
-                job_kind="srt",
-            )
-        ]
-    )
-    res_srt = runner.execute_job(ids_srt[0])
-    assert res_srt is not None and res_srt.status == "done" and res_srt.cue_count == 1
-    assert Path(res_srt.srt_path).name == "sample-c.zh.srt"
-    assert src_srt.read_text(encoding="utf-8") == src_srt_raw
-    assert "译:ただいま" in Path(res_srt.srt_path).read_text(encoding="utf-8")
-    store.close()
-
-    # 3. CLI `run --on-exists skip` and `--on-exists rename` with SRT input.
-    cli_ws = WorkspacePaths(tmp_path / "cli_on_exists_ws")
-    monkeypatch.setattr(
-        PipelineRunner,
-        "execute_job",
-        lambda self, jid, **_kw: self.store.finish_run(
-            jid,
-            self.store.get_job(jid)[0]["run_id"],
-            status="done",
-            subtitle_cue_count=1,
-        )
-        and None,
-    )
-    # `sample-c.zh.srt` already exists -> `--on-exists skip` skips cleanly.
-    assert run_cli(["run", str(src_srt), "--mode", "zh", "--on-exists", "skip"], paths=cli_ws) == 0
-    # `--on-exists rename` submits with numbered output `sample-c.zh.1.srt`.
-    assert run_cli(["run", str(src_srt), "--mode", "zh", "--on-exists", "rename"], paths=cli_ws) == 0
-    st_cli = JobStore(cli_ws.web_db_path)
-    try:
-        jobs_cli, _, _ = st_cli.list_jobs()
-        assert len(jobs_cli) == 1
-        assert Path(jobs_cli[0]["output_path"]).name == "sample-c.zh.1.srt"
-        assert jobs_cli[0]["job_kind"] == "srt"
-    finally:
-        st_cli.close()
 
 
 def test_publish_policy_protects_mid_queue_files_and_multitrack_a0_wav(
@@ -1863,8 +1271,7 @@ def test_vulkan_vram_planner_server_flags_and_cli_doctor(
         vendor="amd",
     )
     monkeypatch.setattr(gpu_mod, "probe_nvidia_gpus", lambda: [])
-    monkeypatch.setattr(vram_mod, "probe_nvidia_gpus", lambda: [])
-    monkeypatch.setattr(vram_mod, "probe_amd_gpus", lambda: [amd_8g])
+    monkeypatch.setattr(vram_mod, "probe_gpus", lambda _s=None: [amd_8g])
     plan_vk8 = plan_llama_vram(tmp_path / "missing.gguf", snap)
     assert plan_vk8.ctx_per_slot == 2048 and 2 <= plan_vk8.parallel <= 5
 
@@ -1877,7 +1284,7 @@ def test_vulkan_vram_planner_server_flags_and_cli_doctor(
         backend="vulkan",
         vendor="amd",
     )
-    monkeypatch.setattr(vram_mod, "probe_amd_gpus", lambda: [amd_16g])
+    monkeypatch.setattr(vram_mod, "probe_gpus", lambda _s=None: [amd_16g])
     plan_vk16 = plan_llama_vram(tmp_path / "missing.gguf", snap)
     assert plan_vk16.parallel == 8 and plan_vk16.ctx_per_slot == 2048
     plan_vk16_manual = plan_llama_vram(tmp_path / "missing.gguf", snap.with_overrides(LOCAL_TRANSLATION_PARALLEL=16))
@@ -1893,13 +1300,12 @@ def test_vulkan_vram_planner_server_flags_and_cli_doctor(
         backend="vulkan",
         vendor="amd",
     )
-    monkeypatch.setattr(vram_mod, "probe_amd_gpus", lambda: [amd_tight])
+    monkeypatch.setattr(vram_mod, "probe_gpus", lambda _s=None: [amd_tight])
     with pytest.raises(FatalCudaError, match="可用显存不足"):
         plan_llama_vram(tmp_path / "missing.gguf", snap)
 
     # Explicit `device=` bypasses redundant DXGI/nvidia-smi probing and uses the passed GPU directly.
-    monkeypatch.setattr(vram_mod, "probe_nvidia_gpus", lambda: [])
-    monkeypatch.setattr(vram_mod, "probe_amd_gpus", lambda: [])
+    monkeypatch.setattr(vram_mod, "probe_gpus", lambda _s=None: [])
     plan_direct = plan_llama_vram(tmp_path / "missing.gguf", snap, device=amd_16g)
     assert plan_direct.parallel == 8 and plan_direct.ctx_per_slot == 2048
 
@@ -1931,8 +1337,8 @@ def test_vulkan_vram_planner_server_flags_and_cli_doctor(
     fake_gguf = ws.models_dir / "fake-hymt3.gguf"
     fake_gguf.write_bytes(b"GGUF")
 
-    # Keep DXGI probe empty during server launch to prove VRAM planning consumes the live selected ggml device.
-    monkeypatch.setattr(vram_mod, "probe_amd_gpus", lambda: [])
+    # Keep GPU probe empty during server launch to prove VRAM planning consumes the live selected ggml device.
+    monkeypatch.setattr(vram_mod, "probe_gpus", lambda _s=None: [])
     monkeypatch.setattr(ls_mod, "ensure_llama_runtime", lambda *_a, **_kw: rt_dir)
     monkeypatch.setattr(ls_mod, "resolve_gguf_files", lambda *_a, **_kw: [fake_gguf])
 
@@ -2077,7 +1483,7 @@ def test_nas_safe_non_dot_temp_files_hidden_attr_clear_and_reexport_strip_punctu
         ctypes.windll.kernel32.SetFileAttributesW(str(out_srt), 0x2)
         assert (int(ctypes.windll.kernel32.GetFileAttributesW(str(out_srt))) & 0x2) != 0
 
-    pub_mod.write_srt_with_policy(b"1\n00:00:00,500 --> 00:00:02,000\nhello\n", out_srt, run_id="r1")
+    pub_mod.write_srt_with_policy(b"1\n00:00:00,500 --> 00:00:02,000\nhello\n", out_srt)
     assert seen_tmp_names and all(not name.startswith(".") for name in seen_tmp_names)
     if os.name == "nt":
         attrs = int(ctypes.windll.kernel32.GetFileAttributesW(str(out_srt)))
@@ -2176,888 +1582,243 @@ def test_multilingual_source_lang_prompt_audio_cache_and_formatting(tmp_path: Pa
     assert format_ja_cue("本当に?", source_lang="") == "本当に？"
 
 
-def test_cli_agent_native_run_config_jobs_models_storage(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+def test_runner_sequential_audio_progress_and_unexpected_traceback_logging(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    import bootstrap
-    import cli as cli_mod
-    import launcher
-    from core.model_updater import AsrModelPairInfo
-    from pipeline import publisher as pub_mod
-    from pipeline.runner import JobRunResult
+    import pipeline.runner as runner_mod
+    from core.events import EventBus, StageId
+    from core.media import AudioStreamInfo, MediaProbeInfo
 
-    expected_subs = frozenset({"run", "doctor", "config", "jobs", "models", "storage"})
-    assert bootstrap.CLI_PASSTHROUGH_SUBCOMMANDS == expected_subs
-    assert launcher.CLI_SUBCOMMANDS == expected_subs
-
-    ws = WorkspacePaths(tmp_path / "agent_cli_ws")
+    ws = WorkspacePaths(tmp_path / "runner_diag_ws")
     ws.ensure_runtime_dirs()
+    settings = SettingsManager(ws)
+    store = JobStore(ws.web_db_path)
+    bus = EventBus()
+    events: list[Any] = []
+    bus.subscribe_sync(events.append)
+    runner = PipelineRunner(ws, settings, store, event_bus=bus)
 
-    # 1. `config schema --json`, `config set`, `config reset`, and JSON error envelopes (including argparse errors).
-    assert run_cli(["config", "schema", "--json"], paths=ws) == 0
-    schema_out = json.loads(capsys.readouterr().out)
-    assert schema_out["ok"] is True
-    by_key = {item["key"]: item for item in schema_out["settings"]}
-    assert "ASR_SOURCE_LANG" in by_key and "SUBTITLE_STRIP_PUNCTUATION" in by_key
-    assert by_key["API_KEY"]["secret"] is True and by_key["API_KEY"]["default"] == ""
+    # 1. MP4 with real video enables sequential_video_read and formats extracting progress as `提取音频 45%`.
+    vid_mp4 = tmp_path / "sample-seq.mp4"
+    vid_mp4.write_bytes(b"fake-mp4")
+    seen_extract_kw: dict[str, Any] = {}
 
-    assert run_cli(["config", "set", "ASR_SOURCE_LANG=en", "TARGET_LANG=English", "--json"], paths=ws) == 0
-    set_out = json.loads(capsys.readouterr().out)
-    assert set_out["settings"]["ASR_SOURCE_LANG"] == "en"
-    assert set_out["settings"]["TARGET_LANG"] == "English"
-
-    assert run_cli(["config", "reset", "ASR_SOURCE_LANG", "TARGET_LANG", "--json"], paths=ws) == 0
-    rst_out = json.loads(capsys.readouterr().out)
-    assert rst_out["settings"]["ASR_SOURCE_LANG"] == ""
-    assert rst_out["settings"]["TARGET_LANG"] == "简体中文"
-    assert rst_out["reset_keys"] == ["ASR_SOURCE_LANG", "TARGET_LANG"]
-
-    assert run_cli(["config", "set", "UNKNOWN_KEY=1", "--json"], paths=ws) == 2
-    err_cfg = json.loads(capsys.readouterr().out)
-    assert err_cfg["ok"] is False and err_cfg["code"] == "UNKNOWN_SETTING"
-
-    assert run_cli(["run", "--totally-invalid-flag", "--json"], paths=ws) == 2
-    err_arg = json.loads(capsys.readouterr().out)
-    assert err_arg["ok"] is False and err_arg["code"] == "INVALID_ARGS"
-
-    # 2. `run`: directory expansion (non-recursive & --recursive), ignores sibling .srt, `--dry-run --json`.
-    media_dir = tmp_path / "batch_media"
-    sub_dir = media_dir / "nested"
-    sub_dir.mkdir(parents=True)
-    v1 = media_dir / "sample-a.mp4"
-    v2 = sub_dir / "sample-b.mkv"
-    sibling_srt = media_dir / "sample-a.srt"
-    v1.write_bytes(b"v1")
-    v2.write_bytes(b"v2")
-    sibling_srt.write_text("1\n00:00:00,500 --> 00:00:01,500\nexisting\n", encoding="utf-8")
-
-    assert run_cli(["run", str(media_dir), "--on-exists", "skip", "--dry-run", "--json"], paths=ws) == 0
-    dry_flat = json.loads(capsys.readouterr().out)
-    assert dry_flat["ok"] is True and dry_flat["dry_run"] is True
-    assert len(dry_flat["items"]) == 1
-    assert Path(dry_flat["items"][0]["input_path"]) == v1.resolve()
-    assert dry_flat["items"][0]["skipped"] is True
-
-    assert run_cli(["run", str(media_dir), "--recursive", "--on-exists", "skip", "--dry-run", "--json"], paths=ws) == 0
-    dry_rec = json.loads(capsys.readouterr().out)
-    assert [Path(it["input_path"]).name for it in dry_rec["items"]] == ["sample-a.mp4", "sample-b.mkv"]
-
-    # 3. `run` single-input `--output` + non-mutating per-run overrides (incl. ASR lang/model, glossary file, --set).
-    glossary_file = tmp_path / "terms.txt"
-    glossary_file.write_text("Alice-爱丽丝\n", encoding="utf-8")
-    custom_out = tmp_path / "custom_out" / "sample-a.custom.srt"
-    captured_overrides: list[dict[str, Any]] = []
-    captured_jobs: list[dict[str, Any]] = []
-
-    def _capture_exec(self: PipelineRunner, job_id: str, **kw: Any) -> JobRunResult:
-        claimed = dict(kw.get("claimed_job") or {})
-        captured_overrides.append(dict(kw.get("snapshot_overrides") or {}))
-        captured_jobs.append(claimed)
-        run_id = str(claimed.get("run_id") or "r-ov")
-        self.store.finish_run(
-            job_id,
-            run_id,
-            status="done",
-            subtitle_cue_count=2,
-            duration_s=0.2,
-        )
-        return JobRunResult(
-            job_id=job_id,
-            run_id=run_id,
-            status="done",
-            srt_path=str(custom_out),
-            cue_count=2,
-            duration_s=0.2,
-        )
-
-    monkeypatch.setattr(PipelineRunner, "execute_job", _capture_exec)
-    cfg_before = ws.config_file.read_text(encoding="utf-8") if ws.config_file.is_file() else ""
-    rc_ov = run_cli(
-        [
-            "run",
-            str(v1),
-            "--output",
-            str(custom_out),
-            "--source-lang",
-            "en",
-            "--asr-repo",
-            "OpenMOSS-Team/MOSS-Transcribe-Diarize-GGUF",
-            "--asr-model",
-            "MOSS-Transcribe-Diarize-BF16.gguf",
-            "--asr-mmproj",
-            "mmproj-MOSS-Transcribe-Diarize-BF16.gguf",
-            "--asr-prompt",
-            "Transcribe English",
-            "--hotwords",
-            "Alice",
-            "--model",
-            "Hy-MT3-7B-Q8_0.gguf",
-            "--style",
-            "自然口语",
-            "--glossary-file",
-            str(glossary_file),
-            "--filter-vocalisations",
-            "--strip-punctuation",
-            "--set",
-            "SUBTITLE_MAX_SOURCE_CHARS=64",
-            "--json",
-        ],
-        paths=ws,
-    )
-    assert rc_ov == 0
-    _ = capsys.readouterr()
-    assert len(captured_overrides) == 1
-    ov = captured_overrides[0]
-    assert ov["ASR_SOURCE_LANG"] == "en"
-    assert ov["ASR_MODEL_REPO"] == "OpenMOSS-Team/MOSS-Transcribe-Diarize-GGUF"
-    assert ov["ASR_MODEL_FILE"] == "MOSS-Transcribe-Diarize-BF16.gguf"
-    assert ov["ASR_MMPROJ_FILE"] == "mmproj-MOSS-Transcribe-Diarize-BF16.gguf"
-    assert ov["ASR_PROMPT"] == "Transcribe English"
-    assert ov["ASR_HOTWORDS"] == "Alice"
-    assert ov["LOCAL_TRANSLATION_MODEL_FILE"] == "Hy-MT3-7B-Q8_0.gguf"
-    assert ov["TRANSLATION_STYLE"] == "自然口语"
-    assert "Alice-爱丽丝" in ov["TRANSLATION_CUSTOM_GLOSSARY"]
-    assert ov["SUBTITLE_FILTER_VOCALISATIONS"] == "1"
-    assert ov["SUBTITLE_STRIP_PUNCTUATION"] == "1"
-    assert ov["SUBTITLE_MAX_SOURCE_CHARS"] == "64"
-    assert Path(captured_jobs[0]["output_path"]) == custom_out.resolve()
-    # Config on disk must NOT have been mutated by per-run flags.
-    assert (ws.config_file.read_text(encoding="utf-8") if ws.config_file.is_file() else "") == cfg_before
-
-    # 4. `jobs list / show / subtitles / reexport / retranslate` against a real archived job.
-    store = JobStore(ws.web_db_path, recover_interrupted=False)
-    try:
-        ids, _, _ = store.submit_batch(
-            [
-                NewJobRequest(
-                    video_path=v2,
-                    output_dir=str(tmp_path),
-                    mode="bilingual",
-                    target_lang="简体中文",
-                    backend="llamacpp",
-                )
-            ]
-        )
-        done_jid = ids[0]
-        started = store.start_run(done_jid)
-        assert started is not None
-        pub = pub_mod.publish_job_outputs(
-            ws,
-            job_id=done_jid,
-            run_id=str(started["run_id"]),
-            video_path=v2,
-            target_srt_path=Path(started["output_path"]),
-            mode="bilingual",
-            target_lang="简体中文",
-            cues=[{"start": 1.0, "end": 3.0, "speaker": "S01", "text": "本当に？"}],
-            translations=["真的吗？！"],
-            run_log_path=None,
-        )
-        store.finish_run(
-            done_jid,
-            str(started["run_id"]),
-            status="done",
-            subtitle_cue_count=pub.cue_count,
-            duration_s=1.2,
-            generation_dir=str(pub.generation_dir),
-        )
-    finally:
-        store.close()
-
-    assert run_cli(["jobs", "list", "--status", "done", "--json"], paths=ws) == 0
-    jlist = json.loads(capsys.readouterr().out)
-    assert jlist["ok"] is True and any(j["job_id"] == done_jid for j in jlist["jobs"])
-
-    assert run_cli(["jobs", "show", done_jid, "--json"], paths=ws) == 0
-    jshow = json.loads(capsys.readouterr().out)
-    assert jshow["ok"] is True and jshow["job"]["archive_available"] is True
-
-    assert run_cli(["jobs", "subtitles", done_jid, "--json"], paths=ws) == 0
-    jsub = json.loads(capsys.readouterr().out)
-    assert jsub["schema_version"] == 1
-    assert jsub["cue_count"] == 1 and jsub["cues"][0]["ja"] == "本当に？" and jsub["cues"][0]["translation"] == "真的吗？！"
-
-    reexp_target = tmp_path / "reexported_clean.srt"
-    assert (
-        run_cli(
-            [
-                "jobs",
-                "reexport",
-                done_jid,
-                "--mode",
-                "zh",
-                "--strip-punctuation",
-                "--output",
-                str(reexp_target),
-                "--json",
-            ],
-            paths=ws,
-        )
-        == 0
-    )
-    jrex = json.loads(capsys.readouterr().out)
-    assert jrex["ok"] is True and jrex["cue_count"] == 1
-    reexp_txt = reexp_target.read_text(encoding="utf-8")
-    assert "真的吗" in reexp_txt and "？" not in reexp_txt and "！" not in reexp_txt
-
-    assert (
-        run_cli(
-            ["jobs", "retranslate", done_jid, "--mode", "zh", "--target-lang", "English", "--dry-run", "--json"],
-            paths=ws,
-        )
-        == 0
-    )
-    jrt_dry = json.loads(capsys.readouterr().out)
-    assert jrt_dry["ok"] is True and jrt_dry["dry_run"] is True and jrt_dry["source_job_id"] == done_jid
-
-    captured_overrides.clear()
-    captured_jobs.clear()
-    assert (
-        run_cli(
-            [
-                "jobs",
-                "retranslate",
-                done_jid,
-                "--mode",
-                "zh",
-                "--target-lang",
-                "English",
-                "--style",
-                "concise",
-                "--json",
-            ],
-            paths=ws,
-        )
-        == 0
-    )
-    _ = capsys.readouterr()
-    assert captured_jobs and captured_jobs[0]["job_kind"] == "retranslate"
-    assert Path(captured_jobs[0]["source_generation_dir"]) == pub.generation_dir
-    assert captured_overrides[0]["TRANSLATION_STYLE"] == "concise"
-
-    # 5. `models status --json` and `models prepare --ja-only --json`.
-    assert run_cli(["models", "status", "--json"], paths=ws) == 0
-    mstat = json.loads(capsys.readouterr().out)
-    assert mstat["ok"] is True and "runtime" in mstat and "asr" in mstat and "local_llm" in mstat
-
+    aud0 = AudioStreamInfo(stream_index=1, audio_ordinal=0, language="jpn", duration_s=98.5)
     monkeypatch.setattr(
-        cli_mod,
-        "ensure_llama_runtime",
-        lambda p, s, **kw: (kw["on_status"]("runtime ok"), p.runtime_llama_dir)[1],
-    )
-    monkeypatch.setattr(
-        cli_mod,
-        "ensure_asr_model_pair",
-        lambda p, s, **kw: (
-            kw["on_status"]("asr ok"),
-            AsrModelPairInfo("repo", "m.gguf", "p.gguf", p.models_dir / "m.gguf", p.models_dir / "p.gguf", "a", "b"),
-        )[1],
-    )
-    assert run_cli(["models", "prepare", "--ja-only", "--json"], paths=ws) == 0
-    prep_lines = [json.loads(ln) for ln in capsys.readouterr().out.splitlines() if ln.strip()]
-    assert [ev["kind"] for ev in prep_lines] == ["log", "log", "summary"]
-    assert prep_lines[-1]["ok"] is True and prep_lines[-1]["local_llm"]["prepared"] is False
-
-    # 6. `storage summary --json` & `storage clean` (`--yes` guard + inflight guard + recommended clean).
-    stale_tmp = ws.chunks_tmp_dir / "old.tmp"
-    stale_tmp.parent.mkdir(parents=True, exist_ok=True)
-    stale_tmp.write_bytes(b"T" * 1024)
-    assert run_cli(["storage", "summary", "--json"], paths=ws) == 0
-    ssum = json.loads(capsys.readouterr().out)
-    assert ssum["ok"] is True and ssum["recommended_bytes"] >= 1024
-
-    assert run_cli(["storage", "clean", "--recommended", "--json"], paths=ws) == 2
-    err_yes = json.loads(capsys.readouterr().out)
-    assert err_yes["ok"] is False and err_yes["code"] == "CONFIRMATION_REQUIRED"
-
-    # Inflight queued job blocks storage clean.
-    inflight_store = JobStore(ws.web_db_path, recover_interrupted=False)
-    try:
-        q_ids, _, _ = inflight_store.submit_batch(
-            [
-                NewJobRequest(
-                    video_path=v1,
-                    output_dir=str(tmp_path / "inflight_out"),
-                    mode="zh",
-                    target_lang="简体中文",
-                    backend="llamacpp",
-                )
-            ]
-        )
-        q_jid = q_ids[0]
-        assert run_cli(["storage", "clean", "--recommended", "--yes", "--json"], paths=ws) == 2
-        err_inf = json.loads(capsys.readouterr().out)
-        assert err_inf["ok"] is False and err_inf["code"] == "JOBS_INFLIGHT"
-        inflight_store.request_cancel(q_jid)
-    finally:
-        inflight_store.close()
-
-    assert run_cli(["storage", "clean", "--recommended", "--yes", "--json"], paths=ws) == 0
-    sclean = json.loads(capsys.readouterr().out)
-    assert sclean["ok"] is True and sclean["freed_bytes"] >= 1024
-    assert not stale_tmp.exists()
-
-
-def test_cli_and_pipeline_audit_fixes(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    import cli as cli_mod
-    from core.errors import AppError
-    from core.media import AudioStreamInfo, select_preferred_audio_stream
-    from core.model_updater import AsrModelPairInfo
-    from core.paths import WorkspaceInstanceLock
-    from pipeline import publisher as pub_mod
-
-    ws = WorkspacePaths(tmp_path / "audit_cli_ws")
-    ws.ensure_runtime_dirs()
-
-    video = tmp_path / "sample-a.mp4"
-    video.write_bytes(b"ORIGINAL-MP4-BYTES")
-    sibling_srt = tmp_path / "sample-a.srt"
-    sibling_srt.write_text("1\n00:00:00,500 --> 00:00:01,500\n无关原有字幕\n", encoding="utf-8")
-
-    # P1-1: `--output` must end with `.srt` and cannot overwrite the source video.
-    assert run_cli(["run", str(video), "--output", str(video), "--json"], paths=ws) == 2
-    err_mp4 = json.loads(capsys.readouterr().out)
-    assert err_mp4["ok"] is False and err_mp4["code"] == "INVALID_ARGS"
-    assert video.read_bytes() == b"ORIGINAL-MP4-BYTES"
-
-    assert run_cli(["run", str(video), "--output", str(tmp_path / "out.txt"), "--json"], paths=ws) == 2
-    err_txt = json.loads(capsys.readouterr().out)
-    assert err_txt["ok"] is False and err_txt["code"] == "INVALID_ARGS"
-
-    # P1-2 & P2-1: `--dry-run --json` masks secrets and `--set TRANSLATION_BACKEND=openai` works without TypeError.
-    secret_val = "sk-very-secret-test-key-98765"
-    assert (
-        run_cli(
-            [
-                "run",
-                str(video),
-                "--set",
-                f"API_KEY={secret_val}",
-                "--set",
-                "TRANSLATION_BACKEND=openai",
-                "--model",
-                "gpt-test-model",
-                "--dry-run",
-                "--json",
-            ],
-            paths=ws,
-        )
-        == 0
-    )
-    raw_dry = capsys.readouterr().out
-    assert secret_val not in raw_dry
-    dry_data = json.loads(raw_dry)
-    assert dry_data["ok"] is True
-    assert dry_data["backend"] == "openai"
-    assert dry_data["overrides"]["LLM_MODEL_NAME"] == "gpt-test-model"
-    assert dry_data["overrides"]["API_KEY"] == "sk-v...8765"
-
-    # Invalid backend via `--set TRANSLATION_BACKEND=bogus` yields structured JSON exit 2.
-    assert run_cli(["run", str(video), "--set", "TRANSLATION_BACKEND=bogus", "--dry-run", "--json"], paths=ws) == 2
-    err_bk = json.loads(capsys.readouterr().out)
-    assert err_bk["ok"] is False and err_bk["code"] == "INVALID_ARGS"
-
-    # `models prepare --set TRANSLATION_BACKEND=openai` also works without duplicate-kwarg TypeError.
-    monkeypatch.setattr(cli_mod, "ensure_llama_runtime", lambda p, _s, **_kw: p.runtime_llama_dir)
-    monkeypatch.setattr(
-        cli_mod,
-        "ensure_asr_model_pair",
-        lambda p, _s, **_kw: AsrModelPairInfo(
-            "repo", "m.gguf", "p.gguf", p.models_dir / "m.gguf", p.models_dir / "p.gguf", "a", "b"
+        runner_mod,
+        "probe_media_info",
+        lambda *_a, **_kw: MediaProbeInfo(
+            duration_s=100.0,
+            audio_streams=(aud0,),
+            selected_audio=aud0,
+            format_name="mov,mp4,m4a,3gp,3g2,mj2",
+            has_video_stream=True,
         ),
     )
-    assert run_cli(["models", "prepare", "--set", "TRANSLATION_BACKEND=openai", "--json"], paths=ws) == 0
-    prep_summary = json.loads(capsys.readouterr().out.splitlines()[-1])
-    assert prep_summary["ok"] is True and prep_summary["backend"] == "openai"
 
-    # Jobs exported to a custom path keep the chosen name with explicit overwrite.
-    #       and does NOT clobber unrelated `sample-a.srt` next to the video!
-    custom_dir = tmp_path / "custom_dest"
-    custom_dir.mkdir()
-    custom_srt = custom_dir / "my-special.srt"
-    store = JobStore(ws.web_db_path, recover_interrupted=False)
-    try:
-        ids, _, _ = store.submit_batch(
-            [
-                NewJobRequest(
-                    video_path=video,
-                    output_dir="",
-                    mode="zh",
-                    target_lang="简体中文",
-                    backend="llamacpp",
-                    explicit_output_srt=str(custom_srt),
-                )
-            ]
-        )
-        custom_jid = ids[0]
-        started = store.start_run(custom_jid)
-        assert started is not None
-        pub = pub_mod.publish_job_outputs(
-            ws,
-            job_id=custom_jid,
-            run_id=str(started["run_id"]),
-            video_path=video,
-            target_srt_path=custom_srt,
-            mode="zh",
-            target_lang="简体中文",
-            cues=[{"start": 1.0, "end": 3.0, "speaker": "S01", "text": "Are you ready?"}],
-            translations=["准备好了吗？"],
-            run_log_path=None,
-            metadata={"source_lang": "en"},
-            source_lang="en",
-        )
-        store.finish_run(
-            custom_jid,
-            str(started["run_id"]),
-            status="done",
-            subtitle_cue_count=pub.cue_count,
-            duration_s=1.0,
-            generation_dir=str(pub.generation_dir),
-        )
-    finally:
-        store.close()
+    def _fake_extract_prog(_v: Path, out_wav: Path, **kw: Any) -> Path:
+        seen_extract_kw.update(kw)
+        on_prog = kw.get("on_progress")
+        if on_prog is not None:
+            on_prog(0.45)
+            on_prog(1.0)
+        out_wav.parent.mkdir(parents=True, exist_ok=True)
+        with wave.open(str(out_wav), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(np.zeros(16000 * 3, dtype=np.int16).tobytes())
+        return out_wav
 
-    assert run_cli(["jobs", "reexport", custom_jid, "--strip-punctuation", "--on-exists", "overwrite", "--json"], paths=ws) == 0
-    rex = json.loads(capsys.readouterr().out)
-    assert rex["ok"] is True and Path(rex["output_path"]) == custom_srt.resolve()
-    assert "准备好了吗" in custom_srt.read_text(encoding="utf-8") and "？" not in custom_srt.read_text(encoding="utf-8")
-    assert "无关原有字幕" in sibling_srt.read_text(encoding="utf-8")
-
-    # P1-2 & P2-1 on `jobs retranslate --dry-run --json` as well.
-    assert (
-        run_cli(
-            [
-                "jobs",
-                "retranslate",
-                custom_jid,
-                "--set",
-                f"API_KEY={secret_val}",
-                "--set",
-                "TRANSLATION_BACKEND=openai",
-                "--dry-run",
-                "--json",
-            ],
-            paths=ws,
-        )
-        == 0
+    monkeypatch.setattr(runner_mod, "extract_audio_16k_wav", _fake_extract_prog)
+    monkeypatch.setattr(
+        runner.asr_worker,
+        "transcribe_chunks",
+        lambda *_a, **_kw: [{"start": 0.2, "end": 2.0, "speaker": "S01", "text": "テスト"}],
     )
-    rt_dry_raw = capsys.readouterr().out
-    assert secret_val not in rt_dry_raw
-    rt_dry = json.loads(rt_dry_raw)
-    assert rt_dry["ok"] is True and rt_dry["backend"] == "openai"
-    assert Path(rt_dry["output_path"]) == custom_dir / "my-special.1.srt"
 
-    # P1-5: CLI `storage clean` holds `exclusive_maintenance` lock for the whole duration of `clean_storage`.
-    stale = ws.chunks_tmp_dir / "cleanme.tmp"
-    stale.parent.mkdir(parents=True, exist_ok=True)
-    stale.write_bytes(b"X" * 512)
-    real_clean = cli_mod.clean_storage
-    lock_blocked_peer: list[bool] = []
-
-    def _clean_while_probing_lock(*a: Any, **kw: Any) -> dict[str, Any]:
-        peer = WorkspaceInstanceLock(ws, gate_timeout_s=1.0)
-        try:
-            with peer.exclusive_maintenance(timeout_s=0.15):
-                lock_blocked_peer.append(False)
-        except RuntimeError:
-            lock_blocked_peer.append(True)
-        return real_clean(*a, **kw)
-
-    monkeypatch.setattr(cli_mod, "clean_storage", _clean_while_probing_lock)
-    assert run_cli(["storage", "clean", "--recommended", "--yes", "--json"], paths=ws) == 0
-    _ = capsys.readouterr()
-    assert lock_blocked_peer == [True]
-
-    # P2-3: Retranslate inherits archive `source_lang="en"` even when global config sets `ASR_SOURCE_LANG=ja`,
-    #       while still allowing explicit per-run `snapshot_overrides={"ASR_SOURCE_LANG": "fr"}`.
-    settings = SettingsManager(ws)
-    settings.save({"ASR_SOURCE_LANG": "ja"})
-    seen_source_langs: list[str] = []
-
-    def _spy_translate(self: Any, cues: list[dict[str, Any]], snapshot: Any, **_kw: Any) -> list[str]:
-        seen_source_langs.append(snapshot.asr_source_lang)
-        return ["ok" for _ in cues]
-
-    store2 = JobStore(ws.web_db_path, recover_interrupted=False)
-    try:
-        runner = PipelineRunner(ws, settings, store2)
-        monkeypatch.setattr(runner.translator, "translate_cues", _spy_translate.__get__(runner.translator))
-        rt_ids, _, _ = store2.submit_batch(
-            [
-                NewJobRequest(
-                    video_path=video,
-                    output_dir="",
-                    mode="zh",
-                    target_lang="简体中文",
-                    backend="openai",
-                    job_kind="retranslate",
-                    source_generation_dir=str(pub.generation_dir),
-                    explicit_output_srt=str(custom_dir / "rt-inherit.srt"),
-                )
-            ]
-        )
-        res_inh = runner.execute_job(rt_ids[0])
-        assert res_inh is not None and res_inh.status == "done"
-
-        rt_ids2, _, _ = store2.submit_batch(
-            [
-                NewJobRequest(
-                    video_path=video,
-                    output_dir="",
-                    mode="zh",
-                    target_lang="简体中文",
-                    backend="openai",
-                    job_kind="retranslate",
-                    source_generation_dir=str(pub.generation_dir),
-                    explicit_output_srt=str(custom_dir / "rt-override.srt"),
-                )
-            ]
-        )
-        res_ovr = runner.execute_job(rt_ids2[0], snapshot_overrides={"ASR_SOURCE_LANG": "fr"})
-        assert res_ovr is not None and res_ovr.status == "done"
-    finally:
-        store2.close()
-    assert seen_source_langs == ["en", "fr"]
-
-    # P2-4: ASCII language title keywords require word boundaries so `eng` does NOT match `Full Length`.
-    tricky_streams = (
-        AudioStreamInfo(stream_index=1, audio_ordinal=0, language="jpn", title="Full Length Audio", is_default=True),
-        AudioStreamInfo(stream_index=2, audio_ordinal=1, language="eng", title="Secondary Track", is_default=False),
+    ids, _, _ = store.submit_batch(
+        [NewJobRequest(video_path=vid_mp4, output_dir="", mode="ja_only", target_lang="简体中文", backend="llamacpp")]
     )
-    picked_en = select_preferred_audio_stream(tricky_streams, preferred_lang="en")
-    assert picked_en is not None and picked_en.audio_ordinal == 1
+    res_ok = runner.execute_job(ids[0])
+    assert res_ok is not None and res_ok.status == "done"
+    assert seen_extract_kw.get("sequential_video_read") is True
+    assert seen_extract_kw.get("duration_s") == pytest.approx(100.0)
+    assert seen_extract_kw.get("audio_duration_s") == pytest.approx(98.5)
+    extract_labels = [ev.label for ev in events if ev.kind == "job" and ev.stage == StageId.EXTRACTING_AUDIO.value]
+    assert "提取音频" in extract_labels
+    assert "提取音频 45%" in extract_labels
+    assert "提取音频 100%" in extract_labels
 
-    tricky_und = (
-        AudioStreamInfo(stream_index=1, audio_ordinal=0, language="und", title="Full Length", is_default=False),
-        AudioStreamInfo(stream_index=2, audio_ordinal=1, language="und", title="English Dub", is_default=False),
+    # 2. Unexpected non-AppError exception writes full traceback to per-job `.run.log`.
+    vid_err = tmp_path / "sample-tb.mp4"
+    vid_err.write_bytes(b"fake-err-mp4")
+    monkeypatch.setattr(
+        runner_mod,
+        "extract_audio_16k_wav",
+        lambda *_a, **_kw: (_ for _ in ()).throw(ValueError("synthetic unexpected boom")),
     )
-    picked_dub = select_preferred_audio_stream(tricky_und, preferred_lang="en")
-    assert picked_dub is not None and picked_dub.audio_ordinal == 1
-
-    # R2-1: `config set` / `config reset` serializes on `workspace.gate` and rejects while exclusive maintenance holds it.
-    maint = WorkspaceInstanceLock(ws)
-    maint.acquire()
-    try:
-        with maint.exclusive_maintenance(timeout_s=0.5):
-            assert run_cli(["config", "set", "TARGET_LANG=English", "--json"], paths=ws) == 2
-            busy_err = json.loads(capsys.readouterr().out)
-            assert busy_err["ok"] is False and busy_err["code"] == "WORKSPACE_BUSY"
-    finally:
-        maint.release(sweep_tmp=False)
-
-    # R2-3: Switching `zh` -> `bilingual` on a custom `--output` video job stays on `my-special.srt`
-    #       and does NOT clobber an unrelated `sample-a.srt` inside the custom output dir.
-    unrelated_in_custom = custom_dir / "sample-a.srt"
-    unrelated_in_custom.write_text("1\n00:00:00,500 --> 00:00:01,500\n同目录无关字幕\n", encoding="utf-8")
-    assert run_cli(["jobs", "reexport", custom_jid, "--mode", "bilingual", "--json"], paths=ws) == 0
-    rex_bi = json.loads(capsys.readouterr().out)
-    assert rex_bi["ok"] is True and Path(rex_bi["output_path"]) == custom_dir / "my-special.1.srt"
-    assert "同目录无关字幕" in unrelated_in_custom.read_text(encoding="utf-8")
-
-    assert run_cli(["jobs", "retranslate", custom_jid, "--mode", "bilingual", "--dry-run", "--json"], paths=ws) == 0
-    rt_bi = json.loads(capsys.readouterr().out)
-    assert rt_bi["ok"] is True and Path(rt_bi["output_path"]) == custom_dir / "my-special.2.srt"
-
-    # R2-4: Exporting into `outputs/` (formal archive dir) is blocked by CLI & publisher, preserving SHA-256 manifest.
-    archive_srt = pub.generation_dir / custom_srt.name
-    assert archive_srt.is_file()
-    assert run_cli(["jobs", "reexport", custom_jid, "--output", str(archive_srt), "--json"], paths=ws) == 2
-    err_arc = json.loads(capsys.readouterr().out)
-    assert err_arc["ok"] is False and err_arc["code"] == "INVALID_OUTPUT_PATH"
-    assert run_cli(["run", str(video), "--output-dir", str(ws.outputs_dir), "--dry-run", "--json"], paths=ws) == 2
-    err_od = json.loads(capsys.readouterr().out)
-    assert err_od["ok"] is False and err_od["code"] == "INVALID_OUTPUT_PATH"
-    assert pub_mod.verify_generation_dir(pub.generation_dir) is not None
-
-    # R2-5: Default/legacy Japanese archive (without `source_lang`) does NOT inherit global `ASR_SOURCE_LANG=en`.
-    legacy_pub = pub_mod.publish_job_outputs(
-        ws,
-        job_id="legacy-ja-job",
-        run_id="r-ja",
-        video_path=video,
-        target_srt_path=custom_dir / "legacy-ja.srt",
-        mode="zh",
-        target_lang="简体中文",
-        cues=[{"start": 0.5, "end": 2.0, "speaker": "S01", "text": "ありがとう。"}],
-        translations=["谢谢。"],
-        run_log_path=None,
+    ids2, _, _ = store.submit_batch(
+        [NewJobRequest(video_path=vid_err, output_dir="", mode="ja_only", target_lang="简体中文", backend="llamacpp")]
     )
-    settings.save({"ASR_SOURCE_LANG": "en"})
-    seen_source_langs.clear()
-    store3 = JobStore(ws.web_db_path, recover_interrupted=False)
-    try:
-        runner3 = PipelineRunner(ws, settings, store3)
-        monkeypatch.setattr(runner3.translator, "translate_cues", _spy_translate.__get__(runner3.translator))
-        ja_rt_ids, _, _ = store3.submit_batch(
-            [
-                NewJobRequest(
-                    video_path=video,
-                    output_dir="",
-                    mode="zh",
-                    target_lang="简体中文",
-                    backend="openai",
-                    job_kind="retranslate",
-                    source_generation_dir=str(legacy_pub.generation_dir),
-                    explicit_output_srt=str(custom_dir / "legacy-ja-rt.srt"),
-                )
-            ]
-        )
-        res_ja_rt = runner3.execute_job(ja_rt_ids[0])
-        assert res_ja_rt is not None and res_ja_rt.status == "done"
-    finally:
-        store3.close()
-    assert seen_source_langs == [""]
+    res_err = runner.execute_job(ids2[0])
+    assert res_err is not None and res_err.status == "failed" and res_err.error_code == "PIPELINE_ERROR"
+    run_log = ws.job_logs_dir / ids2[0] / f"{vid_err.stem}.run.log"
+    log_text = run_log.read_text(encoding="utf-8")
+    assert "Traceback (most recent call last):" in log_text
+    assert "ValueError: synthetic unexpected boom" in log_text
 
-    # R2-6: Non-UTF-8 `--glossary-file` returns structured JSON exit 2 error instead of UnicodeDecodeError.
-    bad_glossary = tmp_path / "gbk_terms.txt"
-    bad_glossary.write_bytes("测试-译文\n".encode("gbk"))
-    assert run_cli(["run", str(video), "--glossary-file", str(bad_glossary), "--dry-run", "--json"], paths=ws) == 2
-    err_gbk = json.loads(capsys.readouterr().out)
-    assert err_gbk["ok"] is False and err_gbk["code"] == "GLOSSARY_READ_ERROR"
-
-    # R3-1: Publisher export layer blocks writing into ANY job's archive under `outputs/` (including cross-job reexport).
-    other_archive_srt = legacy_pub.generation_dir / "legacy-ja.srt"
-    orig_other_bytes = other_archive_srt.read_bytes()
-    with pytest.raises(AppError) as exc_cross:
-        pub_mod.reexport_from_generation(
-            pub.generation_dir,
-            mode="zh",
-            target_srt_path=other_archive_srt,
-        )
-    assert exc_cross.value.code == "INVALID_OUTPUT_PATH"
-    assert other_archive_srt.read_bytes() == orig_other_bytes
-
-    pub_to_outputs = pub_mod.publish_job_outputs(
-        ws,
-        job_id="web-bad-dest",
-        run_id="r-bad",
-        video_path=video,
-        target_srt_path=other_archive_srt,
-        mode="zh",
-        target_lang="简体中文",
-        cues=[{"start": 0.5, "end": 1.5, "speaker": "S01", "text": "はい"}],
-        translations=["好的"],
-        run_log_path=None,
+    # 3. Ultra-long media (>= 3.5 GiB theoretical PCM, e.g., 47.9h) automatically targets `.pcm` instead of `.wav`.
+    vid_48h = tmp_path / "sample-48h.mp4"
+    vid_48h.write_bytes(b"fake-48h-mp4")
+    aud_48h = AudioStreamInfo(stream_index=1, audio_ordinal=0, language="jpn", duration_s=172502.64)
+    seen_48h_paths: list[Path] = []
+    monkeypatch.setattr(
+        runner_mod,
+        "probe_media_info",
+        lambda *_a, **_kw: MediaProbeInfo(
+            duration_s=172502.64,
+            audio_streams=(aud_48h,),
+            selected_audio=aud_48h,
+            format_name="mov,mp4,m4a,3gp,3g2,mj2",
+            has_video_stream=True,
+        ),
     )
-    assert pub_to_outputs.export_error and "内部归档目录" in pub_to_outputs.export_error
-    assert other_archive_srt.read_bytes() == orig_other_bytes
 
-    # R3-2: Cross-mode `zh -> ja_only` reexport & `ja_only -> zh` retranslate default to `rename` on new colliding paths.
-    unrelated_ja = custom_dir / "sample-a.ja.srt"
-    unrelated_ja.write_text("1\n00:00:00,500 --> 00:00:01,500\n既存日文字幕\n", encoding="utf-8")
-    assert run_cli(["jobs", "reexport", custom_jid, "--mode", "ja_only", "--json"], paths=ws) == 0
-    rex_ja = json.loads(capsys.readouterr().out)
-    assert rex_ja["ok"] is True and Path(rex_ja["output_path"]).name == "sample-a.1.ja.srt"
-    assert "既存日文字幕" in unrelated_ja.read_text(encoding="utf-8")
+    def _fake_extract_pcm(_v: Path, out_audio: Path, **_kw: Any) -> Path:
+        seen_48h_paths.append(out_audio)
+        out_audio.parent.mkdir(parents=True, exist_ok=True)
+        out_audio.write_bytes(np.zeros(16000 * 3, dtype="<i2").tobytes())
+        return out_audio
 
-    # Also test `ja_only -> zh` retranslate defaulting to `rename` when `sample-a.srt` already exists in custom_dir.
-    ja_store = JobStore(ws.web_db_path, recover_interrupted=False)
-    try:
-        ja_ids, _, _ = ja_store.submit_batch(
-            [
-                NewJobRequest(
-                    video_path=video,
-                    output_dir=str(custom_dir),
-                    mode="ja_only",
-                    target_lang="简体中文",
-                    backend="llamacpp",
-                )
-            ]
-        )
-        ja_only_jid = ja_ids[0]
-        ja_st = ja_store.start_run(ja_only_jid)
-        assert ja_st is not None
-        ja_pub = pub_mod.publish_job_outputs(
-            ws,
-            job_id=ja_only_jid,
-            run_id=str(ja_st["run_id"]),
-            video_path=video,
-            target_srt_path=custom_dir / "sample-a.2.ja.srt",
-            mode="ja_only",
-            target_lang="简体中文",
-            cues=[{"start": 0.5, "end": 1.5, "speaker": "S01", "text": "はい"}],
-            translations=None,
-            run_log_path=None,
-        )
-        ja_store.finish_run(
-            ja_only_jid,
-            str(ja_st["run_id"]),
-            status="done",
-            subtitle_cue_count=1,
-            duration_s=0.5,
-            generation_dir=str(ja_pub.generation_dir),
-        )
-    finally:
-        ja_store.close()
-    assert run_cli(["jobs", "retranslate", ja_only_jid, "--mode", "zh", "--dry-run", "--json"], paths=ws) == 0
-    rt_from_ja = json.loads(capsys.readouterr().out)
-    assert rt_from_ja["ok"] is True and rt_from_ja["on_exists"] == "rename"
-    assert Path(rt_from_ja["output_path"]).name == "sample-a.1.srt"
-
-    # R3-3: CLI `jobs reexport` participates in `workspace.gate` exclusion while exclusive maintenance holds it.
-    maint2 = WorkspaceInstanceLock(ws)
-    maint2.acquire()
-    try:
-        with maint2.exclusive_maintenance(timeout_s=0.5):
-            assert run_cli(["jobs", "reexport", custom_jid, "--json"], paths=ws) == 2
-            rex_busy = json.loads(capsys.readouterr().out)
-            assert rex_busy["ok"] is False and rex_busy["code"] == "WORKSPACE_BUSY"
-    finally:
-        maint2.release(sweep_tmp=False)
-
-    # R4-5: `jobs reexport` AppError (e.g. TARGET_EXISTS / NO_TRANSLATION_IN_ARCHIVE) must NOT be swallowed by `except RuntimeError` as WORKSPACE_BUSY.
-    existing_target = tmp_path / "already_exists_reexport.srt"
-    existing_target.write_text("1\n00:00:00,000 --> 00:00:01,000\nexisting\n", encoding="utf-8")
-    assert (
-        run_cli(
-            ["jobs", "reexport", custom_jid, "--output", str(existing_target), "--on-exists", "skip", "--json"],
-            paths=ws,
-        )
-        == 2
+    monkeypatch.setattr(runner_mod, "extract_audio_16k_wav", _fake_extract_pcm)
+    ids3, _, _ = store.submit_batch(
+        [NewJobRequest(video_path=vid_48h, output_dir="", mode="ja_only", target_lang="简体中文", backend="llamacpp")]
     )
-    rex_exists = json.loads(capsys.readouterr().out)
-    assert rex_exists["ok"] is False and rex_exists["code"] == "TARGET_EXISTS"
+    res_48h = runner.execute_job(ids3[0])
+    assert res_48h is not None and res_48h.status == "done"
+    assert len(seen_48h_paths) == 1 and seen_48h_paths[0].suffix == ".pcm"
+    store.close()
 
-    assert run_cli(["jobs", "reexport", ja_only_jid, "--mode", "zh", "--json"], paths=ws) == 2
-    rex_no_tr = json.loads(capsys.readouterr().out)
-    assert rex_no_tr["ok"] is False and rex_no_tr["code"] == "NO_TRANSLATION_IN_ARCHIVE"
 
-    # R4-3 & R4-4: Mixed new/legacy NVIDIA index forwarding + uniform forced-CUDA compatibility rejection.
+def test_audit_p0_p1_cuda0_prompt_glossary_batch1_and_numbered_stem(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     import os
-    import types
 
-    from asr import worker as worker_mod
-    from core import gpu as gpu_mod
     from core import hub as hub_mod
-    from core.errors import FatalCudaError
     from core.gpu import GpuCoordinator, GpuDeviceInfo
-    import cli as cli_mod
     import llm.local_server as ls_mod
-    import llm.vram as vram_mod
-    from web.runtime import WebRuntime
+    from llm.prompt import has_residual_kana
+    from llm.translator import plan_translation_batches
+    from pipeline import publisher as pub_mod
 
-    gtx_legacy = GpuDeviceInfo(
-        index=0, name="NVIDIA GeForce GTX 1080 Ti", total_mb=11264, free_mb=10200, used_mb=1064, compute_cap="6.1"
+    # 1. `has_residual_kana` recognizes Japanese target aliases (`日语`, `日文`, `jp`).
+    for ja_lang in ("日语", "日文", "日語", "jp", "ja", "Japanese"):
+        assert has_residual_kana("ありがとう", target_lang=ja_lang) is False
+    assert has_residual_kana("ありがとう", target_lang="简体中文") is True
+
+    # 2. English subtitle lines with colons are not stripped by role-label cleanup.
+    assert parse_local_single_reply("Warning: watch your step.") == "Warning: watch your step."
+    assert parse_local_single_reply("Question: are you ready?") == "Question: are you ready?"
+    assert parse_local_single_reply("S01: 好的") == "好的"
+
+    # 3. `parse_glossary` prioritizes explicit operators (`=`, `->`) over `-` inside terms like `Wi-Fi`.
+    assert [(e.source, e.target) for e in parse_glossary("Wi-Fi = 无线网\nX-Ray -> X光")] == [
+        ("Wi-Fi", "无线网"),
+        ("X-Ray", "X光"),
+    ]
+
+    # 4. Overlapping custom glossary entries mask longest match first in `check_cue_issues` (no false glossary fail).
+    issues = check_cue_issues(
+        "大山を見ている",
+        "正在看大山峰",
+        target_lang="简体中文",
+        glossary_entries=parse_glossary("大山-大山峰\n山-小山"),
     )
-    rtx_modern = GpuDeviceInfo(
-        index=1, name="NVIDIA GeForce RTX 4060 Ti", total_mb=8188, free_mb=7200, used_mb=988, compute_cap="8.9"
-    )
+    assert issues == []
 
-    # R4-4: Forced GPU_BACKEND=cuda with only GTX 1080 Ti fails uniformly in VRAM planner, CLI doctor, and Web runtime.
-    snap_forced_cuda = SettingsManager(ws).current().with_overrides(GPU_BACKEND="cuda")
-    monkeypatch.setattr(gpu_mod, "probe_nvidia_gpus", lambda: [gtx_legacy])
-    monkeypatch.setattr(vram_mod, "probe_nvidia_gpus", lambda: [gtx_legacy])
-    with pytest.raises(FatalCudaError, match="不支持 CUDA 13"):
-        plan_llama_vram(tmp_path / "missing.gguf", snap_forced_cuda)
+    # 5. Single-cue mode (`max_items=1`) never packs continuation cues into multi-item batches.
+    cues = [
+        {"id": 0, "text": "A", "continues_into_next": True},
+        {"id": 1, "text": "B", "continues_from_previous": True, "continues_into_next": True},
+        {"id": 2, "text": "C", "continues_from_previous": True},
+    ]
+    assert plan_translation_batches(cues, [0, 1, 2], max_items=1, max_source_chars=200) == [[0], [1], [2]]
 
-    ws_r4 = WorkspacePaths(tmp_path / "r4_cuda_check_ws")
-    ws_r4.ensure_runtime_dirs()
-    r4_settings = SettingsManager(ws_r4)
-    r4_settings.save({"GPU_BACKEND": "cuda"})
-    monkeypatch.setattr(cli_mod, "find_media_tool", lambda name, _p=None: Path(f"C:/bin/{name}.exe"))
-    monkeypatch.setattr(hub_mod, "probe_gpus", lambda _s=None: [gtx_legacy])
-    doc_r4 = cli_mod.build_doctor_report(ws_r4, r4_settings)
-    assert doc_r4["ok"] is False and doc_r4["cuda"]["ok"] is False
-    assert "不支持 CUDA 13" in doc_r4["cuda"]["warning"]
+    # 6. `_split_numbered_stem` does not increment year suffixes like `movie.2025.srt`.
+    assert pub_mod._split_numbered_stem(Path("movie.2025.srt")) == ("movie.2025", 0, ".srt")
+    assert pub_mod._split_numbered_stem(Path("movie.01.srt")) == ("movie.01", 0, ".srt")
+    assert pub_mod._split_numbered_stem(Path("movie.2.srt")) == ("movie", 2, ".srt")
 
-    web_rt = WebRuntime(ws_r4)
-    try:
-        req_r4 = web_rt.model_readiness(include_cuda_probe=True)
-        assert req_r4["cuda"]["ok"] is False
-        assert "不支持 CUDA 13" in req_r4["cuda"]["warning"]
-    finally:
-        web_rt.shutdown()
-
-    # R4-3: Mixed CUDA0=GTX 1080 Ti + CUDA1=RTX 4060 Ti binds CUDA1 in VRAM planner, llama-server, and ASR worker.
-    snap_auto_r4 = SettingsManager(ws).current().with_overrides(GPU_BACKEND="auto")
-    monkeypatch.setattr(gpu_mod, "probe_nvidia_gpus", lambda: [gtx_legacy, rtx_modern])
-    monkeypatch.setattr(vram_mod, "probe_nvidia_gpus", lambda: [gtx_legacy, rtx_modern])
-    plan_mixed_nv = plan_llama_vram(tmp_path / "missing.gguf", snap_auto_r4)
-    assert plan_mixed_nv.gpu_index == 1
-
-    rt_cuda = ws_r4.runtime_llama_dir
-    rt_cuda.mkdir(parents=True, exist_ok=True)
+    # 7. CUDA `LlamaServerManager` passes `-sm none -dev CUDA0` and `CUDA_DEVICE_ORDER=PCI_BUS_ID` even for gpu_index=0.
+    ws = WorkspacePaths(tmp_path / "cuda0_srv_ws")
+    ws.ensure_runtime_dirs()
+    snap = SettingsManager(ws).current()
+    rt_dir = ws.runtime_llama_dir
+    rt_dir.mkdir(parents=True, exist_ok=True)
     srv_name = "llama-server.exe" if os.name == "nt" else "llama-server"
-    (rt_cuda / srv_name).write_bytes(b"srv")
+    (rt_dir / srv_name).write_bytes(b"srv")
     for dll in ("ggml.dll", "ggml-base.dll", "ggml-cuda.dll", "llama.dll", "cublas64_13.dll"):
-        (rt_cuda / dll).write_bytes(b"cuda")
-    (rt_cuda / "install-meta.json").write_text(
+        (rt_dir / dll).write_bytes(b"cuda")
+    (rt_dir / "install-meta.json").write_text(
         json.dumps({"version": hub_mod.PINNED_LLAMACPP_VERSION, "tag": hub_mod.PINNED_LLAMACPP_ABI_TAG, "backend": "cuda"}),
         encoding="utf-8",
     )
-    fake_gguf_r4 = ws_r4.models_dir / "fake-hymt3.gguf"
-    fake_gguf_r4.write_bytes(b"GGUF")
-    monkeypatch.setattr(ls_mod, "ensure_llama_runtime", lambda *_a, **_kw: rt_cuda)
-    monkeypatch.setattr(ls_mod, "resolve_gguf_files", lambda *_a, **_kw: [fake_gguf_r4])
-    monkeypatch.setattr(ls_mod, "terminate_process_tree", lambda *_a, **_kw: True)
-    seen_cuda_cmds: list[tuple[list[str], dict[str, str]]] = []
+    fake_gguf = ws.models_dir / "hymt3.gguf"
+    fake_gguf.write_bytes(b"GGUF")
+
+    monkeypatch.setattr(ls_mod, "ensure_llama_runtime", lambda *_a, **_kw: rt_dir)
+    monkeypatch.setattr(ls_mod, "resolve_gguf_files", lambda *_a, **_kw: [fake_gguf])
+    monkeypatch.setattr(
+        ls_mod,
+        "plan_llama_vram",
+        lambda *_a, **_kw: ls_mod.LlamaVramPlan(
+            ctx_per_slot=2048, parallel=4, total_ctx=8192, estimated_vram_mib=5600.0, gpu_index=0
+        ),
+    )
+    monkeypatch.setattr(
+        hub_mod,
+        "probe_gpus",
+        lambda _s=None: [GpuDeviceInfo(index=0, name="RTX 4060 Ti", total_mb=8188, free_mb=7200, used_mb=988, compute_cap="8.9")],
+    )
+
+    seen_spawn: list[tuple[list[str], dict[str, str]]] = []
 
     class _FakeCudaProc:
-        pid = 51515
+        pid = 99991
 
         def poll(self) -> int | None:
             return None
 
-        def kill(self) -> None:
-            return None
+    def _fake_popen(cmd: list[str], **kw: Any) -> _FakeCudaProc:
+        seen_spawn.append((list(cmd), dict(kw.get("env") or {})))
+        return _FakeCudaProc()
 
-        def wait(self, timeout: float | None = None) -> int:
-            return 0
-
-    class _FakeOkHttp:
+    class _FakeHealthClient:
         def __init__(self, **_kw: Any) -> None:
             pass
 
-        def __enter__(self) -> "_FakeOkHttp":
+        def __enter__(self) -> _FakeHealthClient:
             return self
 
-        def __exit__(self, *_a: Any) -> None:
-            return None
+        def __exit__(self, *_a: Any) -> bool:
+            return False
 
         def get(self, _url: str) -> Any:
-            return types.SimpleNamespace(status_code=200)
+            return type("_Resp", (), {"status_code": 200})()
 
-    monkeypatch.setattr(
-        ls_mod.subprocess,
-        "Popen",
-        lambda cmd, **kw: (seen_cuda_cmds.append((list(cmd), dict(kw.get("env") or {}))) or _FakeCudaProc()),
-    )
-    monkeypatch.setattr(ls_mod.httpx, "Client", _FakeOkHttp)
-    mgr_r4 = ls_mod.LlamaServerManager(ws_r4, GpuCoordinator())
-    try:
-        mgr_r4.ensure_running(snap_auto_r4)
-        cmd_r4, env_r4 = seen_cuda_cmds[-1]
-        assert "-dev" in cmd_r4 and cmd_r4[cmd_r4.index("-dev") + 1] == "CUDA1"
-        assert env_r4.get("CUDA_DEVICE_ORDER") == "PCI_BUS_ID"
-    finally:
-        mgr_r4.shutdown()
+    monkeypatch.setattr(ls_mod.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(ls_mod.httpx, "Client", _FakeHealthClient)
+    monkeypatch.setattr(ls_mod, "terminate_process_tree", lambda *_a, **_kw: True)
 
-    # ASR worker also forwards gpu_index=1 and CUDA_DEVICE_ORDER=PCI_BUS_ID.
-    seen_worker_load: list[tuple[dict[str, Any], dict[str, str]]] = []
-    wm_r4 = worker_mod.AsrWorkerManager(ws_r4, GpuCoordinator())
-    monkeypatch.setattr(
-        worker_mod.subprocess,
-        "Popen",
-        lambda cmd, **kw: (seen_worker_load.append(({"cmd": list(cmd)}, dict(kw.get("env") or {}))) or _FakeCudaProc()),
-    )
-    monkeypatch.setattr(
-        wm_r4,
-        "_send_command",
-        lambda _p, payload, **_kw: (seen_worker_load[-1][0].update(payload) or {"ok": True}),
-    )
-    monkeypatch.setattr(worker_mod, "terminate_process_tree", lambda *_a, **_kw: True)
+    mgr = ls_mod.LlamaServerManager(ws, gpu=GpuCoordinator())
     try:
-        wm_r4._ensure_worker_loaded(
-            rt_cuda,
-            fake_gguf_r4,
-            fake_gguf_r4,
-            gpu_index=1,
-            cancel_event=None,
-        )
-        load_payload, load_env = seen_worker_load[-1]
-        assert load_payload["gpu_index"] == 1
-        assert load_env.get("CUDA_DEVICE_ORDER") == "PCI_BUS_ID"
+        mgr.ensure_running(snap)
+        assert len(seen_spawn) == 1
+        cmd, env = seen_spawn[0]
+        assert "-sm" in cmd and cmd[cmd.index("-sm") + 1] == "none"
+        assert "-dev" in cmd and cmd[cmd.index("-dev") + 1] == "CUDA0"
+        assert env.get("CUDA_DEVICE_ORDER") == "PCI_BUS_ID"
     finally:
-        wm_r4.shutdown()
+        mgr.shutdown()

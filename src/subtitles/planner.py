@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 import unicodedata
 from typing import Any
@@ -179,7 +180,7 @@ def split_long_japanese_sentence(
         return [src]
 
     char_chunks = max(1, (len(src) + max_chars - 1) // max_chars)
-    dur_chunks = max(1, int(duration_s // max_duration_s) + (1 if duration_s > max_duration_s else 0))
+    dur_chunks = max(1, math.ceil(duration_s / max_duration_s)) if max_duration_s > 0 else 1
     target_parts = max(char_chunks, dur_chunks)
     if target_parts <= 1:
         return _force_split_extreme_piece(src, hard_max_chars=hard_max, target_chars=max_chars * 2)
@@ -296,10 +297,11 @@ def plan_source_cues(
         cleaned_text = _STRAY_MOSS_MARKER_RE.sub("", str(seg.get("text") or "")).strip()
         if is_decoration_only(cleaned_text):
             continue
+        s_start = max(0.0, float(seg.get("start", 0.0)))
         filtered.append(
             {
-                "start": max(0.0, float(seg.get("start", 0.0))),
-                "end": max(float(seg.get("start", 0.0)), float(seg.get("end", 0.0))),
+                "start": s_start,
+                "end": max(s_start, float(seg.get("end", 0.0))),
                 "speaker": str(seg.get("speaker") or "").strip(),
                 "text": cleaned_text,
             }
@@ -381,10 +383,10 @@ def plan_source_cues(
         if idx + 1 < n_cues:
             next_start = float(planned[idx + 1]["start"])
             if next_start <= start + 0.12:
-                # Partition tight/equal onset fairly while keeping at least 120ms duration + MIN_CUE_GAP_S.
+                # Partition tight/equal onset fairly while capping at desired_end so short lines don't steal seconds.
                 next_end = max(next_start + 0.24, float(planned[idx + 1]["end"]))
                 mid = round((start + next_end) * 0.5, 4)
-                end = max(start + 0.12, mid - MIN_CUE_GAP_S * 0.5)
+                end = min(desired_end, max(start + 0.12, mid - MIN_CUE_GAP_S * 0.5))
                 planned[idx + 1]["start"] = round(end + MIN_CUE_GAP_S, 4)
             else:
                 ceiling = max(start + 0.12, next_start - MIN_CUE_GAP_S)

@@ -9,13 +9,9 @@ from pathlib import Path
 from core.errors import FatalCudaError
 from core.gpu import (
     GpuDeviceInfo,
-    _legacy_nvidia_as_vulkan,
-    probe_amd_gpus,
-    probe_nvidia_gpus,
-    probe_vulkan_gpus,
+    probe_gpus,
     resolve_gpu_backend_preference,
     supports_cuda13,
-    vulkan_device_rank,
 )
 from core.settings import ConfigSnapshot
 
@@ -72,8 +68,10 @@ def _skip_or_read(fh, vtype: int, keep: bool):
         return struct.unpack(fmt, raw)[0] if keep and len(raw) == struct.calcsize(fmt) else None
     if vtype == 8:
         slen = struct.unpack("<Q", fh.read(8))[0]
-        data = fh.read(slen)
-        return data.decode("utf-8", errors="replace") if keep else None
+        if not keep:
+            fh.seek(slen, 1)
+            return None
+        return fh.read(slen).decode("utf-8", errors="replace")
     if vtype == 9:
         elem_type, count = struct.unpack("<IQ", fh.read(12))
         elem_fmt = _SCALAR_SIZES.get(elem_type)
@@ -150,37 +148,6 @@ def estimate_vram_mib(geom: GgufGeometry, parallel: int, ctx_per_slot: int) -> f
     return round(geom.weights_mib + kv_mib + overhead, 1)
 
 
-def _probe_planner_gpus(snapshot: ConfigSnapshot) -> list[GpuDeviceInfo]:
-    pref = resolve_gpu_backend_preference(snapshot)
-    if pref == "cuda":
-        return probe_nvidia_gpus()
-    if pref == "vulkan":
-        return probe_vulkan_gpus(include_non_amd=True)
-    nv = probe_nvidia_gpus()
-    nv_cuda13 = [g for g in nv if supports_cuda13(g)]
-    if nv_cuda13:
-        return nv_cuda13
-    if nv:
-        vk_all = probe_vulkan_gpus(include_non_amd=True)
-        return vk_all if vk_all else _legacy_nvidia_as_vulkan(nv)
-    amd = probe_amd_gpus()
-    vk = probe_vulkan_gpus(include_non_amd=False)
-    if not amd:
-        return vk
-    if not vk:
-        return amd
-    merged: dict[tuple[str, int], GpuDeviceInfo] = {(g.name, g.total_mb): g for g in vk}
-    for g in amd:
-        merged[(g.name, g.total_mb)] = g
-    return sorted(
-        merged.values(),
-        key=lambda g: vulkan_device_rank(
-            g.total_mb, 2 if g.vendor == "amd" else (1 if g.vendor == "intel" else 0)
-        ),
-        reverse=True,
-    )
-
-
 def plan_llama_vram(
     gguf_path: Path,
     snapshot: ConfigSnapshot,
@@ -197,7 +164,7 @@ def plan_llama_vram(
     if device is not None:
         gpu = device
     else:
-        gpus = _probe_planner_gpus(snapshot)
+        gpus = probe_gpus(snapshot)
         if not gpus:
             raise FatalCudaError(
                 "未检测到可用的 NVIDIA (CUDA) 或 AMD / Intel (Vulkan) 独立显卡，无法启动本地翻译服务。"

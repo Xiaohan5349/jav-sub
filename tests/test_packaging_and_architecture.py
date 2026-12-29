@@ -113,7 +113,7 @@ def test_all_src_python_modules_parse_and_avoid_sandbox_systemexit_hooks() -> No
 
 
 def test_resolve_dropped_video_paths_expands_folders_and_filters_extensions(tmp_path: Path) -> None:
-    from web.security import resolve_dropped_video_paths
+    from web.security import resolve_dropped_video_paths, resolve_dropped_video_paths_with_status
 
     sub = tmp_path / "batch"
     sub.mkdir()
@@ -124,7 +124,8 @@ def test_resolve_dropped_video_paths_expands_folders_and_filters_extensions(tmp_
     v2.write_bytes(b"b")
     ignored.write_text("hi", encoding="utf-8")
 
-    resolved = resolve_dropped_video_paths([str(v1), str(sub), str(ignored), str(v1)])
+    resolved, truncated = resolve_dropped_video_paths_with_status([str(v1), str(sub), str(ignored), str(v1)])
+    assert truncated is False
     assert resolved == [str(v1.resolve()), str(v2.resolve())]
     docs = tmp_path / "docs"
     docs.mkdir()

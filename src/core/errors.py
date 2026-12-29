@@ -1,8 +1,112 @@
-"""Structured application errors, cancellation, and fatal CUDA failure detection."""
+"""Structured application errors, cancellation, and fatal GPU failure detection."""
 
 from __future__ import annotations
 
+import re
+from typing import Any
+
 import httpx
+
+_CREDENTIAL_URL_RE = re.compile(r"((?:https?|socks[45][ah]?)://)([^/\s:@]+:[^/\s@]+@)", re.I)
+_BEARER_TOKEN_RE = re.compile(r"(?i)\b(Bearer\s+)([^\s\"',;)}\]]+)")
+_QUERY_SECRET_RE = re.compile(
+    r"(?i)([?&](?:api[_-]?key|access[_-]?token|auth[_-]?token|token|key)=)([^&\s\"',;)}\]]+)"
+)
+_SK_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b")
+_HTTPX_MDN_SUFFIX_RE = re.compile(
+    r"\s*For more information check:\s*https?://developer\.mozilla\.org/\S+",
+    re.I,
+)
+
+
+def redact_url_credentials(text: str) -> str:
+    return _CREDENTIAL_URL_RE.sub(r"\1***@", str(text or ""))
+
+
+def redact_sensitive_text(text: str, *, extra_secrets: tuple[str, ...] = ()) -> str:
+    cleaned = redact_url_credentials(text)
+    for secret in extra_secrets:
+        tok = str(secret or "").strip()
+        if len(tok) >= 6:
+            cleaned = cleaned.replace(tok, "***")
+    cleaned = _BEARER_TOKEN_RE.sub(r"\1***", cleaned)
+    cleaned = _QUERY_SECRET_RE.sub(r"\1***", cleaned)
+    cleaned = _SK_KEY_RE.sub("sk-***", cleaned)
+    return cleaned
+
+
+def _extract_request_secrets(exc: httpx.HTTPStatusError) -> tuple[str, ...]:
+    req = getattr(exc, "request", None)
+    if req is None:
+        return ()
+    headers = getattr(req, "headers", None)
+    if headers is None:
+        return ()
+    secrets: list[str] = []
+    for hdr_name in ("authorization", "x-api-key", "api-key"):
+        val = str(headers.get(hdr_name) or "").strip()
+        if not val:
+            continue
+        if hdr_name == "authorization" and val.lower().startswith("bearer "):
+            tok = val[7:].strip()
+            if len(tok) >= 6:
+                secrets.append(tok)
+        elif len(val) >= 6:
+            secrets.append(val)
+    return tuple(secrets)
+
+
+def extract_http_error_detail(exc: httpx.HTTPStatusError, *, max_chars: int = 240) -> str:
+    """Extract a clean, credential-redacted provider error detail from an HTTPStatusError."""
+    resp = exc.response
+    detail = ""
+    if resp is not None:
+        parsed_json = False
+        data: Any = None
+        try:
+            data = resp.json()
+            parsed_json = True
+        except Exception:
+            data = None
+        if isinstance(data, dict):
+            err = data.get("error")
+            if isinstance(err, dict):
+                msg = err.get("message") or err.get("detail")
+                if isinstance(msg, str) and msg.strip():
+                    detail = msg
+            elif isinstance(err, str) and err.strip():
+                detail = err
+            if not detail:
+                for key in ("message", "detail"):
+                    val = data.get(key)
+                    if isinstance(val, str) and val.strip():
+                        detail = val
+                        break
+        if not detail and not parsed_json:
+            try:
+                content_type = str(resp.headers.get("content-type", "")).lower()
+            except Exception:
+                content_type = ""
+            if "json" not in content_type:
+                try:
+                    body_text = (resp.text or "").strip()
+                except Exception:
+                    body_text = ""
+                if body_text and not body_text.lstrip().startswith(("<", "{", "[")):
+                    detail = body_text
+        if not detail:
+            reason = (getattr(resp, "reason_phrase", "") or "").strip()
+            if reason:
+                detail = f"{resp.status_code} {reason}"
+    if not detail:
+        detail = _HTTPX_MDN_SUFFIX_RE.sub("", str(exc).strip())
+    cleaned = redact_sensitive_text(
+        re.sub(r"\s+", " ", detail).strip(),
+        extra_secrets=_extract_request_secrets(exc),
+    )
+    if not cleaned:
+        cleaned = type(exc).__name__
+    return cleaned[:max_chars]
 
 
 class JobCancelledError(Exception):
@@ -12,19 +116,10 @@ class JobCancelledError(Exception):
 class AppError(RuntimeError):
     """Structured error carrying an API/CLI error code and user-facing Chinese message."""
 
-    def __init__(
-        self,
-        code: str,
-        user_message: str,
-        *,
-        detail: str = "",
-        retryable: bool = False,
-    ) -> None:
-        super().__init__(user_message if not detail else f"{user_message} ({detail})")
+    def __init__(self, code: str, user_message: str) -> None:
+        super().__init__(user_message)
         self.code = code
         self.user_message = user_message
-        self.detail = detail
-        self.retryable = retryable
 
 
 class OutputConflictError(AppError):
@@ -32,15 +127,14 @@ class OutputConflictError(AppError):
         super().__init__(
             "OUTPUT_CONFLICT",
             f"目标字幕路径正在被其他任务使用：{output_path}",
-            retryable=False,
         )
         self.output_path = output_path
         self.existing_job_id = existing_job_id
 
 
 class FatalCudaError(AppError):
-    def __init__(self, user_message: str, *, detail: str = "") -> None:
-        super().__init__("CUDA_FATAL", user_message, detail=detail, retryable=False)
+    def __init__(self, user_message: str) -> None:
+        super().__init__("CUDA_FATAL", user_message)
 
 
 _NTSTATUS_NAMES: dict[int, tuple[str, str]] = {
@@ -74,6 +168,7 @@ _FATAL_CUDA_PATTERNS: tuple[str, ...] = (
     "ggml_vulkan",
     "vk::",
     "outofdevicememory",
+    "out_of_device_memory",
     "devicelost",
     "device lost",
     "no vulkan",
@@ -118,20 +213,26 @@ def classify_job_error(exc: BaseException) -> tuple[str, str]:
     if isinstance(exc, JobCancelledError):
         return ("CANCELLED", "任务已取消")
     if isinstance(exc, AppError):
-        return (exc.code, exc.user_message)
+        return (exc.code, redact_sensitive_text(exc.user_message))
 
     raw = str(exc).strip() or type(exc).__name__
     lower = raw.lower()
 
     if is_fatal_cuda_error(exc):
-        if "out of memory" in lower or "outofdevicememory" in lower or "显存不足" in lower or "status=-2" in lower:
+        if (
+            "out of memory" in lower
+            or "outofdevicememory" in lower
+            or "out_of_device_memory" in lower
+            or "显存不足" in lower
+            or "status=-2" in lower
+        ):
             return (
                 "OUT_OF_MEMORY",
                 "显卡显存不足，请关闭其他占用显存的程序后重试（需 ≥ 8 GB 显存）。",
             )
         return (
             "CUDA_ERROR",
-            f"GPU 推理引擎运行异常，请检查显卡驱动与显存状态：{raw[:240]}",
+            f"GPU 推理引擎运行异常，请检查显卡驱动与显存状态：{redact_sensitive_text(raw)[:240]}",
         )
 
     if isinstance(exc, httpx.HTTPStatusError):
@@ -145,12 +246,13 @@ def classify_job_error(exc: BaseException) -> tuple[str, str]:
             )
         if status == 429:
             return ("API_RATE_LIMITED", "API 触发限流（HTTP 429），请调低并发请求数或稍后重试。")
-        return ("API_HTTP_ERROR", f"API 请求失败（HTTP {status}）：{raw[:200]}")
+        detail = extract_http_error_detail(exc, max_chars=240)
+        return ("API_HTTP_ERROR", f"API 请求失败（HTTP {status}）：{detail}")
 
-    if isinstance(exc, (httpx.ConnectError, httpx.TimeoutException, httpx.NetworkError)):
+    if isinstance(exc, (httpx.TransportError, httpx.TimeoutException)):
         return (
             "NETWORK_ERROR",
-            f"网络连接超时或失败，请检查网络与代理设置：{raw[:200]}",
+            f"网络连接超时或失败，请检查网络与代理设置：{redact_sensitive_text(raw)[:200]}",
         )
 
-    return ("PIPELINE_ERROR", raw[:320])
+    return ("PIPELINE_ERROR", redact_sensitive_text(raw)[:320])

@@ -10,7 +10,6 @@ import os
 import re
 import threading
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -49,9 +48,12 @@ class ConfigIssue:
     message: str
 
 
+DEFAULT_HF_ENDPOINT = "https://huggingface.co"
+CN_DEFAULT_HF_ENDPOINT = "https://hf-mirror.com"
+
 SETTINGS_SPECS: tuple[SettingSpec, ...] = (
     # Network & Hub
-    SettingSpec("HF_HOME", "text", "./models"),
+    SettingSpec("CN_MIRROR_ENABLED", "bool", "0", ui_writable=True),
     SettingSpec("HF_ENDPOINT", "text", "", ui_writable=True),
     SettingSpec(
         "PROXY_PROTOCOL",
@@ -144,17 +146,9 @@ SETTINGS_SPECS: tuple[SettingSpec, ...] = (
         ui_writable=True,
     ),
     SettingSpec("LLM_MODEL_NAME", "text", "deepseek/deepseek-v4.1-flash-1214", ui_writable=True),
-    SettingSpec("LLM_TEMPERATURE", "float", "0.6", minimum=0.0, maximum=2.0),
-    SettingSpec(
-        "LLM_STRUCTURED_OUTPUT",
-        "choice",
-        "auto",
-        choices=("auto", "json_schema", "json_object"),
-    ),
     SettingSpec("TRANSLATION_BATCH_SIZE", "int", "200", minimum=8, maximum=400),
     SettingSpec("TRANSLATION_BATCH_MAX_SOURCE_CHARS", "int", "6000", minimum=400, maximum=30000),
     SettingSpec("TRANSLATION_MAX_WORKERS", "int", "4", minimum=1, maximum=64, ui_writable=True),
-    SettingSpec("TRANSLATION_MAX_TOKENS", "int", "65536", minimum=512, maximum=262144),
     SettingSpec("TARGET_LANG", "text", "简体中文", ui_writable=True),
     SettingSpec(
         "TRANSLATION_STYLE",
@@ -213,14 +207,24 @@ UI_WRITABLE_KEYS: frozenset[str] = frozenset(
 )
 
 
-_DEFAULT_JA_SOURCE_TOKENS: frozenset[str] = frozenset(
-    {"", "ja", "jp", "jpn", "japanese", "日语", "日語", "日文", "日本語"}
+_EXPLICIT_JA_LANG_TOKENS: frozenset[str] = frozenset(
+    {"ja", "jp", "jpn", "japanese", "日语", "日語", "日文", "日本語"}
 )
+_DEFAULT_JA_SOURCE_TOKENS: frozenset[str] = _EXPLICIT_JA_LANG_TOKENS | frozenset({""})
+
+
+def is_japanese_language(lang: str) -> bool:
+    """Return True when a non-empty language string denotes Japanese (e.g. `ja`, `jp`, `日语`, `日本語`)."""
+    cleaned = str(lang or "").strip().lower()
+    if not cleaned:
+        return False
+    return cleaned in _EXPLICIT_JA_LANG_TOKENS or cleaned.startswith(("ja-", "ja_")) or "日本" in cleaned
 
 
 def is_default_japanese_source(source_lang: str) -> bool:
     """Return True when source language is empty (default) or explicitly Japanese."""
-    return str(source_lang or "").strip().lower() in _DEFAULT_JA_SOURCE_TOKENS
+    cleaned = str(source_lang or "").strip().lower()
+    return not cleaned or cleaned in _DEFAULT_JA_SOURCE_TOKENS or cleaned.startswith(("ja-", "ja_"))
 
 
 def mask_secret(value: str) -> str:
@@ -279,13 +283,23 @@ def normalize_base_url(url: str) -> str:
     return cleaned.rstrip("/")
 
 
+def validate_hf_endpoint(endpoint: str) -> str:
+    cleaned = (endpoint or "").strip().rstrip("/")
+    if not cleaned:
+        return ""
+    parts = urlsplit(cleaned)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError("HF_ENDPOINT 必须是以 http:// 或 https:// 开头的有效地址")
+    return cleaned
+
+
 def normalize_hf_endpoint(endpoint: str) -> str:
     cleaned = (endpoint or "").strip().rstrip("/")
     if not cleaned:
-        return "https://huggingface.co"
+        return DEFAULT_HF_ENDPOINT
     parts = urlsplit(cleaned)
     if parts.scheme not in ("http", "https") or not parts.hostname:
-        return "https://huggingface.co"
+        return DEFAULT_HF_ENDPOINT
     return cleaned
 
 
@@ -386,8 +400,17 @@ class ConfigSnapshot:
         return env_proxy
 
     @property
+    def cn_mirror_enabled(self) -> bool:
+        return bool(self.get("CN_MIRROR_ENABLED", False))
+
+    @property
     def hf_endpoint(self) -> str:
-        return normalize_hf_endpoint(self.get("HF_ENDPOINT", ""))
+        raw = self.raw("HF_ENDPOINT", "").strip()
+        if raw:
+            return normalize_hf_endpoint(raw)
+        if self.cn_mirror_enabled:
+            return CN_DEFAULT_HF_ENDPOINT
+        return DEFAULT_HF_ENDPOINT
 
     @property
     def translation_backend(self) -> str:
@@ -609,6 +632,8 @@ class SettingsManager:
                     str_val = validate_proxy_port(str_val)
                 elif key == "OPENAI_COMPATIBILITY_BASE_URL" and str_val:
                     str_val = normalize_base_url(str_val)
+                elif key == "HF_ENDPOINT" and str_val:
+                    str_val = validate_hf_endpoint(str_val)
                 next_disk[key] = str_val
 
             write_json_atomic(self.paths.config_file, next_disk)
@@ -661,11 +686,7 @@ class SettingsManager:
         return out, ""
 
     def _apply_process_environment(self, snap: ConfigSnapshot) -> None:
-        hf_home = snap.raw("HF_HOME", "./models").strip() or "./models"
-        hf_path = Path(hf_home).expanduser()
-        if not hf_path.is_absolute():
-            hf_path = (self.paths.root / hf_path).resolve()
-        os.environ["HF_HOME"] = str(hf_path)
+        os.environ["HF_HOME"] = str(self.paths.models_dir.resolve())
         os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
 
         raw_endpoint = snap.raw("HF_ENDPOINT", "").strip()
@@ -683,3 +704,6 @@ class SettingsManager:
         if proxy:
             os.environ["NO_PROXY"] = "127.0.0.1,localhost,::1"
             os.environ["no_proxy"] = "127.0.0.1,localhost,::1"
+        else:
+            os.environ.pop("NO_PROXY", None)
+            os.environ.pop("no_proxy", None)

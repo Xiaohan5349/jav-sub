@@ -175,18 +175,18 @@ def test_sqlite_asr_cache_pragmas_vacuum_validation_and_corruption(tmp_path: Pat
         db_path.unlink()
     assert not db_path.exists()
 
-    # Storage cleanup covers retired LLM ceiling files (legacy_asr_cache) and active max_tokens.json (llm_cache).
+    # Storage cleanup covers all retired LLM ceiling files under legacy_asr_cache.
     legacy_ceil = ws.llm_cache_dir / "max_output_tokens.json"
-    active_ceil = ws.llm_cache_dir / "max_tokens.json"
+    retired_ceil = ws.llm_cache_dir / "max_tokens.json"
     legacy_ceil.write_text(json.dumps({"k1": 4096}), encoding="utf-8")
-    active_ceil.write_text(json.dumps({"k2": 8192}), encoding="utf-8")
+    retired_ceil.write_text(json.dumps({"k2": 8192}), encoding="utf-8")
     prot = build_storage_protection(ws, snap)
     scan_ceil = {c["id"]: c for c in scan_storage(ws, snap, prot)["categories"]}
-    assert scan_ceil["legacy_asr_cache"]["files"] >= 1
-    assert scan_ceil["llm_cache"]["files"] >= 1
-    clean_storage(ws, snap, prot, categories=["legacy_asr_cache", "llm_cache"])
+    assert scan_ceil["legacy_asr_cache"]["files"] >= 2
+    assert scan_ceil["llm_cache"]["files"] == 0
+    clean_storage(ws, snap, prot, categories=["legacy_asr_cache"])
     assert not legacy_ceil.exists()
-    assert not active_ceil.exists()
+    assert not retired_ceil.exists()
 
 
 def test_ancestor_junction_blocks_storage_cleanup(tmp_path: Path) -> None:

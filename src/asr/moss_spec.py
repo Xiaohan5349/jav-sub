@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-import os
 import re
 import unicodedata
 from typing import Any
@@ -130,16 +129,16 @@ def build_moss_prompt(
     hotwords: str = "",
     source_lang: str = "",
 ) -> str:
-    explicit = prompt_override.strip() or os.getenv("ASR_PROMPT", "").strip()
+    explicit = prompt_override.strip()
     if explicit:
         base = explicit
     else:
         base = DEFAULT_MOSS_PROMPT
-        raw_lang = source_lang.strip() or os.getenv("ASR_SOURCE_LANG", "").strip()
+        raw_lang = source_lang.strip()
         if raw_lang and raw_lang.lower() != "auto":
             lang_label = _SOURCE_LANG_LABELS.get(raw_lang.lower(), raw_lang)
             base = f"{base}音频语言为{lang_label}，请保留原语言转写，不要翻译。"
-    hw = hotwords.strip() or os.getenv("ASR_HOTWORDS", "").strip()
+    hw = hotwords.strip()
     if hw:
         return f"{base}热词提示：{hw}"
     return base
@@ -153,9 +152,6 @@ def compute_moss_max_new_tokens(
 ) -> int:
     if explicit_cap is not None and explicit_cap > 0:
         return max(64, min(65536, int(explicit_cap)))
-    env_cap = os.getenv("ASR_MAX_NEW_TOKENS", "").strip()
-    if env_cap.isdigit():
-        return max(64, min(65536, int(env_cap)))
     effective_dur = max(1.0, float(duration_s or 0.0))
     derived = int(math.ceil(effective_dur * max(2.0, float(tokens_per_second))))
     return max(DEFAULT_MOSS_MIN_TOKENS, min(DEFAULT_MOSS_MAX_TOKENS_CAP, derived))

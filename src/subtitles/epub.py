@@ -123,7 +123,7 @@ def read_book(data):
                     chapters[name] = [start, len(parts)]
             return parts, {"chapters": chapters, "_source": data}
     except (BadZipFile, KeyError, StopIteration, ValueError, etree.Error, RuntimeError, zlib.error) as exc:
-        raise AppError("INVALID_DOCUMENT", "无法解析 EPUB，请使用未加密且章节完整的 EPUB。", detail=str(exc)) from exc
+        raise AppError("INVALID_DOCUMENT", "无法解析 EPUB，请使用未加密且章节完整的 EPUB。") from exc
 
 
 def write_book(layout, values, mode):

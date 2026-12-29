@@ -35,10 +35,16 @@ ROOT = (
     else Path(__file__).resolve().parent
 )
 
-USER_AGENT = "jav-sub/1.1.12"
 GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/jaykwok/jav-sub/releases/latest"
 PYPI_UV_JSON_URL = "https://pypi.org/pypi/uv/json"
 PYPI_PROBE_HOST_URL = "https://pypi.org/simple/"
+CN_PYPI_SIMPLE_URL = "https://pypi.tuna.tsinghua.edu.cn/simple"
+CN_PYPI_UV_SIMPLE_URL = "https://pypi.tuna.tsinghua.edu.cn/simple/uv/"
+CN_PYTHON_INSTALL_MIRRORS = (
+    "https://mirror.nju.edu.cn/github-release/astral-sh/python-build-standalone/",
+    "https://registry.npmmirror.com/-/binary/python-build-standalone/",
+)
+SLOW_PROBE_KBPS = 200.0
 
 RELEASE_INDEX_NAME = "release-files.json"
 RELEASE_INDEX_SCHEMA = "release_files_v1"
@@ -70,6 +76,7 @@ ALLOWED_RELEASE_HOSTS = ("github.com", "githubusercontent.com", "githubassets.co
 CLI_PASSTHROUGH_SUBCOMMANDS = frozenset({"run", "doctor", "config", "jobs", "models", "storage"})
 
 _SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
+_UV_STABLE_WIN_WHEEL_RE = re.compile(r"^uv-(\d+)\.(\d+)\.(\d+)-.*win_amd64\.whl$", re.IGNORECASE)
 _VERSION_LINE_RE = re.compile(r'^\s*version\s*=\s*"([^"]+)"', re.M)
 _SHA256_HEX_RE = re.compile(r"\b([a-fA-F0-9]{64})\b")
 _ALLOCATED_CONSOLE = False
@@ -287,7 +294,11 @@ def read_local_version(base: Path = ROOT) -> str:
             return m.group(1).strip()
     except OSError:
         pass
-    return "1.1.12"
+    return "1.1.19"
+
+
+def _user_agent(base: Path = ROOT) -> str:
+    return f"jav-sub/{read_local_version(base)}"
 
 
 def parse_semver(raw: str) -> tuple[int, int, int] | None:
@@ -377,6 +388,29 @@ def save_proxy_to_config(proxy_url: str, base: Path = ROOT) -> None:
     write_json_atomic(cfg_path, existing)
 
 
+def save_cn_mirror_to_config(enabled: bool, base: Path = ROOT) -> None:
+    cfg_path = base / "config" / "config.json"
+    existing: dict[str, Any] = {}
+    if cfg_path.is_file():
+        try:
+            loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
+            else:
+                return
+        except (OSError, ValueError):
+            return
+    existing["CN_MIRROR_ENABLED"] = "1" if enabled else "0"
+    write_json_atomic(cfg_path, existing)
+
+
+def resolve_cn_mirror_enabled(cli_flag: bool, cfg: dict[str, str]) -> bool:
+    if cli_flag:
+        return True
+    raw = os.environ.get("CN_MIRROR_ENABLED", "").strip() or cfg.get("CN_MIRROR_ENABLED", "").strip()
+    return raw.lower() in ("1", "true", "yes", "on")
+
+
 def resolve_effective_proxy(cli_proxy: str, cfg: dict[str, str]) -> str:
     if cli_proxy.strip():
         raw = cli_proxy.strip()
@@ -448,8 +482,12 @@ def http_get_bytes(
     timeout: float = 30.0,
     max_bytes: int = 0,
     require_allowed_release_host: bool = False,
+    extra_headers: dict[str, str] | None = None,
 ) -> bytes:
     current_url = url
+    req_headers = {"User-Agent": _user_agent()}
+    if extra_headers:
+        req_headers.update(extra_headers)
     for _redirect in range(6):
         if require_allowed_release_host and not is_allowed_release_url(current_url):
             raise ValueError(f"拒绝访问非受信任更新地址：{current_url}")
@@ -471,12 +509,15 @@ def http_get_bytes(
                 conn_sock = raw_sock
             try:
                 path_q = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
-                req_head = (
-                    f"GET {path_q} HTTP/1.1\r\n"
-                    f"Host: {parsed.netloc}\r\n"
-                    f"User-Agent: {USER_AGENT}\r\n"
-                    "Connection: close\r\n\r\n"
-                ).encode("ascii")
+                header_lines = [
+                    f"GET {path_q} HTTP/1.1",
+                    f"Host: {parsed.netloc}",
+                    *(f"{hk}: {hv}" for hk, hv in req_headers.items()),
+                    "Connection: close",
+                    "",
+                    "",
+                ]
+                req_head = "\r\n".join(header_lines).encode("ascii")
                 conn_sock.sendall(req_head)
                 chunks: list[bytes] = []
                 total_read = 0
@@ -530,7 +571,7 @@ def http_get_bytes(
         else:
             handlers.append(urllib.request.ProxyHandler({}))
         opener = urllib.request.build_opener(*handlers)
-        req = urllib.request.Request(current_url, headers={"User-Agent": USER_AGENT})
+        req = urllib.request.Request(current_url, headers=req_headers)
         with opener.open(req, timeout=timeout) as resp:
             return resp.read(max_bytes) if max_bytes > 0 else resp.read()
     raise OSError("HTTP 重定向次数过多")
@@ -622,7 +663,56 @@ def environment_is_current(base: Path = ROOT) -> bool:
     return ok
 
 
-def find_or_bootstrap_uv(base: Path = ROOT, *, proxy_url: str = "") -> Path:
+def _resolve_uv_wheel_from_simple_mirror(proxy_url: str = "") -> tuple[str, str]:
+    raw = http_get_bytes(
+        CN_PYPI_UV_SIMPLE_URL,
+        proxy_url=proxy_url,
+        timeout=25,
+        extra_headers={"Accept": "application/vnd.pypi.simple.v1+json"},
+    )
+    meta = json.loads(raw.decode("utf-8"))
+    files = meta.get("files") if isinstance(meta, dict) else None
+    if not isinstance(files, list):
+        raise RuntimeError("国内 PyPI 镜像未返回有效的 uv 包索引")
+    best_ver: tuple[int, int, int] = (-1, -1, -1)
+    wheel_url = ""
+    expected_sha = ""
+    for item in files:
+        if not isinstance(item, dict) or item.get("yanked"):
+            continue
+        fn = str(item.get("filename") or "")
+        m = _UV_STABLE_WIN_WHEEL_RE.match(fn)
+        if not m:
+            continue
+        ver = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        url = str(item.get("url") or "").strip()
+        if url and ver > best_ver:
+            best_ver = ver
+            wheel_url = urljoin(CN_PYPI_UV_SIMPLE_URL, url)
+            hashes = item.get("hashes")
+            expected_sha = str(hashes.get("sha256") or "").strip().lower() if isinstance(hashes, dict) else ""
+    if not wheel_url:
+        raise RuntimeError("未能从国内镜像找到适用于 Windows x64 的 uv 安装包")
+    return (wheel_url, expected_sha)
+
+
+def _extract_uv_exe_from_wheel(wheel_bytes: bytes, exe_name: str) -> bytes:
+    with tempfile.TemporaryDirectory() as tmp_d:
+        whl = Path(tmp_d) / "uv.whl"
+        whl.write_bytes(wheel_bytes)
+        with zipfile.ZipFile(whl, "r") as zf:
+            for info in zf.infolist():
+                if info.filename.endswith(f"/{exe_name}") or info.filename == exe_name:
+                    return zf.read(info)
+    raise RuntimeError(f"下载的 uv wheel 中未包含 {exe_name}")
+
+
+def find_or_bootstrap_uv(
+    base: Path = ROOT,
+    *,
+    proxy_url: str = "",
+    cn_mirror: bool = False,
+) -> Path:
     exe_name = "uv.exe" if os.name == "nt" else "uv"
     for candidate in (base / exe_name, base / "bin" / exe_name):
         if candidate.is_file():
@@ -632,68 +722,183 @@ def find_or_bootstrap_uv(base: Path = ROOT, *, proxy_url: str = "") -> Path:
         return Path(found)
 
     print("正在准备 uv 包管理器...", flush=True)
-    meta = json.loads(http_get_bytes(PYPI_UV_JSON_URL, proxy_url=proxy_url, timeout=25).decode("utf-8"))
-    wheel_url = ""
-    for item in meta.get("urls") or []:
-        fn = str(item.get("filename") or "")
-        if fn.endswith("win_amd64.whl") or ("py3-none-win_amd64" in fn):
-            wheel_url = str(item.get("url") or "")
-            break
-    if not wheel_url:
-        raise RuntimeError("未能从 PyPI 找到适用于 Windows x64 的 uv 安装包")
-
-    wheel_bytes = http_get_bytes(wheel_url, proxy_url=proxy_url, timeout=90)
+    uv_exe_bytes: bytes | None = None
+    if cn_mirror:
+        try:
+            ms_url, ms_sha = _resolve_uv_wheel_from_simple_mirror(proxy_url=proxy_url)
+            if not _SHA256_HEX_RE.fullmatch(ms_sha):
+                raise RuntimeError("国内镜像未返回合法的 uv wheel SHA-256 摘要")
+            candidate = http_get_bytes(ms_url, proxy_url=proxy_url, timeout=90)
+            if sha256_bytes(candidate).lower() != ms_sha:
+                raise RuntimeError("国内镜像下载的 uv wheel SHA-256 校验不匹配")
+            uv_exe_bytes = _extract_uv_exe_from_wheel(candidate, exe_name)
+        except Exception as exc:
+            print(f"国内镜像准备 uv 失败，回退官方 PyPI：{exc}", flush=True)
+            uv_exe_bytes = None
+    if uv_exe_bytes is None:
+        meta = json.loads(http_get_bytes(PYPI_UV_JSON_URL, proxy_url=proxy_url, timeout=25).decode("utf-8"))
+        wheel_url = ""
+        expected_sha = ""
+        for item in meta.get("urls") or []:
+            fn = str(item.get("filename") or "")
+            if fn.endswith("win_amd64.whl") or ("py3-none-win_amd64" in fn):
+                wheel_url = str(item.get("url") or "")
+                digests = item.get("digests")
+                expected_sha = str(digests.get("sha256") or "").strip().lower() if isinstance(digests, dict) else ""
+                break
+        if not wheel_url:
+            raise RuntimeError("未能从 PyPI 找到适用于 Windows x64 的 uv 安装包")
+        candidate = http_get_bytes(wheel_url, proxy_url=proxy_url, timeout=90)
+        if expected_sha and sha256_bytes(candidate).lower() != expected_sha:
+            raise RuntimeError("下载的 uv wheel SHA-256 校验不匹配")
+        uv_exe_bytes = _extract_uv_exe_from_wheel(candidate, exe_name)
     target_uv = base / "bin" / exe_name
     target_uv.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory() as tmp_d:
-        whl = Path(tmp_d) / "uv.whl"
-        whl.write_bytes(wheel_bytes)
-        with zipfile.ZipFile(whl, "r") as zf:
-            for info in zf.infolist():
-                if info.filename.endswith(f"/{exe_name}") or info.filename == exe_name:
-                    write_bytes_atomic(target_uv, zf.read(info))
-                    return target_uv
-    raise RuntimeError("下载的 uv wheel 中未包含 uv.exe")
+    write_bytes_atomic(target_uv, uv_exe_bytes)
+    return target_uv
 
 
-def maybe_prompt_first_run_proxy(base: Path, *, yes: bool) -> str:
+def maybe_prompt_first_run_proxy(base: Path, *, yes: bool) -> tuple[str, bool]:
     if yes or not sys.stdin or not sys.stdin.isatty():
-        return ""
+        return ("", False)
     print("正在测试依赖源连接速度...", flush=True)
     t0 = time.perf_counter()
     try:
         data = http_get_bytes(PYPI_PROBE_HOST_URL, timeout=8, max_bytes=256 * 1024)
         dt = max(0.05, time.perf_counter() - t0)
         kbps = (len(data) / 1024.0) / dt
-        print(f"当前直连响应正常 ({kbps:.0f} KB/s)。直接按回车继续，或输入 y 配置本地代理: ", end="", flush=True)
+        if kbps >= SLOW_PROBE_KBPS:
+            print(
+                f"当前直连响应正常 ({kbps:.0f} KB/s)。"
+                "直接按回车继续，输入 m 启用国内镜像加速，输入 y 配置本地代理: ",
+                end="",
+                flush=True,
+            )
+        else:
+            print(
+                f"当前直连较慢 ({kbps:.0f} KB/s)。"
+                "推荐输入 m 启用国内镜像加速，或输入 y 配置本地代理（直接回车继续直连）: ",
+                end="",
+                flush=True,
+            )
     except Exception:
-        print("直连测试较慢或失败。建议输入 y 配置本地代理（直接回车则继续直连）: ", end="", flush=True)
+        print(
+            "直连测试失败或超时。推荐输入 m 启用国内镜像加速，或输入 y 配置本地代理（直接回车继续直连）: ",
+            end="",
+            flush=True,
+        )
     choice = sys.stdin.readline().strip().lower()
+    if choice in ("m", "mirror"):
+        save_cn_mirror_to_config(True, base)
+        print(
+            "已启用国内镜像加速。如需同时配置本地代理请输入地址（例如 http://127.0.0.1:7890，直接回车跳过）: ",
+            end="",
+            flush=True,
+        )
+        entered = sys.stdin.readline().strip()
+        if entered:
+            save_proxy_to_config(entered, base)
+        return (entered, True)
     if choice != "y":
-        return ""
+        return ("", False)
     print("请输入代理地址（例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080）: ", end="", flush=True)
     entered = sys.stdin.readline().strip()
     if entered:
         save_proxy_to_config(entered, base)
-    return entered
+    return (entered, False)
+
+
+def _sync_environment_with_cn_mirror(
+    base: Path,
+    uv_exe: Path,
+    env: dict[str, str],
+    sync_kw: dict[str, Any],
+) -> None:
+    print("正在使用国内镜像同步 Python 运行环境（约 75 MB，已校验锁定哈希）...", flush=True)
+    no_cache_args = ["--no-cache"] if not (base / ".git").exists() else []
+    tmp_dir = base / "tmp" / "launcher"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    req_path = tmp_dir / f"locked-reqs-{os.getpid()}.txt"
+    try:
+        export_res = subprocess.run(
+            [
+                str(uv_exe),
+                "export",
+                "--frozen",
+                "--no-dev",
+                "--no-emit-project",
+                "-o",
+                str(req_path),
+            ],
+            cwd=str(base),
+            env=env,
+            **sync_kw,
+        )
+        if export_res.returncode != 0 or not req_path.is_file():
+            raise RuntimeError(f"uv export 导出锁定依赖失败 (退出码 {export_res.returncode})")
+
+        if not venv_python_exe(base).is_file():
+            venv_ok = False
+            mirror_candidates: tuple[str, ...] = (*CN_PYTHON_INSTALL_MIRRORS, "")
+            for idx, py_mirror in enumerate(mirror_candidates):
+                venv_env = dict(env)
+                if py_mirror:
+                    venv_env["UV_PYTHON_INSTALL_MIRROR"] = py_mirror
+                else:
+                    venv_env.pop("UV_PYTHON_INSTALL_MIRROR", None)
+                venv_res = subprocess.run(
+                    [str(uv_exe), "venv", str(base / ".venv")],
+                    cwd=str(base),
+                    env=venv_env,
+                    **sync_kw,
+                )
+                if venv_res.returncode == 0 and venv_python_exe(base).is_file():
+                    venv_ok = True
+                    break
+                if idx + 1 < len(mirror_candidates):
+                    print("当前 Python 镜像不可用，自动尝试备用源...", flush=True)
+            if not venv_ok:
+                raise RuntimeError("通过国内镜像准备 Python 运行时失败")
+
+        install_cmd = [
+            str(uv_exe),
+            "pip",
+            "install",
+            "--python",
+            str(venv_python_exe(base)),
+            "--require-hashes",
+            "--default-index",
+            CN_PYPI_SIMPLE_URL,
+            *no_cache_args,
+            "-r",
+            str(req_path),
+        ]
+        inst_res = subprocess.run(install_cmd, cwd=str(base), env=env, **sync_kw)
+        if inst_res.returncode != 0:
+            raise RuntimeError(f"国内镜像安装依赖失败 (退出码 {inst_res.returncode})")
+    finally:
+        req_path.unlink(missing_ok=True)
 
 
 def sync_environment(
     base: Path = ROOT,
     *,
     proxy_url: str = "",
+    cn_mirror: bool = False,
     reinstall: bool = False,
     yes: bool = False,
     stdout_to_stderr: bool = False,
 ) -> None:
     if reinstall:
         shutil.rmtree(base / ".venv", ignore_errors=True)
-    if not proxy_url and not (base / ".venv").exists():
-        picked = maybe_prompt_first_run_proxy(base, yes=yes)
-        if picked:
-            proxy_url = picked if "://" in picked else f"http://{picked}"
+    if not proxy_url and not cn_mirror and not (base / ".venv").exists():
+        picked_proxy, picked_mirror = maybe_prompt_first_run_proxy(base, yes=yes)
+        if picked_proxy:
+            proxy_url = picked_proxy if "://" in picked_proxy else f"http://{picked_proxy}"
+        if picked_mirror:
+            cn_mirror = True
 
-    uv_exe = find_or_bootstrap_uv(base, proxy_url=proxy_url)
+    uv_exe = find_or_bootstrap_uv(base, proxy_url=proxy_url, cn_mirror=cn_mirror)
     env = dict(os.environ)
     env["UV_PYTHON_INSTALL_DIR"] = str((base / ".python").resolve())
     env["UV_CACHE_DIR"] = str((base / "cache" / "uv").resolve())
@@ -702,16 +907,20 @@ def sync_environment(
         for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
             env[k] = proxy_url
 
-    print("正在同步 Python 运行环境（约 75 MB，支持断点续传）...", flush=True)
-    cmd = [str(uv_exe), "sync", "--frozen", "--no-dev"]
-    if not (base / ".git").exists():
-        cmd.append("--no-cache")
     sync_kw = _child_console_kwargs()
     if stdout_to_stderr and "stderr" in sync_kw:
         sync_kw["stdout"] = sync_kw["stderr"]
-    res = subprocess.run(cmd, cwd=str(base), env=env, **sync_kw)
-    if res.returncode != 0:
-        raise RuntimeError(f"uv sync 执行失败 (退出码 {res.returncode})")
+
+    if cn_mirror:
+        _sync_environment_with_cn_mirror(base, uv_exe, env, sync_kw)
+    else:
+        print("正在同步 Python 运行环境（约 75 MB，支持断点续传）...", flush=True)
+        cmd = [str(uv_exe), "sync", "--frozen", "--no-dev"]
+        if not (base / ".git").exists():
+            cmd.append("--no-cache")
+        res = subprocess.run(cmd, cwd=str(base), env=env, **sync_kw)
+        if res.returncode != 0:
+            raise RuntimeError(f"uv sync 执行失败 (退出码 {res.returncode})")
 
     ok, problem = verify_venv_imports(base)
     if not ok:
@@ -1282,7 +1491,7 @@ def relaunch_clean_executable(base: Path, raw_args: list[str]) -> int:
     return subprocess.call(target, cwd=str(base), env=clean_env)
 
 
-def run_doctor(base: Path, *, proxy_url: str, yes: bool) -> int:
+def run_doctor(base: Path, *, proxy_url: str, cn_mirror: bool = False, yes: bool) -> int:
     print(f"=== jav-sub v{read_local_version(base)} 启动器自检 ===", flush=True)
     for required in ("launcher.py", "pyproject.toml", "uv.lock", "src"):
         if not (base / required).exists():
@@ -1290,7 +1499,7 @@ def run_doctor(base: Path, *, proxy_url: str, yes: bool) -> int:
             return 1
     if not (base / ".git").exists() and not environment_is_current(base):
         print("检测到运行环境缺失或未同步，正在自动修复...", flush=True)
-        sync_environment(base, proxy_url=proxy_url, yes=yes)
+        sync_environment(base, proxy_url=proxy_url, cn_mirror=cn_mirror, yes=yes)
     py = venv_python_exe(base)
     if py.is_file():
         return subprocess.call(
@@ -1326,13 +1535,14 @@ def main(argv: list[str] | None = None) -> int:
     if raw_args and raw_args[0] in CLI_PASSTHROUGH_SUBCOMMANDS:
         cfg = read_saved_config(ROOT)
         proxy = resolve_effective_proxy("", cfg)
+        cn_mirror = resolve_cn_mirror_enabled(False, cfg)
         if not environment_is_current(ROOT):
             _ensure_interactive_console()
             if "--json" in raw_args:
                 with contextlib.redirect_stdout(sys.stderr):
-                    sync_environment(ROOT, proxy_url=proxy, yes=True, stdout_to_stderr=True)
+                    sync_environment(ROOT, proxy_url=proxy, cn_mirror=cn_mirror, yes=True, stdout_to_stderr=True)
             else:
-                sync_environment(ROOT, proxy_url=proxy, yes=True)
+                sync_environment(ROOT, proxy_url=proxy, cn_mirror=cn_mirror, yes=True)
         return subprocess.call(
             [str(venv_python_exe(ROOT)), str(ROOT / "launcher.py"), *raw_args],
             cwd=str(ROOT),
@@ -1345,6 +1555,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--keep-console", action="store_true", help="窗口打开后保留命令行窗口")
     parser.add_argument("--no-window", action="store_true", help="仅启动本地 HTTP/SSE 服务，不打开桌面窗口")
     parser.add_argument("--proxy", default="", help="指定本次使用的 HTTP/HTTPS/SOCKS5 代理地址")
+    parser.add_argument("--cn-mirror", action="store_true", help="启用国内镜像加速（依赖与模型下载）")
     parser.add_argument("--yes", action="store_true", help="自动确认提示，不等待交互输入")
     parser.add_argument("--reinstall", action="store_true", help="重新安装 .venv 运行环境")
     parser.add_argument("--install-only", action="store_true", help="仅完成安装/自检/更新后退出，不启动主窗口")
@@ -1365,6 +1576,9 @@ def main(argv: list[str] | None = None) -> int:
         proxy = resolve_effective_proxy(args.proxy, cfg)
         if args.proxy.strip():
             os.environ["JAV_SUB_CLI_PROXY"] = proxy
+        cn_mirror = resolve_cn_mirror_enabled(args.cn_mirror, cfg)
+        if args.cn_mirror:
+            save_cn_mirror_to_config(True, ROOT)
 
         if args.update:
             _ensure_interactive_console()
@@ -1377,13 +1591,19 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.doctor:
             _ensure_interactive_console()
-            rc = run_doctor(ROOT, proxy_url=proxy, yes=args.yes)
+            rc = run_doctor(ROOT, proxy_url=proxy, cn_mirror=cn_mirror, yes=args.yes)
             if rc != 0 or args.install_only:
                 return rc
 
         if args.reinstall or not environment_is_current(ROOT):
             _ensure_interactive_console()
-            sync_environment(ROOT, proxy_url=proxy, reinstall=args.reinstall, yes=args.yes)
+            sync_environment(
+                ROOT,
+                proxy_url=proxy,
+                cn_mirror=cn_mirror,
+                reinstall=args.reinstall,
+                yes=args.yes,
+            )
 
         if args.install_only:
             return 0

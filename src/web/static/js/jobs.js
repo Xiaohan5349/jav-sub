@@ -255,7 +255,6 @@ export function stageGroups(job) {
   return groups;
 }
 
-let lastSyncedNativeTitle = '';
 
 function formatDuration(sec) {
   if (sec === null || sec === undefined || Number.isNaN(Number(sec)) || Number(sec) < 0) {
@@ -270,6 +269,13 @@ function formatDuration(sec) {
   const hrs = Math.floor(mins / 60);
   const remMin = mins % 60;
   return `${hrs}h ${String(remMin).padStart(2, '0')}m`;
+}
+
+const AUDIO_SOURCE_EXTENSIONS = ['.mp3', '.wav', '.flac', '.m4a', '.aac', '.ogg', '.wma'];
+
+function isAudioSourceJob(job) {
+  const low = String(job.video_path || '').trim().toLowerCase();
+  return AUDIO_SOURCE_EXTENSIONS.some((ext) => low.endsWith(ext));
 }
 
 /** The server calls every kind of subtitle or text input `srt`. */
@@ -461,7 +467,7 @@ function openJobMoreMenu(anchorBtn, job, handlers = {}) {
         }
       },
     });
-    if (!isTextSourceJob(job)) {
+    if (!isTextSourceJob(job) && !isAudioSourceJob(job)) {
       addItem({
         label: '封装软字幕 (MKV)…',
         meta: '.mkv',
@@ -513,7 +519,7 @@ function openJobMoreMenu(anchorBtn, job, handlers = {}) {
         }
       },
     });
-    if (!isTextSourceJob(job)) {
+    if (!isTextSourceJob(job) && !isAudioSourceJob(job)) {
       addItem({
         label: '封装软字幕 (MKV)…',
         meta: '.mkv',
@@ -647,6 +653,9 @@ function populateJobActions(
   }
 
   if (job.status === 'failed' || job.status === 'cancelled' || job.status === 'export_failed') {
+    if (job.status === 'export_failed' && job.generation_id && onOpenSaveAs) {
+      actionsEl.appendChild(makeBtn('另存到其他文件夹…', 'btn-secondary', () => onOpenSaveAs(job)));
+    }
     const retryLabel = job.status === 'export_failed' ? '重试导出' : '重试';
     const btnRetry = makeBtn(retryLabel, 'btn-secondary', async () => {
       try {
@@ -866,29 +875,8 @@ export function renderJobsView(state, onRefreshNeeded, handlers = {}) {
     blockedHint.hidden = summary.unfinished === 0;
   }
 
-  // Reflect active progress in window title (and native pywebview window title when available).
-  if (typeof document !== 'undefined') {
-    const nextTitle = summary.windowTitle;
-    if (document.title !== nextTitle) {
-      document.title = nextTitle;
-    }
-    if (
-      lastSyncedNativeTitle !== nextTitle &&
-      typeof window !== 'undefined' &&
-      window.pywebview?.api?.set_title
-    ) {
-      try {
-        const res = window.pywebview.api.set_title(nextTitle);
-        lastSyncedNativeTitle = nextTitle;
-        if (res && typeof res.catch === 'function') {
-          res.catch(() => {
-            if (lastSyncedNativeTitle === nextTitle) lastSyncedNativeTitle = '';
-          });
-        }
-      } catch {
-        // Non-blocking native title sync
-      }
-    }
+  if (typeof document !== 'undefined' && document.title !== summary.windowTitle) {
+    document.title = summary.windowTitle;
   }
 
   const unfinished = jobs.filter((j) => UNFINISHED_STATUSES.has(j.status));

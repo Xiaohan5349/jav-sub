@@ -53,19 +53,19 @@
 1. `doctor --json`：检查 FFmpeg、独立显卡与配置是否就绪。
 2. `config schema --json`：枚举全部可用配置键、类型、取值范围与默认值（无需硬编码配置表）。
 3. `models status --json` / `models prepare --json`：检查并按需预下载运行库、语音识别模型与本地翻译模型。
-4. `run <视频或目录> --dry-run --json`：预演目录展开、输出路径、冲突策略与单次覆盖参数，确认无误后去掉 `--dry-run` 正式执行。
+4. `run <视频/音频或目录> --dry-run --json`：预演目录展开、输出路径、冲突策略与单次覆盖参数，确认无误后去掉 `--dry-run` 正式执行。
 5. `jobs subtitles <job_id> --json`：读取已完成任务经 SHA-256 校验的结构化双语字幕（与 `GET /api/jobs/{job_id}/subtitles` 返回完全一致的 `schema_version: 1` 格式）。
 6. `jobs reexport` / `jobs mux` / `jobs retranslate`：基于内部归档零显卡重新排版导出 SRT、无损封装 MKV 软字幕，或跳过识别按新参数重译。
 
-### `run`：批处理视频、目录、字幕与文本
+### `run`：批处理音视频、目录、字幕与文本
 
 ```powershell
-# 生成字幕（支持单个/多个视频、目录自动展开或已有 .srt）
+# 生成字幕（支持单个/多个视频或音频、目录自动展开或已有 .srt）
 # --mode: zh | bilingual | ja_only（默认 zh）
 # --on-exists: overwrite | skip | rename（已有文件默认自动编号另存）
 .\jav-sub-cli.cmd run sample-a.mp4 --mode bilingual --on-exists skip --json
 
-# 递归扫描目录中全部视频，预演执行计划后再正式运行
+# 递归扫描目录中全部音视频，预演执行计划后再正式运行
 .\jav-sub-cli.cmd run D:\media\batch --recursive --output-dir D:\subs --dry-run --json
 .\jav-sub-cli.cmd run D:\media\batch --recursive --output-dir D:\subs --on-exists skip --json
 
@@ -121,14 +121,16 @@
 # 查询全部配置项的机器可读 Schema（类型、默认值、范围、枚举、是否敏感）
 .\jav-sub-cli.cmd config schema --json
 
-# 查看、校验、修改或重置 config/config.json 持久化配置
+# 查看、校验、修改、重置或测试代理配置
 .\jav-sub-cli.cmd config show --json
 .\jav-sub-cli.cmd config validate --json
 .\jav-sub-cli.cmd config set TARGET_LANG=繁體中文 SUBTITLE_STRIP_PUNCTUATION=1 --json
 .\jav-sub-cli.cmd config reset ASR_SOURCE_LANG TRANSLATION_STYLE --json
+.\jav-sub-cli.cmd config test-proxy --protocol http --host 127.0.0.1 --port 7890 --json
+.\jav-sub-cli.cmd config test-proxy --protocol http --host 127.0.0.1 --port 7890 --save --json
 ```
 
-### `jobs`：查询任务、读取结构化字幕、重导出与重译
+### `jobs`：查询任务、读取结构化字幕、重导出、重试与删除
 
 ```powershell
 # 列出历史与队列任务（支持按状态筛选与条数限制）
@@ -149,16 +151,34 @@
 
 # 跳过语音识别，按新参数重新翻译已有归档（自动继承归档源语言，未传 --on-exists 时自动编号另存）
 .\jav-sub-cli.cmd jobs retranslate <job_id> --mode zh --target-lang English --json
+
+# 重试默认沿用入队快照。指定后端、目标语言或模型等覆盖参数时，使用当前设置与指定参数。导出失败直接复用归档。
+.\jav-sub-cli.cmd jobs retry <job_id> --dry-run --json
+.\jav-sub-cli.cmd jobs retry <job_id> --json
+
+# 删除单条已结束任务记录，或批量清除全部已结束任务记录（不删除已导出字幕与内部归档）
+.\jav-sub-cli.cmd jobs delete <job_id> --json
+.\jav-sub-cli.cmd jobs delete --finished --json
 ```
 
-### `models` 与 `storage`：模型预下载与安全清理
+### `models` 与 `storage`：模型管理、API 探针与安全清理
 
 ```powershell
 # 查看运行库、ASR 与本地翻译模型就绪状态
 .\jav-sub-cli.cmd models status --json
 
-# 显式预下载并校验运行库与模型（支持 --backend、--ja-only 与 --set 临时指定自定义模型）
+# 显式预下载并校验运行库与模型（支持 --backend、--ja-only 与 --set 临时指定自定义模型或 CN_MIRROR_ENABLED=1）
 .\jav-sub-cli.cmd models prepare --json
+
+# 拉取当前配置的 OpenAI 兼容 API 端点可用模型列表（支持 --base-url 与 --set 单次覆盖）
+.\jav-sub-cli.cmd models list-api --json
+
+# 检查 HuggingFace 最新默认语音识别模型权重与本地差异（只读）
+.\jav-sub-cli.cmd models check --json
+
+# 下载、校验并切换默认语音识别模型至最新版本（或加 --bundled 对齐内置推荐版；支持 --dry-run）
+.\jav-sub-cli.cmd models update --dry-run --json
+.\jav-sub-cli.cmd models update --json
 
 # 扫描各存储分类与未在 config/config.json 中启用的模型缓存占用
 .\jav-sub-cli.cmd storage summary --json
@@ -170,8 +190,8 @@
 
 ### `--json` 输出、错误信封与退出码
 
-- **流式 JSONL 命令**（`run`、`jobs retranslate`、`models prepare`，不含 `--dry-run`）：每行输出一条 UTF-8 JSON 事件（`log` / `job` 等），结束时输出一条 `kind: "summary"` 汇总记录；若前置校验或执行中断，输出 `{"kind": "error", "ok": false, "code": "...", "message": "..."}`。
-- **单对象 JSON 命令**（`doctor`、`config`、`jobs list/show/subtitles/reexport/mux`、`models status`、`storage` 以及 `--dry-run`）：输出单个 UTF-8 JSON 对象；参数解析失败或业务校验失败时同样向标准输出返回 `{"ok": false, "code": "...", "message": "..."}`，便于脚本统一解析。
+- **流式 JSONL 命令**（`run`、`jobs retranslate`、`jobs retry`、`models prepare`、`models update`，不含 `--dry-run`）：每行输出一条 UTF-8 JSON 事件（`log` / `job` / `progress` 等），结束时输出一条 `kind: "summary"` 汇总记录；若前置校验或执行中断，输出 `{"kind": "error", "ok": false, "code": "...", "message": "..."}`。
+- **单对象 JSON 命令**（`doctor`、`config`、`jobs list/show/subtitles/reexport/mux/delete`、`models status/list-api/check`、`storage` 以及 `--dry-run`）：输出单个 UTF-8 JSON 对象；参数解析失败或业务校验失败时同样向标准输出返回 `{"ok": false, "code": "...", "message": "..."}`，便于脚本统一解析。
 - 常用退出码：
 
 | 退出码 | 含义 |
@@ -307,8 +327,8 @@
      }
      ```
    - 任务删除时携带 `"stage": "deleted"` 与 `"deleted": true`。
-   - 队列重排 / 批量暂停恢复时推送 `stage: "reordered" | "paused_all" | "resumed_all"`（不附带单个 `job`，客户端可按需调用 `GET /api/jobs` 同步）。
-3. **其他事件**：`kind: "log"`（实时日志）、`kind: "gpu"`、`kind: "update"`、`kind: "model_update"`、`kind: "storage"`。
+   - 队列重排 / 批量提交 / 批量暂停恢复 / 清除已结束时推送 `stage: "reordered" | "submitted_batch" | "paused_all" | "resumed_all" | "cleared_finished"`（不附带单个 `job`，客户端可按需调用 `GET /api/jobs` 同步）。
+3. **其他事件**：`kind: "log"`（实时日志）、`kind: "gpu"`、`kind: "mux"`（MKV 无损软字幕封装进度与结果）、`kind: "update"`、`kind: "model_update"`、`kind: "storage"`。
 
 ### 断线恢复与防丢事件做法
 

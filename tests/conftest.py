@@ -26,7 +26,7 @@ def _isolated_workspace_root(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
         "https_proxy",
         "all_proxy",
         "JAV_SUB_CLI_PROXY",
-        "ASR_MAX_NEW_TOKENS",
+        "JAV_SUB_RELEASE_API_URL",
     ):
         monkeypatch.delenv(key, raising=False)
     # Remove any ambient project keys so tests start from clean defaults unless overridden.

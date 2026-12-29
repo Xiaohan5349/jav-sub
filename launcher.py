@@ -187,18 +187,12 @@ def main(argv: list[str] | None = None) -> int:
 
                 icon_path = paths.root / "src" / "assets" / "images" / "icon.ico"
 
-                class _WindowApi:
-                    def set_title(self, title: str) -> None:
-                        cleaned = str(title or "SubSakura").strip() or "SubSakura"
-                        win.set_title(cleaned[:120])
-
                 win = webview.create_window(
                     "SubSakura",
                     url,
                     width=1180,
                     height=780,
                     min_size=(940, 620),
-                    js_api=_WindowApi(),
                 )
 
                 def _bind_native_drop() -> None:

@@ -2,7 +2,7 @@
 
 const inflightGets = new Map();
 
-export async function readErrorDetail(resp) {
+async function readErrorDetail(resp) {
   try {
     const data = await resp.json();
     if (data && typeof data.detail === 'string') return data.detail;

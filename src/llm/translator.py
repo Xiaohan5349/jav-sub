@@ -8,6 +8,7 @@ import itertools
 import logging
 import threading
 from collections.abc import Collection, Sequence
+import time
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit
@@ -16,13 +17,12 @@ from core.errors import AppError, JobCancelledError
 from core.gpu import GpuCoordinator
 from core.hub import check_gguf_ready
 from core.paths import WorkspacePaths
-from core.settings import ConfigSnapshot, is_default_japanese_source, normalize_base_url
+from core.settings import ConfigSnapshot, is_default_japanese_source
 from core.works import WorkTerm, match_work_terms, ocr_variants, parse_work_terms
 from llm.cache import FilmTranslationCache, build_film_cache_key
 from llm.local_server import LlamaServerManager
 from llm.vram import inspect_gguf_geometry
 from llm.prompt import (
-    API_MAX_RETRY_TOKEN_BUDGET,
     LOCAL_BATCH_DELIMITER,
     LOCAL_SCENE_GAP_S,
     NO_KANA_PLAIN_GBNF,
@@ -30,13 +30,11 @@ from llm.prompt import (
     GlossaryEntry,
     SourceContext,
     build_batch_messages,
-    build_bounded_schema,
     build_local_delimiter_messages,
     build_local_single_messages,
     check_cue_issues,
     estimate_local_delimiter_budget,
     estimate_local_single_budget,
-    estimate_response_token_budget,
     is_source_echo,
     join_sakura_cue,
     map_hymt_target_lang,
@@ -51,7 +49,6 @@ from llm.prompt import (
 )
 from subtitles.zh_style import is_chinese_target
 from llm.transport import (
-    MaxTokensCeilingStore,
     ResponseTruncatedError,
     call_llamacpp_chat,
     call_openai_chat,
@@ -148,7 +145,8 @@ def plan_translation_batches(
     for idx in pending_ids:
         ja_len = len(str(cues[idx].get("text", "")))
         must_keep_connected = (
-            bool(curr)
+            max_items > 1
+            and bool(curr)
             and curr[-1] == idx - 1
             and bool(cues[idx].get("continues_from_previous"))
             and len(curr) < max_items + 4
@@ -178,8 +176,65 @@ def plan_translation_batches(
     return batches
 
 
+class _CompositeCancelEvent:
+    """Signals cancellation when either the caller's `cancel_event` or a pool-local `abort_event` fires."""
+
+    def __init__(self, primary: threading.Event | None, abort: threading.Event) -> None:
+        self._primary = primary
+        self._abort = abort
+
+    def is_set(self) -> bool:
+        return self._abort.is_set() or (self._primary is not None and self._primary.is_set())
+
+    def wait(self, timeout: float | None = None) -> bool:
+        if self.is_set():
+            return True
+        if self._primary is None:
+            return self._abort.wait(timeout=timeout)
+        deadline = None if timeout is None else (time.monotonic() + max(0.0, float(timeout)))
+        while True:
+            if self.is_set():
+                return True
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return False
+                step = min(0.08, rem)
+            else:
+                step = 0.08
+            self._abort.wait(timeout=step)
+
+
+def _run_cancellable_pool(
+    workers: int,
+    items: list[Any],
+    fn: Callable[[Any, Any], None],
+    cancel_event: threading.Event | None,
+) -> None:
+    """Execute `fn(item, eff_cancel)` across a thread pool, immediately aborting peers on first fatal error."""
+    if not items:
+        return
+    abort_ev = threading.Event()
+    eff_cancel = _CompositeCancelEvent(cancel_event, abort_ev)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(workers))) as pool:
+        futures = [pool.submit(fn, item, eff_cancel) for item in items]
+        for fut in concurrent.futures.as_completed(futures):
+            try:
+                fut.result()
+            except BaseException:
+                abort_ev.set()
+                for other in futures:
+                    other.cancel()
+                raise
+
+
+def _should_accept_repair(ja_src: str, prev: str, cand: str) -> bool:
+    """Never overwrite an existing non-echo translation with a source echo."""
+    return not (prev and not is_source_echo(ja_src, prev) and is_source_echo(ja_src, cand))
+
+
 class SubtitleTranslator:
-    """Translates planned Japanese cues via local `llama-server` or OpenAI-compatible `/chat/completions`."""
+    """Translates planned subtitle cues via local `llama-server` or OpenAI-compatible `/chat/completions`."""
 
     def __init__(
         self,
@@ -190,9 +245,6 @@ class SubtitleTranslator:
         self.paths = paths
         self.gpu = gpu
         self.local_server = local_server or LlamaServerManager(paths, gpu)
-        self.ceiling_store = MaxTokensCeilingStore(
-            paths.llm_cache_dir / "max_tokens.json"
-        )
 
     def translate_cues(
         self,
@@ -349,11 +401,7 @@ class SubtitleTranslator:
                     self.local_server.shutdown()
         else:
             source_ctx = SourceContext(cues)
-            cfg_workers = int(
-                max_workers_override
-                if max_workers_override is not None
-                else snapshot.get("TRANSLATION_MAX_WORKERS", 4)
-            )
+            cfg_workers = max_workers_override if max_workers_override is not None else int(snapshot.get("TRANSLATION_MAX_WORKERS", 4))
             self._execute_api_translation_and_repair(
                 cues=cues,
                 source_ctx=source_ctx,
@@ -495,9 +543,6 @@ class SubtitleTranslator:
         term_female_raw = snapshot.term_female
         glossary_raw = snapshot.glossary
         full_prefix = None if len(cues) > 1800 else source_ctx.serialize_all()
-        base_url_norm = normalize_base_url(snapshot.raw("OPENAI_COMPATIBILITY_BASE_URL"))
-        model_name = snapshot.raw("LLM_MODEL_NAME").strip()
-        max_cfg_cap = int(snapshot.get("TRANSLATION_MAX_TOKENS", 65536))
 
         batches = plan_translation_batches(
             cues,
@@ -516,21 +561,22 @@ class SubtitleTranslator:
             repair_hint: str = "",
             radius: int = focus_radius,
             ctx_chars: int = focus_context_chars,
+            eff_cancel: Any = None,
         ) -> dict[int, str]:
             """Iteratively translate `ids`, bisecting format/truncation failures on strict progress."""
+            active_cancel = eff_cancel if eff_cancel is not None else cancel_event
             collected: dict[int, str] = {}
             stack: list[tuple[list[int], int, int]] = [(list(ids), radius, ctx_chars)]
             while stack:
                 span_ids, cur_radius, cur_ctx = stack.pop()
-                if cancel_event is not None and cancel_event.is_set():
+                if active_cancel is not None and active_cancel.is_set():
                     raise JobCancelledError("任务已取消")
 
                 last_err: Exception | None = None
                 prev_truncated = False
                 resolved = False
-                budget = estimate_response_token_budget(cues, span_ids)
                 for attempt in range(3):
-                    if cancel_event is not None and cancel_event.is_set():
+                    if active_cancel is not None and active_cancel.is_set():
                         raise JobCancelledError("任务已取消")
                     is_single = len(span_ids) == 1
                     if is_single and attempt >= 2:
@@ -558,18 +604,11 @@ class SubtitleTranslator:
                         focus_context_chars=eff_ctx,
                         repair_hint=repair_hint,
                     )
-                    schema = build_bounded_schema(span_ids)
-                    eff_budget = self.ceiling_store.clamp(
-                        base_url_norm, model_name, min(max_cfg_cap, budget)
-                    )
                     try:
                         raw = call_openai_chat(
                             messages,
-                            schema=schema,
-                            token_budget=budget,
                             snapshot=snapshot,
-                            ceiling_store=self.ceiling_store,
-                            cancel_event=cancel_event,
+                            cancel_event=active_cancel,
                         )
                         parsed = parse_translation_json(raw, span_ids)
                         missing = [i for i in span_ids if i not in parsed]
@@ -585,18 +624,7 @@ class SubtitleTranslator:
                     except (ResponseTruncatedError, FormatRetryError) as exc:
                         last_err = exc
                         prev_truncated = isinstance(exc, ResponseTruncatedError)
-                        if prev_truncated:
-                            next_budget = min(API_MAX_RETRY_TOKEN_BUDGET, budget * 2)
-                            next_eff_budget = self.ceiling_store.clamp(
-                                base_url_norm, model_name, min(max_cfg_cap, next_budget)
-                            )
-                            if is_single:
-                                budget = next_budget
-                            elif attempt == 0 and next_eff_budget > eff_budget:
-                                budget = next_budget
-                            else:
-                                break
-                        elif not is_single and attempt >= 1:
+                        if not is_single and (prev_truncated or attempt >= 1):
                             break
 
                 if resolved:
@@ -614,9 +642,9 @@ class SubtitleTranslator:
                 )
             return collected
 
-        def _run_batch(batch_ids: list[int]) -> None:
+        def _run_batch(batch_ids: list[int], eff_cancel: Any) -> None:
             nonlocal done_cues
-            result = _translate_span(batch_ids)
+            result = _translate_span(batch_ids, eff_cancel=eff_cancel)
             cache.update_many(result)
             with state_lock:
                 translations.update(result)
@@ -625,17 +653,9 @@ class SubtitleTranslator:
             if on_stage is not None:
                 on_stage("translating", min(total, current_done), total)
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(_run_batch, b) for b in batches]
-            for fut in concurrent.futures.as_completed(futures):
-                try:
-                    fut.result()
-                except BaseException:
-                    for other in futures:
-                        other.cancel()
-                    raise
+        _run_cancellable_pool(workers, batches, _run_batch, cancel_event)
 
-        # --- Localized Repair Pass (Stage 1: contextual, Stage 2: no-kana schema) ---
+        # --- Localized Repair Pass (Stage 1: contextual, Stage 2: strict no-kana prompt) ---
         suspect_ids = [
             i
             for i in range(total)
@@ -673,10 +693,8 @@ class SubtitleTranslator:
                 for idx, cand in stage1.items():
                     prev = translations.get(idx, "")
                     ja_src = str(cues[idx].get("text", ""))
-                    # Guard: never overwrite a non-echo translation with a source echo.
-                    if prev and not is_source_echo(ja_src, prev) and is_source_echo(ja_src, cand):
-                        continue
-                    accepted[idx] = cand
+                    if _should_accept_repair(ja_src, prev, cand):
+                        accepted[idx] = cand
                 if accepted:
                     translations.update(accepted)
                     cache.update_many(accepted)
@@ -703,7 +721,8 @@ class SubtitleTranslator:
                     )
                 )
             ]
-            if still_kana_or_echo and target_lang.strip() in ("简体中文", "繁體中文", "繁体中文", "English"):
+            official_target, target_is_zh = map_hymt_target_lang(target_lang)
+            if still_kana_or_echo and (target_is_zh or official_target == "English"):
                 try:
                     stage2 = _translate_span(
                         still_kana_or_echo,
@@ -713,8 +732,15 @@ class SubtitleTranslator:
                             else "严禁照抄原文，必须完整自然地翻译为目标语言。"
                         ),
                     )
-                    translations.update(stage2)
-                    cache.update_many(stage2)
+                    accepted2: dict[int, str] = {}
+                    for idx, cand in stage2.items():
+                        prev = translations.get(idx, "")
+                        ja_src = str(cues[idx].get("text", ""))
+                        if _should_accept_repair(ja_src, prev, cand):
+                            accepted2[idx] = cand
+                    if accepted2:
+                        translations.update(accepted2)
+                        cache.update_many(accepted2)
                 except JobCancelledError:
                     raise
                 except AppError as exc:
@@ -786,7 +812,7 @@ class SubtitleTranslator:
         if on_stage is not None:
             on_stage("translating", done_cues, total)
 
-        def _translate_sakura(ids: list[int], *, forbid_kana: bool = False) -> dict[int, str]:
+        def _translate_sakura(ids: list[int], *, active_cancel: Any, forbid_kana: bool = False) -> dict[int, str]:
             rows = [(i, line) for i in ids for line in sakura_cue_lines(str(cues[i].get("text", "")))]
             grouped: dict[int, list[str]] = {}
             for (i, _), out in zip(
@@ -796,7 +822,7 @@ class SubtitleTranslator:
                     rows,
                     terms=_terms_for(ids[0], work_terms, ocr_cues),
                     ctx_per_slot=ctx_per_slot,
-                    cancel_event=cancel_event,
+                    cancel_event=active_cancel,
                     forbid_kana=forbid_kana,
                 ),
                 strict=True,
@@ -810,9 +836,11 @@ class SubtitleTranslator:
             batch_failed: bool = False,
             forbid_kana: bool = False,
             repair_hint: str = "",
+            eff_cancel: Any = None,
         ) -> str:
+            active_cancel = eff_cancel if eff_cancel is not None else cancel_event
             if sakura:
-                return _translate_sakura([cue_idx], forbid_kana=forbid_kana)[cue_idx]
+                return _translate_sakura([cue_idx], active_cancel=active_cancel, forbid_kana=forbid_kana)[cue_idx]
             ja = str(cues[cue_idx].get("text", "")).strip()
             terms = _terms_for(cue_idx, glossary_entries, ocr_cues)
             base_budget = estimate_local_single_budget(ja)
@@ -820,7 +848,7 @@ class SubtitleTranslator:
             prev_truncated = False
 
             for attempt in range(3):
-                if cancel_event is not None and cancel_event.is_set():
+                if active_cancel is not None and active_cancel.is_set():
                     raise JobCancelledError("任务已取消")
                 include_ctx = attempt < 2
                 radius = 3 if attempt == 0 else (1 if prev_truncated else 2)
@@ -852,7 +880,7 @@ class SubtitleTranslator:
                         max_tokens=budget,
                         temperature=local_temp,
                         repeat_penalty=local_rep_pen,
-                        cancel_event=cancel_event,
+                        cancel_event=active_cancel,
                         on_cancelled=self.local_server.mark_retiring_after_cancel,
                     )
                     return parse_local_single_reply(raw)
@@ -867,11 +895,12 @@ class SubtitleTranslator:
                 f"第 {cue_idx + 1} 条字幕多次重试后仍无法得到合法译文：{last_err}",
             )
 
-        def _translate_batch(batch_ids: list[int]) -> dict[int, str]:
-            if cancel_event is not None and cancel_event.is_set():
+        def _translate_batch(batch_ids: list[int], *, eff_cancel: Any = None) -> dict[int, str]:
+            active_cancel = eff_cancel if eff_cancel is not None else cancel_event
+            if active_cancel is not None and active_cancel.is_set():
                 raise JobCancelledError("任务已取消")
             if sakura:
-                return _translate_sakura(batch_ids)
+                return _translate_sakura(batch_ids, active_cancel=active_cancel)
             can_use_delim = len(batch_ids) > 1 and not any(
                 LOCAL_BATCH_DELIMITER in str(cues[i].get("text", "")) for i in batch_ids
             )
@@ -896,7 +925,7 @@ class SubtitleTranslator:
                         max_tokens=budget,
                         temperature=0.7,
                         repeat_penalty=1.05,
-                        cancel_event=cancel_event,
+                        cancel_event=active_cancel,
                         on_cancelled=self.local_server.mark_retiring_after_cancel,
                     )
                     return parse_local_delimiter_reply(raw, batch_ids)
@@ -909,11 +938,11 @@ class SubtitleTranslator:
                         exc,
                     )
 
-            return {idx: _translate_single(idx, batch_failed=can_use_delim) for idx in batch_ids}
+            return {idx: _translate_single(idx, eff_cancel=active_cancel, batch_failed=can_use_delim) for idx in batch_ids}
 
-        def _run_batch(batch_ids: list[int]) -> None:
+        def _run_batch(batch_ids: list[int], eff_cancel: Any) -> None:
             nonlocal done_cues
-            result = _translate_batch(batch_ids)
+            result = _translate_batch(batch_ids, eff_cancel=eff_cancel)
             cache.update_many(result)
             with state_lock:
                 translations.update(result)
@@ -922,15 +951,7 @@ class SubtitleTranslator:
             if on_stage is not None:
                 on_stage("translating", min(total, current_done), total)
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(_run_batch, b) for b in batches]
-            for fut in concurrent.futures.as_completed(futures):
-                try:
-                    fut.result()
-                except BaseException:
-                    for other in futures:
-                        other.cancel()
-                    raise
+        _run_cancellable_pool(workers, batches, _run_batch, cancel_event)
 
         # --- Localized Repair Pass (Stage 1: contextual 1-cue, Stage 2: no-kana plain GBNF) ---
         suspect_ids = [
@@ -973,20 +994,20 @@ class SubtitleTranslator:
                 else "Never echo the source text; translate completely into the target language."
             )
 
-        def _repair_one(idx: int) -> None:
+        repaired_cache_updates: dict[int, str] = {}
+
+        def _repair_one(idx: int, eff_cancel: Any) -> None:
             nonlocal repaired_done
-            if cancel_event is not None and cancel_event.is_set():
+            if eff_cancel.is_set():
                 raise JobCancelledError("任务已取消")
             ja_src = str(cues[idx].get("text", ""))
             try:
-                cand = _translate_single(idx, forbid_kana=False, repair_hint=stage1_hint)
+                cand = _translate_single(idx, forbid_kana=False, repair_hint=stage1_hint, eff_cancel=eff_cancel)
                 with state_lock:
                     prev = translations.get(idx, "")
-                    keep = not (prev and not is_source_echo(ja_src, prev) and is_source_echo(ja_src, cand))
-                    if keep:
+                    if _should_accept_repair(ja_src, prev, cand):
                         translations[idx] = cand
-                if keep:
-                    cache.update_many({idx: cand})
+                        repaired_cache_updates[idx] = cand
             except JobCancelledError:
                 raise
             except AppError as exc:
@@ -1009,10 +1030,12 @@ class SubtitleTranslator:
             )
             if still_bad and allow_no_kana_grammar:
                 try:
-                    cand2 = _translate_single(idx, forbid_kana=True, repair_hint=stage2_hint)
+                    cand2 = _translate_single(idx, forbid_kana=True, repair_hint=stage2_hint, eff_cancel=eff_cancel)
                     with state_lock:
-                        translations[idx] = cand2
-                    cache.update_many({idx: cand2})
+                        prev2 = translations.get(idx, "")
+                        if _should_accept_repair(ja_src, prev2, cand2):
+                            translations[idx] = cand2
+                            repaired_cache_updates[idx] = cand2
                 except JobCancelledError:
                     raise
                 except AppError as exc:
@@ -1028,15 +1051,11 @@ class SubtitleTranslator:
             if on_stage is not None:
                 on_stage("repairing", cur_done, len(suspect_ids))
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            rfuts = [pool.submit(_repair_one, idx) for idx in suspect_ids]
-            for fut in concurrent.futures.as_completed(rfuts):
-                try:
-                    fut.result()
-                except BaseException:
-                    for other in rfuts:
-                        other.cancel()
-                    raise
+        try:
+            _run_cancellable_pool(workers, suspect_ids, _repair_one, cancel_event)
+        finally:
+            if repaired_cache_updates:
+                cache.update_many(repaired_cache_updates)
 
         empty_remaining = [
             i for i in range(total) if not str(translations.get(i) or "").strip()

@@ -35,8 +35,8 @@ STAGE_LABELS: dict[str, str] = {
     StageId.EXTRACTING_AUDIO.value: "提取音频",
     StageId.CHUNKING.value: "音频静音切分",
     StageId.ASR_LOADING.value: "准备语音识别引擎",
-    StageId.ASR_TRANSCRIBING.value: "日语语音识别",
-    StageId.PLANNING_CUES.value: "整理日文断句与时间轴",
+    StageId.ASR_TRANSCRIBING.value: "语音识别",
+    StageId.PLANNING_CUES.value: "整理断句与时间轴",
     StageId.TRANSLATING.value: "字幕翻译",
     StageId.REPAIRING.value: "复译校验",
     StageId.EXPORTING.value: "导出字幕与归档",
@@ -96,7 +96,7 @@ def compute_overall_percent(
 
 @dataclass(frozen=True)
 class AppEvent:
-    kind: str  # "job" | "log" | "gpu" | "update" | "model_update" | "storage"
+    kind: str  # "job" | "log" | "gpu" | "update" | "model_update" | "storage" | "mux"
     job_id: str = ""
     run_id: str = ""
     stage: str = ""

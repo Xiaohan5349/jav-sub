@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 import logging
@@ -131,7 +132,7 @@ def read_app_version(root: Path | None = None) -> str:
             return match.group(1).strip()
     except OSError:
         pass
-    return "1.1.13"
+    return "1.1.19"
 
 
 @dataclass(frozen=True)
@@ -266,8 +267,12 @@ def replace_atomically(src: Path, dst: Path) -> None:
 def write_bytes_atomic(path: Path, data: bytes) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
+    # Keep sibling temp name well below POSIX/SMB 255-byte NAME_MAX even for long multibyte titles.
+    prefix = f"{target.name}."
+    if len(prefix.encode("utf-8")) > 200:
+        prefix = "javsub_tmp_"
     fd, tmp_name = tempfile.mkstemp(
-        prefix=f"{target.name}.",
+        prefix=prefix,
         suffix=".tmp",
         dir=str(target.parent),
     )
@@ -292,6 +297,34 @@ def no_window_kwargs() -> dict[str, Any]:
     if os.name == "nt":
         return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
     return {}
+
+
+def clear_windows_hidden_attr(path: Path) -> None:
+    """Clear Windows/SMB `FILE_ATTRIBUTE_HIDDEN` on exported user-facing files if set."""
+    if os.name != "nt":
+        return
+    try:
+        kernel32 = ctypes.windll.kernel32
+        attrs = int(kernel32.GetFileAttributesW(str(path)))
+        if attrs != 0xFFFFFFFF and (attrs & 0x2):
+            kernel32.SetFileAttributesW(str(path), attrs & ~0x2)
+    except Exception:
+        pass
+
+
+def format_byte_size(num_bytes: int, *, binary: bool = True, iec: bool = False) -> str:
+    """Format byte sizes as decimal (`GB/MB/KB`), binary (`GB/MB/KB`), or IEC (`GiB/MiB/KiB`)."""
+    size = max(0, int(num_bytes))
+    if not binary:
+        units = ((1_000_000_000, "GB", ".2f"), (1_000_000, "MB", ".1f"), (1_000, "KB", ".1f"))
+    elif iec:
+        units = ((1024**3, "GiB", ".2f"), (1024**2, "MiB", ".1f"), (1024, "KiB", ".1f"))
+    else:
+        units = ((1024**3, "GB", ".2f"), (1024**2, "MB", ".1f"), (1024, "KB", ".0f"))
+    for threshold, suffix, fmt in units:
+        if size >= threshold:
+            return f"{size / threshold:{fmt}} {suffix}"
+    return f"{size} B"
 
 
 def sha256_file(
@@ -328,7 +361,10 @@ def _pid_matches_slot(pid: int, created_at: float | None) -> bool:
         if created_at is not None and abs(proc.create_time() - created_at) > 5.0:
             return False
         return True
-    except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+    except psutil.AccessDenied:
+        # Process exists but belongs to an elevated session; treat as alive so we never stomp on it.
+        return True
+    except (psutil.NoSuchProcess, OSError):
         return False
 
 
@@ -430,7 +466,10 @@ class WorkspaceInstanceLock:
                 if alive == 0 and sweep_tmp:
                     self._sweep_disposable_tmp(preserve_job_ids=preserve_job_ids or set())
         except (Timeout, OSError):
-            self.slot_file.unlink(missing_ok=True)
+            try:
+                self.slot_file.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def _slot_is_alive(self, path: Path) -> bool:
         try:
@@ -458,6 +497,25 @@ class WorkspaceInstanceLock:
     def _sweep_disposable_tmp(self, *, preserve_job_ids: set[str]) -> None:
         if self.paths.chunks_tmp_dir.is_dir():
             shutil.rmtree(self.paths.chunks_tmp_dir, ignore_errors=True)
+        if self.paths.mux_tmp_dir.is_dir():
+            if self.paths.mux_lock_path.exists():
+                mux_lock = FileLock(str(self.paths.mux_lock_path), timeout=0.0)
+                try:
+                    mux_lock.acquire()
+                except Timeout:
+                    mux_lock = None
+                except OSError:
+                    mux_lock = None
+                if mux_lock is not None:
+                    try:
+                        shutil.rmtree(self.paths.mux_tmp_dir, ignore_errors=True)
+                    finally:
+                        try:
+                            mux_lock.release()
+                        except OSError:
+                            pass
+            else:
+                shutil.rmtree(self.paths.mux_tmp_dir, ignore_errors=True)
         if self.paths.jobs_tmp_dir.is_dir():
             for child in list(self.paths.jobs_tmp_dir.iterdir()):
                 if child.name in preserve_job_ids:

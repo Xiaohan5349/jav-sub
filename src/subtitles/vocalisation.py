@@ -91,48 +91,52 @@ DENSE_WINDOW_MIN_EXPLICIT_RATIO: float = 0.25
 # questions like "え？", "うん？", "ん？", "は？" are never removed.
 QUESTION_MARK_RE: re.Pattern[str] = re.compile(r"[？?]")
 
-# Punctuation/symbol characters stripped before matching an individual token.
-# Wave dashes (`〜` U+301C, `～` U+FF5E) are intentionally NOT stripped because
-# the token regexes treat them as prolonged-sound markers (like `ー`): removing
-# them first would turn hesitation "う〜ん" into "うん" and "は〜" into bare "は".
-PUNCT_STRIP_RE: re.Pattern[str] = re.compile(
-    r"[\s。、！？?!.,…・♡♥♪♫♬♩☆「」『』（）()\[\]【】\-—―~]+"
+# Matching-only normalization helpers (applied strictly to a temporary copy inside
+# `classify_vocalisation_text`; surviving cues keep their original Japanese text):
+# 1. Full-width katakana (ァ–ヶ) -> hiragana so patterns never duplicate both scripts.
+# 2. Wave/tilde elongation marks (`〜`, `～`, `~`) -> `ー` *before* punctuation
+#    splitting so hesitation "う〜ん"/"う~ん" becomes "うーん" (protected) and
+#    "あ〜ん"/"あ~ん" becomes "あーん" (matched as one token).
+# 3. Delimiter/decoration punctuation -> token boundaries (including ASCII `.` so
+#    repeated "あ.あ.あ" counts as 3 tokens).
+_KATAKANA_TO_HIRAGANA: dict[int, int] = str.maketrans(
+    {chr(code): chr(code - 0x60) for code in range(0x30A1, 0x30F7)}
 )
-
-# Delimiters used to split a single cue into sub-tokens (covers commas,
-# ellipses, exclamation marks, spaces, and dual-speaker newline dashes).
+ELONGATION_NORM_RE: re.Pattern[str] = re.compile(r"[〜～~]")
 TOKEN_SPLIT_RE: re.Pattern[str] = re.compile(
-    r"[\s、。，,・…!！♡♥♪♫♬♩☆\-—―]+"
+    r"[\s。、，,！？!?.…・♡♥♪♫♬♩☆「」『』（）()\[\]【】\-—―]+"
 )
 
-# Explicit laughter guard: preserves light laughter ("はは", "ふふ", "あはは",
-# "えへへ", "うふふ") even if adjacent to moans.
+# Explicit laughter guard (post-normalization hiragana): preserves light laughter
+# ("はは", "ふふ", "あはは", "えへへ", "うふふ") even if adjacent to moans.
 LAUGH_TOKEN_RE: re.Pattern[str] = re.compile(
-    r"^(?:[ふフ]{2,}[っッ]*|[はハ]{2,}[っッ]*|[あア][はハ]{2,}[っッ]*"
-    r"|[えエ][へヘ]{2,}[っッ]*|[うウ][ふフ]{2,}[っッ]*)$"
+    r"^(?:ふ{2,}っ*|は{2,}っ*|あは{2,}っ*|えへ{2,}っ*|うふ{2,}っ*)$"
 )
 
-# Core explicit single-syllable moan/breath/sigh patterns.
+# Core explicit single-syllable moan/breath/sigh patterns (post-normalization hiragana).
 # Notable intentional EXCLUSIONS:
-# - No `イッ` / `いっ` (climax verb stem truncated from `イク` / `イッちゃう`).
-# - No `はい` / `いい` / `おい` / `おう` / `へー` / `いえいえ` (real words).
-# - No bare `は` / `ふ` / `ひ` (requires breath vowel/elongation or glottal `っ`).
-# - `お/おー/おお/おっ` is classified separately as `MOAN_O_TOKEN_RE` because
-#   isolated occurrences in dialogue are usually genuine exclamation reactions.
+# - No `いっ` / `イッ` (climax verb stem truncated from `イク` / `イッちゃう`).
+# - No `はい` / `いい` / `おい` / `おう` / `へー` / `いえいえ` / `いや` / `やだ` (real words).
+# - No bare `ひ` (requires breath vowel/elongation or glottal `っ`).
+# - Bare `は` / `ふ` are allowed here because ASR frequently transcribes rapid
+#   panting/exhales as single `は`; `は？`/`ふ？` stay protected as questions,
+#   `はは`/`ふふ` stay protected as laughter, and isolated sparse uses stay kept.
+# - `あーん` allows medial elongation (distinct from hesitation `うーん`).
+# - `お/おー/おお/おっ`, `や/やっ/やぁ`, `ひょっ`, and single bare `い` live in
+#   `MOAN_O_TOKEN_RE` so they can join multi-cue moan chains without ever being
+#   dropped when isolated (protecting greetings, short protests, and reactions).
 # - Includes `おほ`/`おほっ` (observed exclamatory moan variant).
 MOAN_CORE_TOKEN_RE: re.Pattern[str] = re.compile(
     r"^(?:"
-    r"[あぁアァ]+[ー〜～]*[っッ]*"
-    r"|[うぅウゥ]+[ー〜～]*[っッ]*"
-    r"|[んン]+[あぁうぅおぉアァウゥオォー〜～]*[っッ]*"
-    r"|[はハ][あぁアァー〜～]+[っッ]*"
-    r"|[はハ][っッ]+"
-    r"|[ふフ][あぁうぅえぇアァウゥエェー〜～]+[っッ]*"
-    r"|[ふフ][っッ]+"
-    r"|[ひヒ][いぃゃぁイィャァー〜～]+[っッ]*"
-    r"|[ひヒ][っッ]+"
-    r"|[あぁアァ]+[んン]+[ー〜～]*[っッ]*"
-    r"|[おぉオォ]+[ほホ][おぉオォー〜～]*[っッ]*"
+    r"[あぁ]+ー*っ*"
+    r"|[うぅ]+ー*っ*"
+    r"|ん+[あぁうぅおぉー]*っ*"
+    r"|は[あぁー]*っ*"
+    r"|ふ[あぁうぅえぇー]*っ*"
+    r"|ひ[いぃゃぁー]+っ*"
+    r"|ひっ+"
+    r"|[あぁ]+ー*ん+ー*っ*"
+    r"|[おぉ]+ほ[おぉー]*っ*"
     r")$"
 )
 
@@ -141,29 +145,33 @@ MOAN_CORE_TOKEN_RE: re.Pattern[str] = re.compile(
 # "ふぅふぅ"). Cross-vowel pairs like "あう" ("会う") intentionally do NOT match.
 MOAN_CORE_REDUPLICATED_RE: re.Pattern[str] = re.compile(
     r"^(?:"
-    r"(?:[あぁアァ]+[ー〜～]*[っッ])+[あぁアァ]+[ー〜～]*[っッ]*"
-    r"|(?:[うぅウゥ]+[ー〜～]*[っッ])+[うぅウゥ]+[ー〜～]*[っッ]*"
-    r"|(?:[はハ][あぁアァー〜～]+){2,4}[っッ]*"
-    r"|(?:[ふフ][あぁうぅアァウゥー〜～]+){2,4}[っッ]*"
+    r"(?:[あぁ]+ー*っ)+[あぁ]+ー*っ*"
+    r"|(?:[うぅ]+ー*っ)+[うぅ]+ー*っ*"
+    r"|(?:は[あぁー]+){2,4}っ*"
+    r"|(?:ふ[あぁうぅー]+){2,4}っ*"
     r")$"
 )
 
-# Soft exclamation `お / おー / おお / おっ`: allowed inside multi-cue moan runs
-# (e.g. "あ | お | お | お | あ"), but NEVER dropped when isolated.
-MOAN_O_TOKEN_RE: re.Pattern[str] = re.compile(r"^[おぉオォ]+[ー〜～]*[っッ]*$")
+# Run-only soft exclamations / gasps (`お/おー/おお/おっ`, `や/やっ/やぁ/やー`, `ひょっ`,
+# and strictly single-character bare `い`—never `いい`/`いー`/`いっ`/`イッ`):
+# allowed to drop inside multi-cue moan runs (e.g. "あ | お | お | あ",
+# "や | や | や", "はぁ | い | い | あ"), but NEVER dropped when isolated.
+MOAN_O_TOKEN_RE: re.Pattern[str] = re.compile(
+    r"^(?:[おぉ]+ー*っ*|[やゃ][ぁー]*っ*|ひょっ|[いぃ])$"
+)
 
 # Backchannel / muffled nasal humming (`うん`, `おん`).
-# - Elongated thinking/hesitation forms ("うーん", "おーん") intentionally do NOT
-#   match because `ー` lies between the vowel and `ん`.
+# - Elongated thinking/hesitation forms ("うーん", "おーん", incl. `〜`/`～`/`~`)
+#   intentionally do NOT match because `ー` lies between the vowel and `ん`.
 # - `おん` is included because muffled nasal moans frequently appear inside long
 #   `あぁ`/`うん` chains and would otherwise split a chain and leave stray cues.
 BACKCHANNEL_UN_RE: re.Pattern[str] = re.compile(
-    r"^(?:[うぅウゥ]+[んン]+|[おぉオォ]+[んン]+)[ー〜～]*[っッ]*$"
+    r"^(?:[うぅ]+ん+|[おぉ]+ん+)ー*っ*$"
 )
 
 # Standalone `え / えー / えぇ`: only dropped inside mixed moan runs or when
 # forming a same-speaker pure run of length >= MIN_PURE_BACKCHANNEL_RUN_CUES.
-BACKCHANNEL_E_RE: re.Pattern[str] = re.compile(r"^[えぇエェ]+[ー〜～]*[っッ]*$")
+BACKCHANNEL_E_RE: re.Pattern[str] = re.compile(r"^[えぇ]+ー*っ*$")
 
 _RUN_ELIGIBLE_CLASSES: frozenset[VocalisationClass] = frozenset(
     {"moan_core", "moan_o", "un", "e"}
@@ -173,10 +181,17 @@ _EXPLICIT_MOAN_CLASSES: frozenset[VocalisationClass] = frozenset(
 )
 
 
+def _normalize_for_matching(text: str) -> str:
+    """Create a matching-only hiragana copy with unified elongation marks."""
+    hira = text.translate(_KATAKANA_TO_HIRAGANA)
+    return ELONGATION_NORM_RE.sub("ー", hira)
+
+
 def _classify_single_token(token: str) -> VocalisationClass:
     if not token or len(token) > MAX_VOCALISATION_TOKEN_LEN:
         return "other"
-    if LAUGH_TOKEN_RE.match(token):
+    # A doubled vowel in ううん is a negative answer, not an affirmative hum.
+    if token == "ううん" or LAUGH_TOKEN_RE.match(token):
         return "other"
     if BACKCHANNEL_UN_RE.match(token):
         return "un"
@@ -201,8 +216,8 @@ def classify_vocalisation_text(text: str) -> tuple[VocalisationClass, int]:
     if QUESTION_MARK_RE.search(cleaned):
         return ("question", 0)
 
-    parts = [PUNCT_STRIP_RE.sub("", part) for part in TOKEN_SPLIT_RE.split(cleaned)]
-    parts = [part for part in parts if part]
+    normalized = _normalize_for_matching(cleaned)
+    parts = [part for part in TOKEN_SPLIT_RE.split(normalized) if part]
     if not parts:
         return ("other", 0)
 

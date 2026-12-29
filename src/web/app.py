@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
-from core.errors import AppError, JobCancelledError, OutputConflictError
+from core.errors import AppError, JobCancelledError, OutputConflictError, redact_url_credentials
 from core.mux import VALID_MUX_MODES
 from core.hub import build_sync_http_client, start_llama_runtime_prefetch
 from core.media import SUBTITLE_EXTENSIONS
@@ -28,30 +28,31 @@ from core.settings import (
     build_proxy_url,
     mask_secret,
     normalize_base_url,
-    normalize_hf_endpoint,
+    validate_hf_endpoint,
     validate_proxy_host,
     validate_proxy_port,
 )
 from core.works import MAX_TERM_CHARS, export_work, merge_work_terms, parse_work_terms
 from llm.prompt import preview_jav_candidates
-from llm.transport import fetch_available_models, redact_url_credentials
+from llm.transport import fetch_available_models
 from llm.vram import inspect_gguf_geometry
 from subtitles.srt import parse_srt_bytes
 from subtitles.term_candidates import extract_term_candidates
 from web.runtime import WebRuntime
 from web.security import (
+    MAX_BATCH_VIDEO_PATHS,
     LocalOriginSecurityMiddleware,
     open_video_with_subtitle,
     pick_native_directory,
-    pick_native_folder,
+    pick_native_folder_with_status,
     pick_native_videos,
-    resolve_dropped_video_paths,
+    resolve_dropped_video_paths_with_status,
     reveal_in_folder,
 )
 
 
 class SubmitJobsBody(BaseModel):
-    video_paths: list[str] = Field(..., min_length=1, max_length=500)
+    video_paths: list[str] = Field(..., min_length=1, max_length=MAX_BATCH_VIDEO_PATHS)
     output_format: Literal["source", "srt"] = "source"
     output_subfolder: bool = False
     json_fields: str = Field(default="", max_length=1024)
@@ -64,7 +65,7 @@ class SubmitJobsBody(BaseModel):
 
 
 class PreflightJobsBody(BaseModel):
-    video_paths: list[str] = Field(..., min_length=1, max_length=500)
+    video_paths: list[str] = Field(..., min_length=1, max_length=MAX_BATCH_VIDEO_PATHS)
     output_format: Literal["source", "srt"] = "source"
     output_subfolder: bool = False
     mode: str = "zh"
@@ -149,6 +150,7 @@ class SettingsUpdateBody(BaseModel):
     PROXY_PROTOCOL: str | None = None
     PROXY_HOST: str | None = None
     PROXY_PORT: str | int | None = None
+    CN_MIRROR_ENABLED: bool | None = None
     HF_ENDPOINT: str | None = None
 
 
@@ -192,6 +194,7 @@ def create_app(
     instance_lock: WorkspaceInstanceLock | None = None,
     on_restart_for_update: Callable[[], None] | None = None,
     start_background_probes: bool = True,
+    start_worker: bool = True,
 ) -> FastAPI:
     ws = paths or default_paths()
     runtime = WebRuntime(
@@ -199,6 +202,7 @@ def create_app(
         settings=settings,
         instance_lock=instance_lock,
         on_restart_for_update=on_restart_for_update,
+        start_worker=start_worker,
     )
 
     @asynccontextmanager
@@ -340,6 +344,7 @@ def create_app(
             "proxy_protocol": snap.get("PROXY_PROTOCOL", "http"),
             "proxy_host": host,
             "proxy_port": port,
+            "cn_mirror_enabled": snap.cn_mirror_enabled,
             "hf_endpoint": snap.raw("HF_ENDPOINT"),
         }
 
@@ -394,6 +399,11 @@ def create_app(
                 max_len = SPEC_BY_KEY[key].maximum
                 if max_len is not None and len(cleaned) > int(max_len):
                     raise HTTPException(400, f"{label}不能超过 {int(max_len)} 字")
+                if key == "HF_ENDPOINT":
+                    try:
+                        cleaned = validate_hf_endpoint(cleaned)
+                    except ValueError as exc:
+                        raise HTTPException(400, str(exc)) from exc
                 updates[key] = cleaned
         if body.SUBTITLE_FILTER_VOCALISATIONS is not None:
             updates["SUBTITLE_FILTER_VOCALISATIONS"] = "1" if body.SUBTITLE_FILTER_VOCALISATIONS else "0"
@@ -403,6 +413,8 @@ def create_app(
                 updates[key] = "1" if value else "0"
         if body.SUBTITLE_STRIP_PUNCTUATION is not None:
             updates["SUBTITLE_STRIP_PUNCTUATION"] = "1" if body.SUBTITLE_STRIP_PUNCTUATION else "0"
+        if body.CN_MIRROR_ENABLED is not None:
+            updates["CN_MIRROR_ENABLED"] = "1" if body.CN_MIRROR_ENABLED else "0"
 
         if body.PROXY_ENABLED is False:
             updates["PROXY_HOST"] = ""
@@ -438,7 +450,7 @@ def create_app(
             return await get_settings()
 
         try:
-            new_snap = r.settings.save(updates)
+            new_snap = await asyncio.to_thread(r.save_settings_guarded, updates)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
@@ -449,7 +461,8 @@ def create_app(
         elif new_snap.translation_backend == "llamacpp":
             start_llama_runtime_prefetch(r.paths, new_snap, r.event_bus)
 
-        r.model_updater.refresh_local_status(
+        await asyncio.to_thread(
+            r.model_updater.refresh_local_status,
             allow_compute_hash=True,
             max_sync_hash_bytes=64 * 1024 * 1024,
             emit=True,
@@ -541,7 +554,7 @@ def create_app(
             PROXY_HOST=host,
             PROXY_PORT=port,
         )
-        probe_url = normalize_hf_endpoint(probe_snap.raw("HF_ENDPOINT")) + "/api/whoami-v2"
+        probe_url = probe_snap.hf_endpoint + "/api/whoami-v2"
         proxy_url = build_proxy_url(proto, host, port)
 
         def _probe() -> tuple[bool, str]:
@@ -549,7 +562,7 @@ def create_app(
 
             t0 = time.perf_counter()
             try:
-                with build_sync_http_client(probe_snap, timeout_s=12.0) as client:
+                with build_sync_http_client(probe_snap, timeout_s=12.0, proxy_override=proxy_url) as client:
                     resp = client.get(probe_url)
                     # 200 or 401 on /api/whoami-v2 both prove TLS + HTTP reachability to HuggingFace.
                     if resp.status_code in (200, 401):
@@ -562,8 +575,9 @@ def create_app(
         ok, detail = await asyncio.to_thread(_probe)
         if ok:
             try:
-                r.settings.save(
-                    {"PROXY_PROTOCOL": proto, "PROXY_HOST": host, "PROXY_PORT": port}
+                await asyncio.to_thread(
+                    r.save_settings_guarded,
+                    {"PROXY_PROTOCOL": proto, "PROXY_HOST": host, "PROXY_PORT": port},
                 )
             except ValueError as exc:
                 raise HTTPException(400, str(exc)) from exc
@@ -593,7 +607,7 @@ def create_app(
     @app.get("/api/jobs")
     async def list_jobs(response: Response) -> dict[str, Any]:
         r = rt()
-        jobs, epoch, rev = r.store.list_jobs()
+        jobs, epoch, rev = await asyncio.to_thread(r.store.list_jobs)
         for k, v in _state_headers(epoch, rev).items():
             response.headers[k] = v
         return {"jobs": jobs, "pausing": r.is_pausing(), "epoch": epoch, "revision": rev}
@@ -612,54 +626,57 @@ def create_app(
             response.headers[k] = v
         return res
 
+    def _resolve_batch_inputs(raw_paths: list[str], raw_output_dir: str) -> tuple[list[Path], str]:
+        r = rt()
+        cleaned_paths: list[Path] = []
+        for raw_p in raw_paths:
+            p = Path(raw_p.strip()).expanduser()
+            if not p.is_file():
+                raise ValueError(f"文件不存在：{raw_p}")
+            cleaned_paths.append(p.resolve())
+        out_dir = raw_output_dir.strip()
+        if out_dir:
+            out_p = Path(out_dir).expanduser()
+            if out_p.is_file():
+                raise ValueError(f"输出目录不能是已有文件：{out_dir}")
+            if out_p.resolve().is_relative_to(r.paths.outputs_dir.resolve()):
+                raise AppError("INVALID_OUTPUT_PATH", "目标输出目录不能指向程序内部归档目录 outputs/，请选择其他目录。")
+        return (cleaned_paths, out_dir)
+
     @app.post("/api/jobs/preflight")
     async def preflight_jobs(body: PreflightJobsBody) -> dict[str, Any]:
         if body.mode not in VALID_SUBTITLE_MODES:
             raise HTTPException(400, f"无效的字幕输出模式：{body.mode}")
-        cleaned_paths: list[Path] = []
-        for raw_p in body.video_paths:
-            p = Path(raw_p.strip()).expanduser()
-            if not p.is_file():
-                raise HTTPException(400, f"文件不存在：{raw_p}")
-            cleaned_paths.append(p.resolve())
-        out_dir = body.output_dir.strip()
-        if out_dir and body.output_subfolder:
-            raise HTTPException(400, "自定义输出目录和源目录下的译文文件夹不可同时指定。")
-        if out_dir:
-            out_p = Path(out_dir).expanduser()
-            if out_p.is_file():
-                raise HTTPException(400, f"输出目录不能是已有文件：{out_dir}")
-        return await asyncio.to_thread(
-            rt().preflight_jobs,
-            cleaned_paths,
-            output_format=body.output_format,
-            output_subfolder=body.output_subfolder,
-            mode=body.mode,
-            output_dir=out_dir,
-        )
+        r = rt()
+
+        def _run_preflight() -> dict[str, Any]:
+            if body.output_dir.strip() and body.output_subfolder:
+                raise HTTPException(400, "自定义输出目录和源目录下的译文文件夹不可同时指定。")
+            cleaned_paths, out_dir = _resolve_batch_inputs(body.video_paths, body.output_dir)
+            return r.preflight_jobs(
+                cleaned_paths,
+                output_format=body.output_format,
+                output_subfolder=body.output_subfolder,
+                mode=body.mode,
+                output_dir=out_dir,
+            )
+
+        try:
+            return await asyncio.to_thread(_run_preflight)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
     @app.post("/api/jobs")
     async def create_jobs(body: SubmitJobsBody, response: Response) -> dict[str, Any]:
         if body.mode not in VALID_SUBTITLE_MODES:
             raise HTTPException(400, f"无效的字幕输出模式：{body.mode}")
         r = rt()
-        cleaned_paths: list[Path] = []
-        for raw_p in body.video_paths:
-            p = Path(raw_p.strip()).expanduser()
-            if not p.is_file():
-                raise HTTPException(400, f"文件不存在：{raw_p}")
-            cleaned_paths.append(p.resolve())
 
-        out_dir = body.output_dir.strip()
-        if out_dir and body.output_subfolder:
-            raise HTTPException(400, "自定义输出目录和源目录下的译文文件夹不可同时指定。")
-        if out_dir:
-            out_p = Path(out_dir).expanduser()
-            if out_p.is_file():
-                raise HTTPException(400, f"输出目录不能是已有文件：{out_dir}")
-
-        try:
-            res = r.submit_user_paths(
+        def _run_submit() -> dict[str, Any]:
+            if body.output_dir.strip() and body.output_subfolder:
+                raise HTTPException(400, "自定义输出目录和源目录下的译文文件夹不可同时指定。")
+            cleaned_paths, out_dir = _resolve_batch_inputs(body.video_paths, body.output_dir)
+            return r.submit_user_paths(
                 cleaned_paths,
                 output_format=body.output_format,
                 output_subfolder=body.output_subfolder,
@@ -669,6 +686,9 @@ def create_app(
                 json_fields=body.json_fields, csv_columns=body.csv_columns, pdf_ocr=body.pdf_ocr,
                 on_exists=body.on_exists,
             )
+
+        try:
+            res = await asyncio.to_thread(_run_submit)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         for k, v in _state_headers(int(res["epoch"]), int(res["revision"])).items():
@@ -677,7 +697,7 @@ def create_app(
 
     @app.get("/api/jobs/{job_id}")
     async def get_job(job_id: str, response: Response) -> dict[str, Any]:
-        job, is_tomb, epoch, rev = rt().store.get_job(job_id)
+        job, is_tomb, epoch, rev = await asyncio.to_thread(rt().store.get_job, job_id)
         for k, v in _state_headers(epoch, rev).items():
             response.headers[k] = v
         if job is not None:
@@ -707,7 +727,7 @@ def create_app(
     @app.delete("/api/jobs/{job_id}")
     async def remove_or_cancel_job(job_id: str, response: Response) -> dict[str, Any]:
         try:
-            res = rt().cancel_or_delete_job(job_id)
+            res = await asyncio.to_thread(rt().cancel_or_delete_job, job_id)
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
         for k, v in _state_headers(res["epoch"], res["revision"]).items():
@@ -719,7 +739,7 @@ def create_app(
     @app.delete("/api/jobs")
     async def clear_finished_jobs(response: Response) -> dict[str, Any]:
         r = rt()
-        removed, rev = r.clear_finished()
+        removed, rev = await asyncio.to_thread(r.clear_finished)
         for k, v in _state_headers(r.store.epoch, rev).items():
             response.headers[k] = v
         return {"removed": removed, "epoch": r.store.epoch, "revision": rev}
@@ -823,12 +843,15 @@ def create_app(
     @app.post("/api/pick-files")
     async def api_pick_files() -> dict[str, Any]:
         paths_list = await asyncio.to_thread(pick_native_videos)
-        return {"paths": paths_list}
+        truncated = len(paths_list) > MAX_BATCH_VIDEO_PATHS
+        if truncated:
+            paths_list = paths_list[:MAX_BATCH_VIDEO_PATHS]
+        return {"paths": paths_list, "truncated": truncated, "limit": MAX_BATCH_VIDEO_PATHS}
 
     @app.post("/api/pick-folder")
     async def api_pick_folder() -> dict[str, Any]:
-        paths_list = await asyncio.to_thread(pick_native_folder)
-        return {"paths": paths_list}
+        paths_list, truncated = await asyncio.to_thread(pick_native_folder_with_status)
+        return {"paths": paths_list, "truncated": truncated, "limit": MAX_BATCH_VIDEO_PATHS}
 
     @app.post("/api/pick-output-dir")
     async def api_pick_output_dir() -> dict[str, Any]:
@@ -837,8 +860,8 @@ def create_app(
 
     @app.post("/api/resolve-dropped")
     async def api_resolve_dropped(body: DroppedPathsBody) -> dict[str, Any]:
-        paths_list = await asyncio.to_thread(resolve_dropped_video_paths, body.paths)
-        return {"paths": paths_list}
+        paths_list, truncated = await asyncio.to_thread(resolve_dropped_video_paths_with_status, body.paths)
+        return {"paths": paths_list, "truncated": truncated, "limit": MAX_BATCH_VIDEO_PATHS}
 
     @app.post("/api/open-video")
     async def api_open_video(body: JobActionBody) -> dict[str, Any]:
@@ -861,11 +884,18 @@ def create_app(
         if job is None:
             raise HTTPException(404, "找不到对应任务")
         spath = Path(job["output_path"])
-        target = spath if spath.exists() else Path(job["video_path"])
+        vpath = Path(job["video_path"])
+
+        def _resolve_and_reveal() -> None:
+            target = spath if spath.exists() else vpath
+            reveal_in_folder(target)
+
         try:
-            await asyncio.to_thread(reveal_in_folder, target)
+            await asyncio.to_thread(_resolve_and_reveal)
         except FileNotFoundError as exc:
             raise HTTPException(404, str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(400, str(exc)) from exc
         return {"ok": True}
 
     # --- Online Self-Updater Routes ------------------------------------------
@@ -888,7 +918,10 @@ def create_app(
     async def api_update_auto_check(body: AutoUpdateBody) -> dict[str, Any]:
         r = rt()
         try:
-            r.settings.save({"JAV_SUB_DISABLE_UPDATE_CHECK": "0" if body.enabled else "1"})
+            await asyncio.to_thread(
+                r.save_settings_guarded,
+                {"JAV_SUB_DISABLE_UPDATE_CHECK": "0" if body.enabled else "1"},
+            )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         return r.updater.status()
@@ -940,6 +973,8 @@ def create_app(
             await asyncio.to_thread(reveal_in_folder, models_dir)
         except FileNotFoundError as exc:
             raise HTTPException(404, str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(400, str(exc)) from exc
         return {"ok": True}
 
     # --- SSE Event Stream ----------------------------------------------------
@@ -952,7 +987,8 @@ def create_app(
 
         async def _stream():
             try:
-                jobs, epoch, rev = r.store.list_jobs()
+                jobs, epoch, rev = await asyncio.to_thread(r.store.list_jobs)
+                model_update_state = await asyncio.to_thread(r.model_updater.status, refresh=True)
                 init_payload = {
                     "kind": "init",
                     "epoch": epoch,
@@ -961,7 +997,7 @@ def create_app(
                     "pausing": r.is_pausing(),
                     "gpu": r.gpu.status_snapshot(),
                     "update": r.updater.status(),
-                    "model_update": r.model_updater.status(refresh=True),
+                    "model_update": model_update_state,
                     "storage": r.storage_status(),
                     "mux": r.mux_status(),
                 }

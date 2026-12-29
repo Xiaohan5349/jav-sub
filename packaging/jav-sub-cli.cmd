@@ -10,6 +10,9 @@ if "%~1"=="" goto :rescue
 set "CMD=%~1"
 if /i "%CMD%"=="run" goto :venv_cli
 if /i "%CMD%"=="config" goto :venv_cli
+if /i "%CMD%"=="jobs" goto :venv_cli
+if /i "%CMD%"=="models" goto :venv_cli
+if /i "%CMD%"=="storage" goto :venv_cli
 goto :bootstrap_cli
 
 :venv_cli

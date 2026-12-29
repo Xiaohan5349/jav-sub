@@ -10,6 +10,7 @@ import re
 import shutil
 import tempfile
 import threading
+import time
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,9 +19,15 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from core.errors import AppError, JobCancelledError
+from core.errors import AppError, JobCancelledError, redact_sensitive_text
 from core.events import AppEvent, EventBus
-from core.hub import USER_AGENT, format_network_error, is_rate_limit_response, stream_download_verified
+from core.hub import (
+    USER_AGENT,
+    build_sync_http_client,
+    format_network_error,
+    is_rate_limit_response,
+    stream_download_verified,
+)
 from core.paths import (
     WorkspacePaths,
     default_paths,
@@ -361,19 +368,19 @@ class UpdateManager:
         try:
             if not is_allowed_release_url(self.release_api_url):
                 raise ValueError("更新检查地址不在受信任的 GitHub 域名列表中")
-            with httpx.Client(
-                proxy=snap.proxy_url or None,
-                timeout=20.0,
-                follow_redirects=True,
-                headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"},
-                trust_env=False,
+            with build_sync_http_client(
+                snap,
+                timeout_s=20.0,
+                extra_headers={"Accept": "application/vnd.github+json"},
             ) as client:
                 resp = client.get(self.release_api_url)
                 if is_rate_limit_response(resp) and self.release_latest_page_url:
                     try:
                         data = self._fetch_latest_via_redirect(client)
                     except Exception as fb_exc:
-                        fallback_note = f"\nFallback redirect failed: {type(fb_exc).__name__}: {fb_exc}"
+                        fallback_note = redact_sensitive_text(
+                            f"\nFallback redirect failed: {type(fb_exc).__name__}: {fb_exc}"
+                        )
                         resp.raise_for_status()
                 else:
                     resp.raise_for_status()
@@ -493,12 +500,19 @@ class UpdateManager:
             self._state["error_detail"] = ""
         self._emit()
 
-        threading.Thread(
-            target=self._run_download_and_stage,
-            args=(dl_url, sha_url, man_url, cancel_ev, light_dl_url, light_sha_url),
-            name="self-updater",
-            daemon=True,
-        ).start()
+        try:
+            threading.Thread(
+                target=self._run_download_and_stage,
+                args=(dl_url, sha_url, man_url, cancel_ev, light_dl_url, light_sha_url),
+                name="self-updater",
+                daemon=True,
+            ).start()
+        except BaseException:
+            with self._lock:
+                self._cancel_event = None
+                self._state["state"] = "available"
+                self._state["progress"] = 0.0
+            raise
         return self.status()
 
     def _download_archive_and_verify_sha(
@@ -511,14 +525,21 @@ class UpdateManager:
         label: str,
         cancel_ev: threading.Event,
     ) -> None:
+        last_emit_t = 0.0
+
         def _progress(got: int, total: int) -> None:
+            nonlocal last_emit_t
             pct = round(min(88.0, (got * 85.0 / total) + 3.0), 1) if total > 0 else 50.0
             got_mb = got / (1024 * 1024)
             size_txt = f"{got_mb:.1f} / {total / (1024 * 1024):.1f} MB" if total > 0 else f"{got_mb:.1f} MB"
             with self._lock:
                 self._state["progress"] = pct
                 self._state["message"] = f"正在下载{label} ({size_txt})..."
-            self._emit()
+            now = time.monotonic()
+            done = total > 0 and got >= total
+            if done or (now - last_emit_t) >= 0.25:
+                last_emit_t = now
+                self._emit()
 
         stream_download_verified(
             url,
@@ -593,13 +614,7 @@ class UpdateManager:
                 target_version = str(self._state.get("latest_version") or "")
 
             indexed_files: list[str] | None = None
-            with httpx.Client(
-                proxy=snap.proxy_url or None,
-                timeout=httpx.Timeout(120.0, connect=20.0),
-                follow_redirects=True,
-                headers={"User-Agent": USER_AGENT},
-                trust_env=False,
-            ) as client:
+            with build_sync_http_client(snap, timeout_s=120.0) as client:
                 man_resp = client.get(man_url)
                 man_resp.raise_for_status()
                 manifest_bytes = man_resp.content

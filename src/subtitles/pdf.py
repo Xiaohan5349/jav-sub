@@ -46,7 +46,6 @@ def _ocr_module(name):
             "OCR_UNAVAILABLE",
             "日文 OCR 组件无法加载，不是 PDF 文件的问题。请关闭程序，在程序目录运行 uv sync --frozen 修复后重试。"
             "有文字层的 PDF 也可重新添加并选「仅读取文字层」。",
-            detail=f"{name}: {exc}",
         ) from exc
 
 
@@ -116,7 +115,6 @@ def _engine(folder, lang, vertical):
         raise AppError(
             "OCR_MODEL_INVALID",
             f"无法加载 {lang}.traineddata。请重新下载该模型，并确认程序所在路径不含特殊字符。",
-            detail=str(exc),
         ) from exc
 
 
@@ -239,7 +237,6 @@ def read_pdf(data, direction, models_dir, cancel, progress, log, cache_file=None
                         raise AppError(
                             "OCR_FAILED",
                             f"PDF 第 {i + 1} 页 OCR 失败，已识别的页面会保留。请重试，仍失败时检查该页是否损坏。",
-                            detail=str(exc),
                         ) from exc
                 if image is not None:
                     cache[str(i)] = _paragraphs(scanned)
@@ -264,7 +261,7 @@ def read_pdf(data, direction, models_dir, cancel, progress, log, cache_file=None
     except (AppError, JobCancelledError):
         raise
     except Exception as exc:  # pypdf and PDFium raise many kinds of errors on damaged files.
-        raise AppError("INVALID_DOCUMENT", "无法读取 PDF，请检查文件是否完整。", detail=str(exc)) from exc
+        raise AppError("INVALID_DOCUMENT", "无法读取 PDF，请检查文件是否完整。") from exc
     if not parts:
         raise AppError("INVALID_DOCUMENT", "PDF 未提取到可翻译的文字，请检查扫描质量或选择竖排、横排 OCR。")
     return parts, {"pages": pages, "unread": unread, "ocr": ocr, "_source": data}

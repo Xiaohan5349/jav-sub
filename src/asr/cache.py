@@ -309,8 +309,8 @@ class AsrChunkCache:
                 pass
             self._handle_db_error("touch-flush", exc)
 
-    def prune_if_needed(self, *, force: bool = False) -> int:
-        if not force and self._wrote_count <= 0:
+    def prune_if_needed(self) -> int:
+        if self._wrote_count <= 0:
             return 0
         if self._disabled_due_to_error:
             return 0

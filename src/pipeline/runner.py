@@ -6,6 +6,7 @@ import logging
 import shutil
 import threading
 import time
+import traceback
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,8 @@ from core.media import (
     extract_audio_16k_wav,
     get_wav_duration,
     probe_media_info,
+    should_use_raw_pcm_audio,
+    should_use_sequential_audio_read,
 )
 from core.paths import WorkspacePaths
 from core.settings import ConfigSnapshot, SettingsManager
@@ -174,7 +177,10 @@ class PipelineRunner:
 
         def _report_stage(stage: str, done: int = 0, total: int = 0) -> None:
             base_label = STAGE_LABELS.get(stage, stage)
-            label = f"{base_label} {done}/{total}" if total > 0 else base_label
+            if stage == StageId.EXTRACTING_AUDIO.value and total == 100:
+                label = f"{base_label} {min(100, max(0, done))}%" if done > 0 else base_label
+            else:
+                label = f"{base_label} {done}/{total}" if total > 0 else base_label
             pct = compute_overall_percent(
                 stage,
                 done,
@@ -218,6 +224,8 @@ class PipelineRunner:
             # Fast-path export recovery if a verified generation already exists for this job.
             existing_gen_str = str(job.get("generation_dir") or "").strip()
             if existing_gen_str:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise JobCancelledError("任务已取消")
                 existing_gen = Path(existing_gen_str)
                 verified_manifest = verify_generation_dir(existing_gen)
                 if verified_manifest is not None:
@@ -345,7 +353,7 @@ class PipelineRunner:
                 _log(f"已解析日文 {fmt} 文件，共 {len(cues)} 条，跳过语音识别直接翻译")
             else:
                 if not video_path.is_file():
-                    raise AppError("VIDEO_NOT_FOUND", f"找不到源视频文件：{video_path}")
+                    raise AppError("VIDEO_NOT_FOUND", f"找不到源媒体文件：{video_path}")
 
                 _log(f"开始任务（模式={mode}，后端={'跳过翻译' if skip_translation else snapshot.translation_backend}{model_note}）")
                 _report_stage(StageId.PROBING.value, 0, 1)
@@ -373,17 +381,42 @@ class PipelineRunner:
                     )
                     publish_meta["audio_stream_ordinal"] = selected_ordinal
 
-                _report_stage(StageId.EXTRACTING_AUDIO.value, 0, 1)
+                _report_stage(StageId.EXTRACTING_AUDIO.value, 0, 100)
+                audio_dur = selected_audio.duration_s if selected_audio is not None else None
+                use_raw_pcm = should_use_raw_pcm_audio(duration_s, audio_dur)
+                audio_ext = ".pcm" if use_raw_pcm else ".wav"
+                use_dynaud = bool(snapshot.get("AUDIO_DYNAUDNORM", True))
+                use_loud = bool(snapshot.get("AUDIO_LOUDNORM", False))
+                filter_tag = f".f{int(use_dynaud)}{int(use_loud)}" if (not use_dynaud or use_loud) else ""
                 wav_name = (
-                    f"{media_fp}.a{selected_ordinal}.wav"
+                    f"{media_fp}.a{selected_ordinal}{filter_tag}{audio_ext}"
                     if selected_ordinal is not None
-                    else f"{media_fp}.wav"
+                    else f"{media_fp}{filter_tag}{audio_ext}"
                 )
                 wav_path = audio_tmp_dir / wav_name
+                if use_raw_pcm:
+                    est_hours = max(duration_s, audio_dur or 0.0) / 3600.0
+                    _log(
+                        f"源媒体时长约 {est_hours:.1f} 小时，自动切换原始 PCM16 提取以突破 4 GiB WAV 上限"
+                    )
+
+                def _on_extract_progress(frac: float) -> None:
+                    pct_units = max(0, min(100, int(round(frac * 100.0))))
+                    _report_stage(StageId.EXTRACTING_AUDIO.value, pct_units, 100)
+
+                seq_video_read = should_use_sequential_audio_read(media_info, video_path)
+                if not seq_video_read and should_use_sequential_audio_read(media_info):
+                    _log("检测到网络路径（UNC / 映射网络盘），提取音频时跳过顺序视频轨读取以减少网络传输")
+
                 extract_kw: dict[str, Any] = {
                     "paths": self.paths,
                     "dynaudnorm": bool(snapshot.get("AUDIO_DYNAUDNORM", True)),
                     "loudnorm": bool(snapshot.get("AUDIO_LOUDNORM", False)),
+                    "sequential_video_read": seq_video_read,
+                    "duration_s": duration_s,
+                    "audio_duration_s": audio_dur,
+                    "on_progress": _on_extract_progress,
+                    "on_warning": lambda msg: _log(msg, level="warn"),
                     "cancel_event": cancel_event,
                 }
                 if selected_ordinal is not None:
@@ -512,6 +545,7 @@ class PipelineRunner:
             if publish_meta.get("review_ranges"):
                 _log(f"字幕复核清单已保存到 {published.generation_dir / 'review.txt'}")
             if published.export_error:
+                err_code = published.export_error_code or "EXPORT_FAILED"
                 _log(published.export_error, level="warn")
                 rec = self.store.finish_run(
                     job_id,
@@ -520,7 +554,7 @@ class PipelineRunner:
                     subtitle_cue_count=published.cue_count,
                     duration_s=elapsed,
                     generation_dir=str(published.generation_dir),
-                    error_code="EXPORT_FAILED",
+                    error_code=err_code,
                     error_message=published.export_error,
                 )
                 self._emit_terminal(rec)
@@ -531,7 +565,7 @@ class PipelineRunner:
                     srt_path=str(published.exported_srt_path),
                     cue_count=published.cue_count,
                     duration_s=elapsed,
-                    error_code="EXPORT_FAILED",
+                    error_code=err_code,
                     error_message=published.export_error,
                 )
 
@@ -584,10 +618,17 @@ class PipelineRunner:
                 error_code="" if final_status == "paused" else "CANCELLED",
                 error_message="" if final_status == "paused" else "任务已取消",
             )
-        except BaseException as exc:
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception as exc:
             # Preserve `tmp/jobs/<id>/audio/` so failed runs can retry without re-extracting audio.
             code, user_msg = classify_job_error(exc)
             elapsed = round(time.perf_counter() - started_t, 2)
+            if not isinstance(exc, AppError):
+                tb_text = traceback.format_exc().rstrip()
+                if job_logger is not None:
+                    job_logger.error("Unexpected pipeline exception [%s]:\n%s", code, tb_text)
+                logger.exception("Unexpected pipeline exception for job %s [%s]", job_id, code)
             _log(f"任务失败 [{code}]：{user_msg}", level="stage-error")
             rec = self.store.finish_run(
                 job_id,
@@ -612,6 +653,7 @@ class PipelineRunner:
             if log_handler is not None and job_logger is not None:
                 job_logger.removeHandler(log_handler)
                 log_handler.close()
+                logging.Logger.manager.loggerDict.pop(job_logger.name, None)
 
     def _emit_terminal(self, record: dict[str, Any] | None) -> None:
         if record is None:
