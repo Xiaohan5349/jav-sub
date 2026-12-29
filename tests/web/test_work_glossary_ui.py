@@ -953,7 +953,7 @@ def test_exporting_again_offers_the_format_of_the_job(page: Page) -> None:
 def test_every_job_can_be_read_and_used(page: Page, size: tuple[int, int], log_open: bool) -> None:
     """With everything above the lists that takes room: a current job and the message about a stuck GPU process."""
     page.resize(*size)
-    if not log_open:
+    if log_open:
         page.click("btn-log-toggle")
     job = {"mode": "zh", "target_lang": "简体中文", "revision": 1, "options": {"profile": "jav", "model": "m.gguf"}}
     jobs = [
@@ -1009,6 +1009,7 @@ def test_every_job_can_be_read_and_used(page: Page, size: tuple[int, int], log_o
 def test_the_log_keeps_following_while_it_is_collapsed(page: Page) -> None:
     page.js("import('/js/dom.js').then((dom) => { window.log = (n) => { while (n--) dom.appendLogLine(`第 ${n} 行`); }; })")
     left = "(e => e.scrollHeight - e.scrollTop - e.clientHeight)(document.getElementById('log-scroll'))"
+    page.click("btn-log-toggle")
     for lines in (0, 60):  # Collapsed while empty, and while full.
         page.click("log-clear")
         page.js(f"window.log({lines})")
@@ -1026,6 +1027,97 @@ def test_the_log_keeps_following_while_it_is_collapsed(page: Page) -> None:
     page.js("window.log(20)")
     page.click("btn-log-toggle")
     assert page.js(f"{_el('log-scroll')}.scrollTop") == 200
+
+
+@pytest.mark.e2e
+def test_a_collapsed_log_shows_its_newest_line_and_counts_unseen_warnings(page: Page) -> None:
+    page.js("import('/js/dom.js').then((dom) => { window.log = dom.appendLogLine; })")
+
+    def seen() -> list[Any]:
+        """Whether the whole log is open, and what its header says besides the title."""
+        return page.js(
+            f"[{_el('log-scroll')}.checkVisibility(), ...['log-unseen', 'log-latest'].map(id => document.getElementById(id))"
+            ".map(e => e.checkVisibility() ? e.textContent.replace(/^\\[[\\d:]+\\] /, '') : '')]"
+        )
+
+    page.js("window.log('正在加载模型')")
+    assert seen() == [False, "", "正在加载模型"]
+    page.js("window.log('字幕有 2 处建议复核\\n00:04:12 连续重复', 'warn')")
+    page.js("window.log('任务失败', 'stage-error')")
+    page.js("window.log('任务完成' + '，很长的文件名'.repeat(40))")
+    unseen, latest = seen()[1:]
+    assert unseen == "2 条提醒" and latest.startswith("任务完成")
+    assert page.js(f"{_el('log-pane')}.scrollWidth <= {_el('log-pane')}.clientWidth"), "a long line has to be cut off"
+
+    page.click("log-latest")  # The whole line opens the log, not only its title.
+    assert seen() == [True, "", ""]
+    page.js("window.log('音轨有误', 'warn')")  # Seen as it comes in.
+    page.click("btn-log-toggle")
+    assert seen() == [False, "", "音轨有误"]
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize("size", [(735, 463), (924, 580), (1164, 741)])
+def test_finished_jobs_are_cleared_only_after_a_question(site: Site, page: Page, size: tuple[int, int]) -> None:
+    def broken(_prompt: str) -> str:
+        raise AppError("LLM_FAILED", "模型没有启动")
+
+    page.resize(*size)
+    asked = f"[{_el('clear-confirm')}.checkVisibility(), document.activeElement.id]"
+    site.reply = lambda _prompt: "译文。"
+    done = site.submit(site.rt, "第1话.srt")
+    exported = Path(_wait_until_finished(site.rt)[done]["output_path"])
+    site.reply = broken
+    site.submit(site.rt, "第2话.srt", "フェルンはどこ？")
+    _wait_until_finished(site.rt)
+    page.wait("document.querySelectorAll('#job-finished .job-card').length === 2")
+
+    # A double click only asks: the button stays where it is and the answer is somewhere else.
+    page.mouse(*page.find("btn-clear-done"), *("mousePressed", "mouseReleased") * 2)
+    assert page.js(asked) == [True, "btn-clear-no"]
+    assert page.text("clear-confirm-text").startswith("清空 2 条记录（含 1 条未成功）？")
+    page.press("Escape", 27)
+    assert page.js(asked) == [False, "btn-clear-done"]
+    page.click("btn-clear-done")
+    page.click("btn-clear-no")
+    assert page.js(asked) == [False, "btn-clear-done"] and len(site.rt.store.list_jobs()[0]) == 2
+
+    # The question keeps up with jobs that finish meanwhile.
+    page.click("btn-clear-done")
+    site.reply = lambda _prompt: "译文。"
+    site.submit(site.rt, "第3话.srt")
+    page.wait(f"{_el('clear-confirm-text')}.textContent.startsWith('清空 3 条记录（含 1 条')")
+    page.click("btn-clear-yes")
+    page.wait("!document.querySelector('.job-card')")
+    assert site.rt.store.list_jobs()[0] == [] and exported.is_file()
+    site.submit(site.rt, "第4话.srt")
+    page.wait(f"{_el('btn-clear-done')}.checkVisibility()")
+    assert page.js(asked)[0] is False, "it has to ask again"
+    assert page.problems == []
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize(
+    ("size", "log_open"),
+    [((735, 463), False), ((924, 580), False), ((1164, 741), False), ((1920, 1080), False), ((1920, 1080), True)],
+)
+def test_finished_jobs_get_the_room_while_nothing_waits(page: Page, size: tuple[int, int], log_open: bool) -> None:
+    page.resize(*size)
+    if log_open:
+        page.click("btn-log-toggle")
+    page.js(
+        "import('/js/jobs.js').then((m) => { const state = m.createJobsState(); let revision = 1; window.show = (...all) => {"
+        " m.applyJobsSnapshot(state, all.map((status) => ({ id: status, status, mode: 'zh', target_lang: '简体中文' })), 1, ++revision);"
+        " m.renderJobsView(state, () => {}, {}); return ['.waiting-tile', '.finished-tile', '#job-finished button:last-child']"
+        ".map((s) => document.querySelector(s)).map((e) => { const b = e.getBoundingClientRect();"
+        " return e.checkVisibility() && [b.left, b.right, b.top, b.bottom].map(Math.round); }); }; })"
+    )
+    waiting, finished, button = page.js("window.show('running', 'queued', 'done')")
+    alone = page.js("window.show('running', 'done')")
+    if size[0] > 800:
+        assert alone == [False, [waiting[0], *finished[1:]], button], "wider to the left, the buttons stay where they are"
+    else:
+        assert alone == [waiting, finished, button]
 
 
 @pytest.mark.e2e

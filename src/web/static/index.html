@@ -235,7 +235,7 @@
     <main class="content-pane">
       <div class="gpu-banner" id="gpu-alert" role="alert" hidden></div>
 
-      <!-- Tiles are placed by grid areas in style.css; jobs.js sets is-empty and no-current. -->
+      <!-- Tiles are placed by grid areas in style.css; jobs.js sets is-empty, no-current and no-waiting. -->
       <div class="workspace is-empty" id="job-area">
         <div class="tile empty-placeholder" id="empty-state">
           <div class="empty-icon-wrap">
@@ -256,7 +256,6 @@
           <div class="batch-meta" id="job-area-header" hidden>
             <span class="batch-summary" id="jobs-summary-text"></span>
             <button class="btn btn-secondary btn-sm" id="btn-toggle-pause-all" type="button" hidden>全部暂停</button>
-            <button class="btn btn-ghost btn-sm" id="btn-clear-done" type="button">清理已结束</button>
           </div>
         </section>
 
@@ -272,15 +271,24 @@
           <div class="tile-header">
             <h2 class="tile-title">已结束</h2>
             <span class="tile-count" id="job-finished-count"></span>
+            <button class="link-btn" id="btn-clear-done" type="button" hidden>清空记录</button>
+          </div>
+          <div class="inline-confirm" id="clear-confirm" role="alertdialog" aria-labelledby="clear-confirm-text" hidden>
+            <span id="clear-confirm-text"></span>
+            <button class="btn btn-secondary btn-sm" id="btn-clear-no" type="button">取消</button>
+            <button class="btn btn-danger btn-sm" id="btn-clear-yes" type="button">清空</button>
           </div>
           <ul class="job-list" id="job-finished" data-empty="还没有结束的任务"></ul>
         </section>
 
-        <section class="tile log-pane" id="log-pane">
+        <!-- One line until it is opened: the newest message, and how many warnings came in unseen. -->
+        <section class="tile log-pane is-collapsed" id="log-pane">
           <div class="tile-header">
-            <button class="log-toggle-btn" id="btn-log-toggle" type="button" aria-expanded="true">
+            <button class="log-toggle-btn" id="btn-log-toggle" type="button" aria-expanded="false">
               <span class="chevron log-chevron" aria-hidden="true"></span>
               <span class="tile-title">运行日志</span>
+              <span class="log-unseen" id="log-unseen" hidden></span>
+              <span class="log-latest" id="log-latest"></span>
             </button>
             <div class="log-actions">
               <button class="link-btn" id="log-copy-all" type="button">复制</button>

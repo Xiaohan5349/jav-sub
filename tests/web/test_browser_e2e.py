@@ -583,9 +583,9 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                     assert ctx_labels == ["剪切", "复制", "粘贴", "全选"]
 
                     await _eval("document.getElementById('btn-log-toggle').click()")
-                    assert await _eval("document.getElementById('log-pane').classList.contains('is-collapsed')") is True
-                    await _eval("document.getElementById('btn-log-toggle').click()")
                     assert await _eval("document.getElementById('log-pane').classList.contains('is-collapsed')") is False
+                    await _eval("document.getElementById('btn-log-toggle').click()")
+                    assert await _eval("document.getElementById('log-pane').classList.contains('is-collapsed')") is True
 
                     # Click drop-zone -> remove single pending item -> re-add -> submit right after another choice, which is saved first.
                     await _eval("document.getElementById('drop-zone').click()")

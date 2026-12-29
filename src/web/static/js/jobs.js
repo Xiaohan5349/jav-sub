@@ -891,9 +891,16 @@ export function renderJobsView(state, onRefreshNeeded, handlers = {}) {
   if (activeJobMenuAnchor && !activeJobMenuAnchor.isConnected) closeJobMoreMenu();
   byId('job-waiting-count').textContent = waiting.length || '';
   byId('job-finished-count').textContent = finished.length || '';
+  // Jobs may finish while the question is open, so it always names what would be cleared now.
+  const failed = finished.filter((j) => j.status !== 'done').length;
+  byId('clear-confirm-text').textContent =
+    `清空 ${finished.length} 条记录${failed ? `（含 ${failed} 条未成功）` : ''}？已导出的文件保留，但不能再重试、重新导出或重译。`;
+  byId('btn-clear-done').hidden = finished.length === 0;
+  if (!finished.length) byId('clear-confirm').hidden = true;
   renderBatchBars([...finished].reverse().concat(unfinished));
   areaEl.classList.toggle('is-empty', jobs.length === 0);
   areaEl.classList.toggle('no-current', jobs.length > 0 && !current);
+  areaEl.classList.toggle('no-waiting', waiting.length === 0);
 }
 
 function makeBtn(label, cls, onClick) {

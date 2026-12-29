@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import subprocess
 from pathlib import Path
@@ -282,66 +281,105 @@ def scan_video_folder_with_status(
     return ([str(p) for p in (found or documents[:eff_limit])], truncated or (not found and len(documents) > eff_limit))
 
 
+# Explorer remembers the last folder per id, so choosing where to save does not move where files are picked from.
+SOURCE_DIALOG_ID = "5d7458fe-3288-4e91-b439-704160046ea4"
+TARGET_DIALOG_ID = "a9449332-c502-443c-99dd-6fe703d50dab"
+
+
+def _win_open_dialog(title: str, dialog_id: str, file_types: list[tuple[str, str]] | None = None) -> list[str]:
+    """Explorer's own dialog via Win32 `IFileOpenDialog`: several files, or one folder without `file_types`.
+
+    It belongs to the window that was just clicked and opens in front of it. Cancelling returns [].
+    """
+    import ctypes
+    from ctypes import POINTER, byref, c_void_p, c_wchar_p, wintypes
+    from uuid import UUID
+
+    class FilterSpec(ctypes.Structure):
+        _fields_ = [("name", c_wchar_p), ("spec", c_wchar_p)]
+
+    def guid(text: str) -> Any:
+        return ctypes.create_string_buffer(UUID(text).bytes_le, 16)
+
+    def method(slot: int, *argtypes: Any) -> Any:
+        """COM method by its position in the interface, see ShObjIdl_core.h. Raises OSError on failure."""
+        return ctypes.WINFUNCTYPE(ctypes.HRESULT, *argtypes)(slot, "method")
+
+    release = ctypes.WINFUNCTYPE(wintypes.ULONG)(2, "Release")
+    ole32 = ctypes.OleDLL("ole32")
+    ole32.CoTaskMemFree.argtypes, ole32.CoTaskMemFree.restype = [c_void_p], None
+    ole32.CoUninitialize.restype = None
+    user32 = ctypes.WinDLL("user32")
+    user32.GetForegroundWindow.restype = wintypes.HWND
+
+    paths: list[str] = []
+    ole32.CoInitializeEx(None, 0x2)  # COINIT_APARTMENTTHREADED
+    try:
+        dialog = c_void_p()
+        ole32.CoCreateInstance(
+            guid("DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7"),  # CLSID_FileOpenDialog
+            None,
+            0x1,  # CLSCTX_INPROC_SERVER
+            guid("D57C7288-D4AD-4768-BE02-9D969532D960"),  # IID_IFileOpenDialog
+            byref(dialog),
+        )
+        try:
+            method(24, c_void_p)(dialog, guid(dialog_id))  # SetClientGuid
+            method(17, c_wchar_p)(dialog, title)  # SetTitle
+            options = wintypes.DWORD()
+            method(10, POINTER(wintypes.DWORD))(dialog, byref(options))  # GetOptions
+            options.value |= 0x40  # FOS_FORCEFILESYSTEM
+            if file_types:
+                options.value |= 0x200  # FOS_ALLOWMULTISELECT
+                specs = (FilterSpec * len(file_types))(*file_types)
+                method(4, wintypes.UINT, POINTER(FilterSpec))(dialog, len(specs), specs)  # SetFileTypes
+            else:
+                options.value |= 0x20  # FOS_PICKFOLDERS
+            method(9, wintypes.DWORD)(dialog, options)  # SetOptions
+            # The owner is the app's window, or a browser that shows the page and would otherwise cover the dialog.
+            method(3, wintypes.HWND)(dialog, user32.GetForegroundWindow())  # Show
+            items, count = c_void_p(), wintypes.DWORD()
+            method(27, POINTER(c_void_p))(dialog, byref(items))  # GetResults
+            method(7, POINTER(wintypes.DWORD))(items, byref(count))  # IShellItemArray::GetCount
+            for index in range(count.value):
+                item, path = c_void_p(), c_wchar_p()
+                method(8, wintypes.DWORD, POINTER(c_void_p))(items, index, byref(item))  # GetItemAt
+                # IShellItem::GetDisplayName with SIGDN_FILESYSPATH
+                method(5, wintypes.DWORD, POINTER(c_wchar_p))(item, 0x80058000, byref(path))
+                paths.append(str(path.value))
+                ole32.CoTaskMemFree(path)
+                release(item)
+            release(items)
+        finally:
+            release(dialog)
+    except OSError as exc:
+        if exc.winerror != -2147023673:  # HRESULT_FROM_WIN32(ERROR_CANCELLED)
+            raise
+    finally:
+        ole32.CoUninitialize()
+    return paths
+
+
 def pick_native_videos() -> list[str]:
     if os.name != "nt":
         return []
-    video_exts = ";".join(f"*{e}" for e in sorted(VIDEO_EXTENSIONS))
-    doc_exts = ";".join(f"*{e}" for e in sorted(SUBTITLE_EXTENSIONS))
-    audio_exts = ";".join(f"*{e}" for e in sorted(AUDIO_EXTENSIONS))
-    all_exts = ";".join(f"*{e}" for e in sorted(INPUT_EXTENSIONS))
-    script = (
-        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
-        "Add-Type -AssemblyName System.Windows.Forms; "
-        "$dlg = New-Object System.Windows.Forms.OpenFileDialog; "
-        "$dlg.Multiselect = $true; "
-        "$dlg.Title = '选择视频、音频、日文字幕或文档'; "
-        f"$dlg.Filter = '音视频、字幕与文档 ({all_exts})|{all_exts}|视频文件|{video_exts}|音频文件|{audio_exts}|日文字幕与文本|{doc_exts}|所有文件 (*.*)|*.*'; "
-        "if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { "
-        "  ConvertTo-Json -Compress @($dlg.FileNames) "
-        "} else { '[]' }"
-    )
-    res = subprocess.run(
-        ["powershell", "-NoProfile", "-STA", "-Command", script],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=300,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
-    )
-    raw = res.stdout.strip()
-    if not raw:
-        return []
-    parsed = json.loads(raw)
+    kinds = [
+        ("音视频、字幕与文档", INPUT_EXTENSIONS),
+        ("视频文件", VIDEO_EXTENSIONS),
+        ("音频文件", AUDIO_EXTENSIONS),
+        ("日文字幕与文本", SUBTITLE_EXTENSIONS),
+    ]
+    file_types = [(name, ";".join(f"*{e}" for e in sorted(exts))) for name, exts in kinds]
+    picked = _win_open_dialog("选择视频、音频、日文字幕或文档", SOURCE_DIALOG_ID, [*file_types, ("所有文件", "*.*")])
     # Let the API report overflow instead of silently trimming the native selection.
-    return resolve_dropped_video_paths_with_status(
-        [p for p in parsed if isinstance(p, str)], limit=MAX_BATCH_VIDEO_PATHS + 1
-    )[0]
+    return resolve_dropped_video_paths_with_status(picked, limit=MAX_BATCH_VIDEO_PATHS + 1)[0]
 
 
-def pick_native_directory(title: str = "选择文件夹") -> str:
+def pick_native_directory(title: str = "选择文件夹", dialog_id: str = TARGET_DIALOG_ID) -> str:
     if os.name != "nt":
         return ""
-    safe_title = title.replace("'", "''")
-    script = (
-        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
-        "Add-Type -AssemblyName System.Windows.Forms; "
-        "$dlg = New-Object System.Windows.Forms.FolderBrowserDialog; "
-        f"$dlg.Description = '{safe_title}'; "
-        "$dlg.UseDescriptionForTitle = $true; "
-        "if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { "
-        "  $dlg.SelectedPath "
-        "}"
-    )
-    res = subprocess.run(
-        ["powershell", "-NoProfile", "-STA", "-Command", script],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=300,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
-    )
-    selected = res.stdout.strip()
-    return str(Path(selected).resolve()) if selected else ""
+    picked = _win_open_dialog(title, dialog_id)
+    return str(Path(picked[0]).resolve()) if picked else ""
 
 
 def pick_native_folder_with_status(
@@ -349,7 +387,7 @@ def pick_native_folder_with_status(
     max_depth: int = MAX_FOLDER_SCAN_DEPTH,
     limit: int = MAX_BATCH_VIDEO_PATHS,
 ) -> tuple[list[str], bool]:
-    selected = pick_native_directory("选择文件夹（优先音视频，其次字幕、TXT、EPUB 和 PDF）")
+    selected = pick_native_directory("选择文件夹（优先音视频，其次字幕、TXT、EPUB 和 PDF）", SOURCE_DIALOG_ID)
     if not selected:
         return ([], False)
     return scan_video_folder_with_status(Path(selected), max_depth=max_depth, limit=limit)

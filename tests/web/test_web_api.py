@@ -1257,6 +1257,40 @@ def test_web_api_model_requirements_reports_amd_vulkan_backend(
 
 
 
+def test_native_pickers_use_what_was_chosen_in_the_dialog(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import os
+
+    from core.media import INPUT_EXTENSIONS
+    from web import security as sec_mod
+
+    if os.name != "nt":
+        pytest.skip("Explorer dialogs")
+    video, inner, other = tmp_path / "旅行 01.mp4", tmp_path / "第2季" / "02.mkv", tmp_path / "notes.docx"
+    inner.parent.mkdir()
+    for file in (video, inner, other):
+        file.write_bytes(b"x")
+    chosen: list[str] = []
+    asked: list[tuple[str, Any]] = []
+    monkeypatch.setattr(
+        sec_mod, "_win_open_dialog", lambda _title, dialog_id, types=None: asked.append((dialog_id, types)) or chosen
+    )
+
+    chosen[:] = [str(video), str(other)]
+    assert sec_mod.pick_native_videos() == [str(video)]
+    source_id, types = asked.pop()
+    assert set(types[0][1].split(";")) == {f"*{ext}" for ext in INPUT_EXTENSIONS}
+    chosen[:] = [str(tmp_path)]
+    assert sec_mod.pick_native_folder_with_status() == ([str(video), str(inner)], False)
+    assert asked.pop() == (source_id, None)
+    assert sec_mod.pick_native_directory("选择输出目录") == str(tmp_path)
+    assert asked.pop()[0] != source_id, "saving somewhere must not move where files are picked from"
+
+    chosen.clear()  # Cancelled.
+    assert sec_mod.pick_native_videos() == []
+    assert sec_mod.pick_native_folder_with_status() == ([], False)
+    assert sec_mod.pick_native_directory() == ""
+
+
 def test_reveal_in_folder_windows_shell_api_unc_normalization_and_parent_fallback(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

@@ -18,9 +18,17 @@ export function showToast(message, kind = 'info', durationMs = 3400) {
 
 // Whether the log stays at its newest line. A collapsed log has no scroll position to tell this from.
 let logFollows = true;
+// Warnings and errors since the log was last open.
+let logUnseen = 0;
 
 function scrollLogToEnd(viewport) {
   viewport.scrollTop = viewport.scrollHeight;
+}
+
+function setLogUnseen(count) {
+  logUnseen = count;
+  byId('log-unseen').hidden = count === 0;
+  byId('log-unseen').textContent = `${count} 条提醒`;
 }
 
 export function appendLogLine(message, level = 'info') {
@@ -39,6 +47,8 @@ export function appendLogLine(message, level = 'info') {
     viewport.firstElementChild.remove();
   }
   if (logFollows) scrollLogToEnd(viewport);
+  byId('log-latest').textContent = line.textContent;
+  if (safeLevel !== 'info' && byId('log-pane').classList.contains('is-collapsed')) setLogUnseen(logUnseen + 1);
 }
 
 export function initLogControls() {
@@ -57,9 +67,9 @@ export function initLogControls() {
 
   if (btnToggle && pane) {
     try {
-      if (localStorage.getItem('jav_sub.log_collapsed') === '1') {
-        pane.classList.add('is-collapsed');
-        btnToggle.setAttribute('aria-expanded', 'false');
+      if (localStorage.getItem('jav_sub.log_collapsed') === '0') {
+        pane.classList.remove('is-collapsed');
+        btnToggle.setAttribute('aria-expanded', 'true');
       }
     } catch {
       // Ignore storage access errors
@@ -67,6 +77,7 @@ export function initLogControls() {
     btnToggle.addEventListener('click', () => {
       const collapsed = pane.classList.toggle('is-collapsed');
       btnToggle.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+      if (!collapsed) setLogUnseen(0);
       if (!collapsed && viewport && logFollows) scrollLogToEnd(viewport);
       try {
         localStorage.setItem('jav_sub.log_collapsed', collapsed ? '1' : '0');
@@ -79,6 +90,7 @@ export function initLogControls() {
   if (btnClear && viewport) {
     btnClear.addEventListener('click', () => {
       viewport.textContent = '';
+      byId('log-latest').textContent = '';
       logFollows = true;
     });
   }

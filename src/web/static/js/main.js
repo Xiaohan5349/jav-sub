@@ -811,8 +811,20 @@ function initFilePickerAndSubmit(conflictModal) {
     });
   }
 
-  const btnClearDone = byId('btn-clear-done');
-  btnClearDone.addEventListener('click', async () => {
+  const clearConfirm = byId('clear-confirm');
+  const keepFinished = () => {
+    clearConfirm.hidden = true;
+    byId('btn-clear-done').focus();
+  };
+  byId('btn-clear-done').addEventListener('click', () => {
+    clearConfirm.hidden = false;
+    byId('btn-clear-no').focus();
+  });
+  byId('btn-clear-no').addEventListener('click', keepFinished);
+  clearConfirm.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') keepFinished();
+  });
+  byId('btn-clear-yes').addEventListener('click', async () => {
     try {
       await requestJson('/api/jobs', { method: 'DELETE' });
       await fetchFullJobsSnapshot();
