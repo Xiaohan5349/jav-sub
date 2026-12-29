@@ -2,7 +2,7 @@
 
 import { byId } from './dom.js';
 import { requestJson } from './api.js';
-import { PROFILE_LABELS } from './jobs.js';
+import { DOCUMENTS, PROFILE_LABELS, fileExt } from './jobs.js';
 import { resolveStylePreset } from './settings.js';
 
 const PAGE_SIZE = 100;
@@ -39,9 +39,9 @@ function formatSeconds(seconds) {
   return `${pad(Math.floor(ms / 3600000))}:${pad(Math.floor(ms / 60000) % 60)}:${pad(Math.floor(ms / 1000) % 60)}.${pad(ms % 1000, 3)}`;
 }
 
-/** The line of a text file, or start and end of a subtitle. */
-export function rowPosition({ line, start, end }) {
-  if (typeof line === 'number') return [`第 ${line} 行`];
+/** The line of a text file, the passage of another document, or start and end of a subtitle. */
+export function rowPosition({ line, start, end }, unit = '行') {
+  if (typeof line === 'number') return [`第 ${line} ${unit}`];
   return [start, end].filter((t) => typeof t === 'number').map(formatSeconds);
 }
 
@@ -180,7 +180,9 @@ export function initCompareDialog() {
 
   function rowElement(i) {
     const row = rows[i];
-    const place = el('td', 'compare-place', ...rowPosition(row).map((text) => el('div', '', text)));
+    const ext = fileExt(versions[0].output_name);
+    const unit = DOCUMENTS.has(ext) && ext !== 'txt' ? '段' : '行';
+    const place = el('td', 'compare-place', ...rowPosition(row, unit).map((text) => el('div', '', text)));
     if (row.speaker) place.append(el('div', 'compare-speaker', textOf(row.speaker)));
     const source = el('td', 'compare-text compare-source', textOf(row.ja));
     source.lang = 'ja';

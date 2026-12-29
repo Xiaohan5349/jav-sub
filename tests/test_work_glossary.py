@@ -1,8 +1,9 @@
-"""Per-work Sakura glossaries: text format, matching, storage, prompts and cache isolation from JAV."""
+"""Shared work glossaries: matching, storage, model-specific prompts and cache isolation."""
 
 from __future__ import annotations
 
 import struct
+from collections.abc import Collection
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -12,7 +13,14 @@ import pytest
 from core.errors import AppError
 from core.paths import WorkspacePaths
 from core.settings import ConfigSnapshot, SettingsManager
-from core.works import WorkGlossaryStore, export_work, match_work_terms, merge_work_terms, parse_work_terms
+from core.works import (
+    WorkGlossaryStore,
+    export_work,
+    match_work_terms,
+    merge_work_terms,
+    ocr_variants,
+    parse_work_terms,
+)
 from llm import translator
 from llm.prompt import (
     JAV_TERM_CANDIDATES,
@@ -71,6 +79,28 @@ def test_unusable_glossary_lines_are_reported_by_number(text: str, message: str)
 def test_a_term_only_matches_as_its_own_word(text: str, hits: list[str]) -> None:
     terms, _ = parse_work_terms("レイ->零\n堀->堀\n堀川->堀川\nAI->人工智能")
     assert [t.source for t in match_work_terms(terms, text)] == hits
+
+
+@pytest.mark.parametrize(
+    ("text", "hits"),
+    [
+        ("『ネオヨシワラー", ["ネオヨシワラ"]),
+        ("ネオヨシワラの夜", ["ネオヨシワラ"]),
+        ("ネオヨシワラーズ", []),
+        ("ロビーで待つ", []),
+        ("ミリタリー", []),
+        ("リター", []),
+        ("コンピューター", ["コンピューター"]),
+    ],
+)
+def test_ocr_long_vowel_marks_only_extend_long_names(text: str, hits: list[str]) -> None:
+    raw = "ネオヨシワラ->新吉原\nロビ->罗比\nリタ->丽塔\nコンピューター->电脑"
+    terms = parse_work_terms(raw)[0]
+    variants = ocr_variants(terms)
+    assert [(term.source, term.ocr) for term in variants] == [("ネオヨシワラー", True)]
+    found = match_work_terms([*terms, *variants], text)
+    assert [term.source.removesuffix("ー") if term.ocr else term.source for term in found] == hits
+    assert not match_work_terms(parse_work_terms(raw)[0], "ネオヨシワラー")
 
 
 def test_import_keeps_existing_names_unless_replacement_is_chosen() -> None:
@@ -249,10 +279,12 @@ class FakeModel:
             return []
         return [ln.split("->")[0] for ln in prompt[len(OFFICIAL_HEAD) :].split(OFFICIAL_TAIL)[0].split("\n")]
 
-    def translate(self, texts: list[str], work_terms: str = "", **overrides: str) -> list[str]:
+    def translate(
+        self, texts: list[str], work_terms: str = "", ocr_cues: Collection[int] = (), **overrides: str
+    ) -> list[str]:
         self.prompts.clear()
         cues = [{"id": i, "text": text} for i, text in enumerate(texts)]
-        return self.engine.translate_cues(cues, self.snapshot.with_overrides(**overrides), work_terms=work_terms)
+        return self.engine.translate_cues(cues, self.snapshot.with_overrides(**overrides), work_terms=work_terms, ocr_cues=ocr_cues)
 
 
 def test_batch_halves_single_and_repair_requests_share_the_same_term_rules(
@@ -335,6 +367,43 @@ def test_cache_follows_the_terms_used_by_this_film(tmp_path: Path, monkeypatch: 
     assert model.translate(film, "ヒンメル->辛美尔 #勇者") == ["辛美尔来了"] and model.prompts
 
 
+@pytest.mark.parametrize("sakura", [True, False])
+def test_only_recognised_lines_accept_a_trailing_long_vowel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sakura: bool
+) -> None:
+    model = FakeModel(tmp_path, monkeypatch, sakura=sakura)
+    model.reply = lambda prompt, _: "新吉原。" if "新吉原" in prompt else "店。"
+    film, terms = ["ネオヨシワラーは店だ。", "『ネオヨシワラーで会う。", "ネオヨシワラだ。"], "ネオヨシワラ->新吉原"
+    # Without a source record nothing is guessed: only the exact name matches.
+    model.reply = lambda prompt, lines: "\n".join("新吉原" for _ in lines) if sakura else "\n###\n".join(["新吉原"] * 3)
+    model.translate(film, terms)
+    [prompt] = model.prompts
+    assert "ネオヨシワラー->" not in prompt and "ネオヨシワラー 翻译成" not in prompt
+
+    # The second line came from OCR. It gets its own request, and the cached exact version is not reused.
+    model.reply = lambda prompt, _: "新吉原。" if "新吉原" in prompt else "店。"
+    assert model.translate(film, terms, ocr_cues={1}) == ["店。", "新吉原。", "新吉原。"]
+    assert ["新吉原" in p for p in model.prompts] == [False, True, True]
+    assert model.translate(film, terms, ocr_cues={1}) == ["店。", "新吉原。", "新吉原。"] and not model.prompts
+    # The same words with another source are another request.
+    assert model.translate(film, terms, ocr_cues={0}) == ["新吉原。", "店。", "新吉原。"] and model.prompts
+
+
+@pytest.mark.parametrize("sakura", [True, False])
+def test_a_written_long_vowel_name_wins_over_the_derived_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sakura: bool
+) -> None:
+    model = FakeModel(tmp_path, monkeypatch, sakura=sakura)
+    model.reply = lambda prompt, _: "别馆。" if "别馆" in prompt else "新吉原。"
+    film = ["ネオヨシワラーで会う。"]
+    assert model.translate(film, "ネオヨシワラ->新吉原\nネオヨシワラー->别馆", ocr_cues={0}) == ["别馆。"]
+    assert "新吉原" not in model.prompts[0]
+    if not sakura:  # Sakura never sees the global glossary.
+        overrides = {"TRANSLATION_CUSTOM_GLOSSARY": "ネオヨシワラー->别馆"}
+        assert model.translate(film, "ネオヨシワラ->新吉原", ocr_cues={0}, **overrides) == ["别馆。"]
+        assert "新吉原" not in model.prompts[0]
+
+
 def test_jav_settings_never_reach_sakura(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     model = FakeModel(tmp_path, monkeypatch)
     film = ["やめてよ", "チンポの話", "ヒンメルが来た"]
@@ -352,13 +421,53 @@ def test_jav_settings_never_reach_sakura(tmp_path: Path, monkeypatch: pytest.Mon
     assert model.translate(film, FRIEREN, **jav) == first and model.prompts == []
 
 
-def test_work_terms_never_reach_the_jav_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_hymt_work_overrides_global_and_hints_and_separates_caches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     model = FakeModel(tmp_path, monkeypatch, sakura=False)
-    model.reply = lambda _prompt, _lines: "住手"
-    assert model.translate(["やめて"], FRIEREN + "\nやめて->请停下") == ["住手"]
-    assert len(model.prompts) == 1 and "请停下" not in model.prompts[0]
-    # Same request and same cache entry as without any work selected.
-    assert model.translate(["やめて"]) == ["住手"] and model.prompts == []
+    model.reply = lambda prompt, _: "请停下" if "请停下" in prompt else "住手"
+    text = ["やめて"]
+    assert model.translate(text) == ["住手"]
+    assert model.translate(text, FRIEREN) == ["住手"] and not model.prompts
+    assert model.translate(text, "やめて->请停下 #台词") == ["请停下"]
+    [prompt] = model.prompts
+    assert "住手" not in prompt and "#台词" not in prompt
+    assert model.translate(text, "やめて->请停下 #别的说明") == ["请停下"] and not model.prompts
+    assert model.translate(text) == ["住手"] and not model.prompts
+
+
+def test_hymt_work_overrides_default_without_replacing_the_other_roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    model = FakeModel(tmp_path, monkeypatch, sakura=False)
+    model.reply = lambda *_: "指定词和默认词"
+    model.translate(["チンポとちんちん"], "チンポ->指定词", TRANSLATION_TERM_MALE="默认词")
+    [prompt] = model.prompts
+    assert "チンポ 翻译成 指定词" in prompt and "ちんちん 翻译成 默认词" in prompt
+    assert "チンポ 翻译成 默认词" not in prompt
+
+
+def test_hymt_fallback_and_repair_limit_work_terms_to_the_current_line(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    model = FakeModel(tmp_path, monkeypatch, sakura=False)
+    replies = iter(["没有分隔符", "旧译名", "海塔来了", "辛美尔来了"])
+    model.reply = lambda *_: next(replies)
+    assert model.translate(["ヒンメルだ", "ハイターだ"], FRIEREN) == ["辛美尔来了", "海塔来了"]
+    assert [("辛美尔" in p, "海塔" in p) for p in model.prompts] == [
+        (True, True), (True, False), (False, True), (True, False)
+    ]
+
+
+def test_hymt_work_matches_only_complete_names_in_prompts_and_repairs() -> None:
+    from llm.prompt import GlossaryEntry, build_local_single_messages, check_cue_issues
+
+    entries = [
+        GlossaryEntry("リタ", "丽塔", is_work=True),
+        GlossaryEntry("リタ=コスタ", "丽塔·科斯塔", is_work=True),
+        GlossaryEntry("コスタ", "旧姓"),
+    ]
+    cues = [{"text": "リタ=コスタが来た。"}, {"text": "ミリタリーボール"}]
+    for i, expected in enumerate(("丽塔·科斯塔来了。", "军事舞会")):
+        msg = build_local_single_messages(cues, i, target_lang="简体中文", glossary_entries=entries)
+        assert ("丽塔" in msg[0]["content"]) == (i == 0)
+        assert "旧姓" not in msg[0]["content"]
+        assert not check_cue_issues(cues[i]["text"], expected, target_lang="简体中文", glossary_entries=entries)
+    assert "glossary" in check_cue_issues("リタが来た", "她来了", target_lang="简体中文", glossary_entries=entries)
 
 
 # --- Name drafts and JAV candidates ------------------------------------------

@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from core.errors import OutputConflictError
-from core.media import SUBTITLE_EXTENSIONS
+from core.media import DOCUMENT_EXTENSIONS, SUBTITLE_EXTENSIONS
 from pipeline.publisher import peek_generation_archive
 
 ACTIVE_STATUSES = frozenset({"queued", "running", "cancelling", "paused"})
@@ -56,7 +56,7 @@ def compute_output_srt_path(
         base_stem = base_stem[:-3]
 
     ext = src.suffix.lower() if src.suffix.lower() in SUBTITLE_EXTENSIONS else ".srt"
-    if output_format == "srt" and ext != ".txt":
+    if output_format == "srt" and ext not in DOCUMENT_EXTENSIONS:
         ext = ".srt"
     suffix = ".ja" + ext if mode == "ja_only" else ext
     candidate = (target_dir / f"{base_stem}{suffix}").resolve()

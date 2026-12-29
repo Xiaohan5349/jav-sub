@@ -60,7 +60,7 @@ from core.store import (
 )
 from core.updater import UpdateManager
 from core.works import WorkGlossaryStore
-from pipeline.job_options import freeze_job_options, pinned_model_files
+from pipeline.job_options import document_options, freeze_job_options, pinned_model_files
 from pipeline.publisher import (
     build_job_subtitles_payload,
     reexport_from_generation,
@@ -392,6 +392,9 @@ class WebRuntime:
         output_dir: str = "",
         output_format: str = "source",
         output_subfolder: bool = False,
+        json_fields: str = "",
+        csv_columns: str = "",
+        pdf_ocr: str = "auto",
         max_workers: int = 4,
         on_exists: str | None = None,
     ) -> dict[str, Any]:
@@ -441,7 +444,7 @@ class WebRuntime:
                     job_kind=item.job_kind,
                     explicit_output_srt=explicit_out,
                     on_exists=strategy,
-                    options=options,
+                    options={**options, **document_options(item.input_path, json_fields, csv_columns, pdf_ocr)},
                 )
             )
 
@@ -950,6 +953,10 @@ class WebRuntime:
         if (use_current_settings or job["options"] is None) and job["status"] != "export_failed":
             backend, target_lang = snap.translation_backend, snap.target_lang
             options = freeze_job_options(self.paths, snap, mode=str(job["mode"]))
+            previous = self.store.get_job_options(job_id)
+            for key in ("document_fields", "pdf_ocr"):
+                if key in previous:
+                    options[key] = previous[key]
         with self._queue_cv:
             if self._storage_cleaning:
                 raise AppError("STORAGE_CLEANUP_IN_PROGRESS", "正在清理存储空间，请等待完成后再重试任务。")

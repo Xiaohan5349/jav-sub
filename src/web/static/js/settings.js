@@ -2,7 +2,7 @@
 
 import { byId, createModelCombobox, showToast } from './dom.js';
 import { requestJson } from './api.js';
-import { fileExt, isTextSource } from './jobs.js';
+import { DOCUMENTS, fileExt, isTextSource } from './jobs.js';
 
 const UI_MEMORY_KEY = 'jav_sub.ui_prefs.v2';
 
@@ -54,7 +54,7 @@ export function describeSources(paths) {
   return {
     hasVideo,
     hasText: texts.length > 0,
-    hasSubtitles: hasVideo || texts.some((ext) => ext !== 'txt'),
+    hasSubtitles: hasVideo || texts.some((ext) => !DOCUMENTS.has(ext)),
     // A video gets an SRT, every other file keeps its own format.
     formats: [...new Set([...(hasVideo ? ['srt'] : []), ...texts])],
     convertible: texts.some((ext) => ['ass', 'ssa', 'vtt'].includes(ext)),
@@ -104,7 +104,13 @@ function initOutputControls(onChange) {
     if (!sources.convertible) formatSel.value = 'source';
     formatSel.hidden = !sources.convertible;
     formatInfo.hidden = sources.convertible;
-    formatInfo.textContent = others.length ? '按文件类型分别导出' : first === 'txt' ? 'TXT 纯文本' : 'SRT 字幕';
+    formatInfo.textContent = others.length ? '按文件类型分别导出' : first === 'txt' ? 'TXT 纯文本' : first === 'srt' ? 'SRT 字幕' : first.toUpperCase();
+    const has = (ext) => sources.formats.includes(ext);
+    byId('json-fields-row').hidden = !has('json');
+    byId('csv-columns-row').hidden = !has('csv');
+    byId('fields-note').hidden = !has('json') && !has('csv');
+    byId('pdf-ocr-row').hidden = !has('pdf');
+    byId('pdf-note').hidden = !has('pdf');
     formatSel.options[0].textContent = others.length ? '按文件类型分别导出' : `${first.toUpperCase()}（原格式）`;
     formatSel.options[1].textContent = others.length ? '字幕都导出为 SRT' : 'SRT';
     byId('output-dir-row').hidden = destSel.value !== 'custom';
@@ -166,6 +172,9 @@ function initOutputControls(onChange) {
         mode: modeInput.value,
         output_dir: custom ? dirInput.value.trim() : '',
         output_subfolder: destSel.value === 'subfolder',
+        ...(sources.formats.includes('json') && { json_fields: byId('json-fields').value.trim() }),
+        ...(sources.formats.includes('csv') && { csv_columns: byId('csv-columns').value.trim() }),
+        ...(sources.formats.includes('pdf') && { pdf_ocr: byId('pdf-ocr').value }),
         ...(sources.convertible && { output_format: formatSel.value }),
       };
     },
@@ -471,7 +480,7 @@ function initReviewDialog() {
   };
 }
 
-function initWorkDialog({ review, sidebarSel, listWorks, reloadSettings, flushSettings }) {
+function initWorkDialog({ review, sidebarSel, canDraft, listWorks, reloadSettings, flushSettings }) {
   const modal = byId('work-modal');
   const dialog = modal.firstElementChild;
   const workSel = byId('work-select');
@@ -613,11 +622,11 @@ function initWorkDialog({ review, sidebarSel, listWorks, reloadSettings, flushSe
           r.example_zh,
         ].filter(Boolean),
       })),
-      async draft(sources) {
+      draft: canDraft() ? async (sources) => {
         await flushSettings(); // The server drafts with the saved model choice.
         const { data: drafted } = await requestJson('/api/term-candidates/draft-names', { method: 'POST', body: { sources } });
         return drafted.names;
-      },
+      } : null,
     });
     return picked && addTerms(picked);
   }
@@ -632,9 +641,9 @@ function initWorkDialog({ review, sidebarSel, listWorks, reloadSettings, flushSe
       show(data);
       await reloadSettings();
       setSaved(data);
-      if (isNew && !sidebarSel.value) {
-        sidebarSel.value = data.id;
-        sidebarSel.dispatchEvent(new Event('change'));
+      if (isNew && !sidebarSel().value) {
+        sidebarSel().value = data.id;
+        sidebarSel().dispatchEvent(new Event('change'));
       }
       return `已保存，共 ${data.count} 条术语`;
     })
@@ -644,7 +653,7 @@ function initWorkDialog({ review, sidebarSel, listWorks, reloadSettings, flushSe
     if (!(await ask(`删除「${saved.name}」和里面的 ${saved.count} 条术语？已入队的任务不受影响。`, '删除'))) return;
     await run(async () => {
       await requestJson(`/api/works/${saved.id}?revision=${saved.revision}`, { method: 'DELETE' });
-      if (sidebarSel.value === saved.id) sidebarSel.value = '';
+      if (sidebarSel().value === saved.id) sidebarSel().value = '';
       await reloadSettings();
       await load(listWorks()[0]?.id);
     });
@@ -749,7 +758,7 @@ function initWorkDialog({ review, sidebarSel, listWorks, reloadSettings, flushSe
   return {
     async open() {
       const works = listWorks();
-      const current = works.find((w) => w.id === sidebarSel.value) || works[0];
+      const current = works.find((w) => w.id === sidebarSel().value) || works[0];
       extractPanel.hidden = true;
       btnExtract.setAttribute('aria-expanded', 'false');
       show(blankWork());
@@ -875,6 +884,8 @@ export function initSettingsController() {
   const englishOption = targetLangSel.querySelector('option[value="English"]');
   const stylePresetSel = byId('api-style-preset');
   const workSel = byId('anime-work');
+  const hymtWorkSel = byId('hymt-work');
+  const activeWork = () => engine === 'anime' ? workSel : hymtWorkSel;
   const originalFilter = byId('original-filter');
   const engineButtons = [...byId('engine-segmented').children];
 
@@ -915,6 +926,7 @@ export function initSettingsController() {
     { el: modelInput, key: 'LLM_MODEL_NAME', load: (d) => d.model || '' },
     { el: targetLangSel, key: 'TARGET_LANG', load: (d) => d.target_lang || '简体中文' },
     { el: workSel, key: 'SAKURA_WORK_ID', load: (d) => d.work_id || '' },
+    { el: hymtWorkSel, key: 'HYMT_WORK_ID', load: (d) => d.hymt_work_id || '' },
     { el: apiKeyInput, key: 'API_KEY', load: () => '' },
     { el: baseUrlInput, key: 'OPENAI_COMPATIBILITY_BASE_URL', load: (d) => d.base_url || 'https://openrouter.ai/api/v1' },
     { el: workersInput, key: 'TRANSLATION_MAX_WORKERS', load: (d) => String(d.max_workers || 4), send: () => getMaxWorkers() },
@@ -955,7 +967,7 @@ export function initSettingsController() {
     isPageShown(name) {
       const { hasVideo, hasSubtitles } = output.sources();
       const translating = !output.isOriginal();
-      return { engine: translating, asr: hasVideo, subtitle: hasSubtitles, works: translating && engine === 'anime' }[name] ?? true;
+      return { engine: translating, asr: hasVideo, subtitle: hasSubtitles, works: translating && engine !== 'api' }[name] ?? true;
     },
     isDirty: () => [...dirty].some(isDraft),
     onOpen() {
@@ -1078,23 +1090,30 @@ export function initSettingsController() {
   function renderWorks(data) {
     works = data.works || [];
     worksError = data.works_error || '';
-    const keep = dirty.has(workSel) ? workSel.value : data.work_id || '';
-    workSel.replaceChildren(new Option('不使用词表', ''));
-    for (const w of works) workSel.add(new Option(`${w.name}（${w.count} 条）`, w.id));
-    if (keep && !works.some((w) => w.id === keep)) workSel.add(new Option('（找不到所选作品）', keep));
-    workSel.value = keep;
+    for (const [sel, id] of [[workSel, data.work_id], [hymtWorkSel, data.hymt_work_id]]) {
+      const keep = dirty.has(sel) ? sel.value : id || '';
+      sel.replaceChildren(new Option('不使用作品词表', ''));
+      for (const w of works) sel.add(new Option(`${w.name}（${w.count} 条）`, w.id));
+      if (keep && !works.some((w) => w.id === keep)) sel.add(new Option('（找不到所选作品）', keep));
+      sel.value = keep;
+    }
     byId('btn-manage-works').disabled = Boolean(worksError);
     byId('btn-settings-works').disabled = Boolean(worksError);
   }
 
   function syncWorkNotes() {
-    const picked = works.find((w) => w.id === workSel.value);
-    const problem = worksError || (workSel.value && !picked ? '所选作品已不存在，请重新选择。' : '');
+    const selected = activeWork().value;
+    const picked = works.find((w) => w.id === selected);
+    const usable = isChineseTargetLang(targetLangSel.value);
+    hymtWorkSel.disabled = !usable;
+    const problem = !usable
+      ? '作品词表是中文译名，只用于中文译文。当前目标语言不使用，已选作品会保留。'
+      : worksError || (selected && !picked ? '所选作品已不存在，请重新选择。' : '');
     byId('work-warning').textContent = problem;
-    byId('work-warning').hidden = !problem || engine !== 'anime';
+    byId('work-warning').hidden = !problem || engine === 'api' || (!usable && !selected);
     byId('work-note').dataset.tone = problem ? 'warn' : '';
     byId('work-note').textContent =
-      problem || `新任务${picked ? `使用「${picked.name}」的 ${picked.count} 条术语` : '不带术语'}，已入队的任务不变。`;
+      problem || `新任务${picked ? `使用「${picked.name}」的 ${picked.count} 条术语` : '不使用作品词表'}，已入队的任务不变。`;
   }
 
   function syncStyleUi() {
@@ -1129,7 +1148,10 @@ export function initSettingsController() {
     byId('original-rows').hidden = !original;
     byId('local-model-field').hidden = api;
     byId('api-model-field').hidden = !api;
-    byId('work-field').hidden = !anime;
+    byId('work-field').hidden = api;
+    workSel.hidden = !anime;
+    hymtWorkSel.hidden = anime;
+    byId('work-label').htmlFor = activeWork().id;
     byId('translation-style-field').hidden = anime;
     byId('btn-open-subtitle').hidden = !output.sources().hasSubtitles;
     englishOption.disabled = anime;
@@ -1184,7 +1206,7 @@ export function initSettingsController() {
     if (btn) setEngine(btn.dataset.engine);
   });
   modelInput.addEventListener('input', () => dirty.add(modelInput));
-  for (const el of [localGguf, modelInput, targetLangSel, workSel]) {
+  for (const el of [localGguf, modelInput, targetLangSel, workSel, hymtWorkSel]) {
     el.addEventListener('change', () => {
       dirty.add(el);
       if (el === targetLangSel) englishElsewhere = false;
@@ -1256,7 +1278,8 @@ export function initSettingsController() {
   const review = initReviewDialog();
   const workDialog = initWorkDialog({
     review,
-    sidebarSel: workSel,
+    sidebarSel: activeWork,
+    canDraft: () => engine === 'anime',
     listWorks: () => works,
     async reloadSettings() {
       applyLoadedSettings((await requestJson('/api/settings', { noCoalesce: true })).data);

@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from core.settings import is_default_japanese_source
-from core.works import WorkTerm, match_work_terms
+from core.works import WorkTerm, match_work_terms, work_source_pattern
 from subtitles.zh_style import is_chinese_target
 
 PROMPT_VERSION = "v4.1"
@@ -150,6 +150,8 @@ class GlossaryEntry:
     source: str
     target: str
     is_auto: bool = False
+    is_work: bool = False
+    ocr: bool = False  # Only for cues recognised by OCR.
 
 
 def normalize_style_text(raw: str) -> str:
@@ -524,10 +526,16 @@ def _filter_glossary_for_text(
     auto = [e for e in glossary_entries if e.is_auto]
     matched: list[GlossaryEntry] = []
     masked = text
-    for entry in sorted(custom, key=lambda e: len(e.source), reverse=True):
-        if entry.source in masked:
-            matched.append(entry)
+    for entry in sorted(custom, key=lambda e: (len(e.source), e.is_work), reverse=True):
+        if entry.source not in masked:
+            continue
+        if entry.is_work:
+            masked, hits = work_source_pattern(entry.source).subn(" ", masked)
+            if not hits:
+                continue
+        else:
             masked = masked.replace(entry.source, " ")
+        matched.append(entry)
     for entry in auto:
         if entry.source in masked:
             matched.append(entry)
@@ -929,6 +937,11 @@ def check_cue_issues(
         issues.append("echo")
     if has_residual_kana(tr_text, target_lang=target_lang):
         issues.append("kana")
+    if any(e.is_work for e in glossary_entries):
+        # Repairs must respect the same word boundaries and overlapping names as the prompt.
+        if any(e.target not in tr_text for e in _filter_glossary_for_text(ja_text, glossary_entries)):
+            issues.append("glossary")
+        return issues
     custom_entries = [e for e in glossary_entries if not e.is_auto]
     auto_entries = [e for e in glossary_entries if e.is_auto]
     missing_glossary = False

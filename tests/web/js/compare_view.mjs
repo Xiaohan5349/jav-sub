@@ -44,6 +44,7 @@ assert.deepEqual([second.page, second.starts, second.items[0], second.items[1]],
 assert.equal(page(301, odd, { onlyDiff: true, anchor: 300 }).page, 1);
 
 assert.deepEqual(rowPosition({ line: 12, start: null, end: null }), ['第 12 行']);
+assert.deepEqual(rowPosition({ line: 3, start: null, end: null }, '段'), ['第 3 段']);
 assert.deepEqual(rowPosition({ line: null, start: 0, end: 3723.4567 }), ['00:00:00.000', '01:02:03.457']);
 
 const styles = (profile, style) => describeVersion({ profile, style }).style;

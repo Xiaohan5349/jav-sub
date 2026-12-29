@@ -13,6 +13,7 @@ from core.paths import WorkspacePaths
 from core.settings import ConfigSnapshot, normalize_base_url
 from core.works import WorkGlossaryStore
 from llm.vram import inspect_gguf_geometry
+from subtitles.zh_style import is_chinese_target
 
 # Nothing outside these lists reaches the job record: no API key, proxy or raw API URL.
 _ALWAYS = ("ASR_SOURCE_LANG", "SUBTITLE_FILTER_VOCALISATIONS", "SUBTITLE_STRIP_PUNCTUATION")
@@ -69,11 +70,24 @@ def freeze_job_options(paths: WorkspacePaths, snapshot: ConfigSnapshot, *, mode:
         options["profile"] = "anime" if sakura else ("local" if explicit else "jav")
         options["model"] = Path(explicit or str(snapshot.get("LOCAL_TRANSLATION_MODEL_FILE"))).name
         keys += _LOCAL_MODEL if sakura else (*_LOCAL_MODEL, *_WORDING, *_GUARDS)
-        # A model on an unplugged drive cannot be identified yet, so keep the chosen work with the job.
-        if sakura or (explicit and found is None):
-            options["work"] = _selected_work(paths, snapshot)
+        # With an unplugged drive, keep the previous Sakura fallback unless this is a named Hy-MT3.
+        offline = explicit and found is None
+        use_sakura_work = sakura or (offline and not Path(explicit).name.lower().startswith("hy-mt3"))
+        work_key = "SAKURA_WORK_ID" if use_sakura_work else "HYMT_WORK_ID"
+        # A work holds Chinese names. The choice itself stays in the settings for the next Chinese job.
+        if is_chinese_target(snapshot.target_lang):
+            options["work"] = _selected_work(paths, snapshot.raw(work_key).strip())
     options["settings"] = {key: snapshot.raw(key) for key in keys}
     return options
+
+
+def document_options(path: Path, json_fields: str, csv_columns: str, pdf_ocr: str) -> dict[str, str]:
+    ext = path.suffix.lower()
+    if ext == ".pdf":
+        return {"pdf_ocr": pdf_ocr}
+    if ext in {".json", ".csv"}:
+        return {"document_fields": (json_fields if ext == ".json" else csv_columns).strip()}
+    return {}
 
 
 def check_api_endpoint(options: dict[str, Any], snapshot: ConfigSnapshot) -> None:
@@ -99,8 +113,7 @@ def _api_endpoint(snapshot: ConfigSnapshot) -> str:
     return f"{parts.scheme}://{parts.hostname}{port}{parts.path}"
 
 
-def _selected_work(paths: WorkspacePaths, snapshot: ConfigSnapshot) -> dict[str, Any] | None:
-    work_id = snapshot.raw("SAKURA_WORK_ID").strip()
+def _selected_work(paths: WorkspacePaths, work_id: str) -> dict[str, Any] | None:
     if not work_id:
         return None
     work = WorkGlossaryStore(paths).get(work_id)

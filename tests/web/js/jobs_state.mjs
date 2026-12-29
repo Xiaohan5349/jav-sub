@@ -142,6 +142,7 @@ assert.deepEqual(skipped({ mode: 'zh', video_path: 'D:\\game\\route.TXT' }), ['�
 
 // Every subtitle or text input has job_kind `srt`. What it is and what is written comes from the two paths.
 assert.deepEqual(['a.ASS', 'a.ssa', 'a.vtt', 'a.txt', 'a.ja.srt'].map(isTextSource), [true, true, true, true, true]);
+assert.ok(['a.epub', 'a.json', 'a.csv', 'a.PDF'].every(isTextSource));
 assert.deepEqual(['a.mkv', 'D:\\srt', 'D:\\x.srt\\film', ''].map(isTextSource), [false, false, false, false]);
 assert.equal(fileExt('D:\\第1话.JA.Ass'), 'ass');
 const text = (video_path, output_path) => ({ job_kind: 'srt', mode: 'zh', target_lang: '简体中文', video_path, output_path });
@@ -150,5 +151,6 @@ assert.equal(jobMetaParts(text('a.ass', 'a.srt'))[0], 'ASS → SRT');
 assert.equal(jobMetaParts({ mode: 'ja_only', job_kind: 'video', video_path: 'a.mkv' })[0], '仅原文');
 assert.deepEqual(exportFormat(text('a.vtt', 'a.zh.vtt')), { ext: 'vtt', noun: '字幕' });
 assert.deepEqual(exportFormat(text('a.txt', 'a.zh.txt')), { ext: 'txt', noun: '文本' });
+assert.deepEqual(exportFormat(text('a.pdf', 'a.zh.pdf')), { ext: 'pdf', noun: '文本' });
 assert.deepEqual(exportFormat({ video_path: 'a.mkv', output_path: 'a.srt' }), { ext: 'srt', noun: '字幕' });
 console.log('ok - jobs_state.mjs reducer verified');

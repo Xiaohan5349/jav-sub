@@ -558,7 +558,7 @@ function initFilePickerAndSubmit(conflictModal) {
         body: { paths: rawPaths },
       });
       if (!(data.paths || []).length) {
-        showToast('拖入的内容中没有支持的视频、字幕或 TXT 文件', 'info');
+        showToast('拖入的内容中没有支持的视频、字幕或文档', 'info');
       } else {
         addVideoPaths(data.paths);
       }
@@ -627,7 +627,7 @@ function initFilePickerAndSubmit(conflictModal) {
     try {
       const { data } = await requestJson('/api/pick-folder', { method: 'POST' });
       if (!(data.paths || []).length) {
-        showToast('未在所选文件夹中找到支持的视频、字幕或 TXT 文件', 'info');
+        showToast('未在所选文件夹中找到支持的视频、字幕或文档', 'info');
       } else {
         addVideoPaths(data.paths);
       }

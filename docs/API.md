@@ -81,16 +81,24 @@
 
 # 直接翻译已有日文 SRT（自动跳过语音识别，不会覆盖原文件）
 .\jav-sub-cli.cmd run sample-b.ja.srt --mode zh --json
+
+# 翻译文档，指定 JSON 字段、CSV 列或 PDF 识别方式
+.\jav-sub-cli.cmd run script.json --json-fields "text,message" --json
+.\jav-sub-cli.cmd run lines.csv --csv-columns "#2" --json
+.\jav-sub-cli.cmd run book.pdf --mode bilingual --pdf-ocr vertical --json
 ```
 
 `run` 常用单次覆盖参数（均仅对本次任务生效，不会写入 `config/config.json`）：
 
 | 参数 | 作用 |
 | --- | --- |
-| `--recursive` / `-r` | 输入路径为目录时递归扫描子目录中的视频文件（CLI 的目录扫描只收集视频，字幕和 TXT 请直接传文件路径） |
-| `--output <路径>` | 单文件模式下的精确目标路径（支持源字幕或文本后缀，除 TXT 外也可指定 `.srt`，不可与 `--output-dir` 同用，禁止覆盖源文件或写入 `outputs/` 内部归档目录） |
+| `--recursive` / `-r` | 输入路径为目录时递归扫描子目录中的视频文件（CLI 的目录扫描只收集视频，字幕和文档请直接传文件路径） |
+| `--output <路径>` | 单文件模式下的精确目标路径（支持源字幕或文本后缀，视频和字幕也可指定 `.srt`，不可与 `--output-dir` 同用，禁止覆盖源文件或写入 `outputs/` 内部归档目录） |
+| `--json-fields <字段>` | 逗号分隔的 JSON 字段名，`*` 表示所有字符串值，默认识别常见正文名里的日文 |
+| `--csv-columns <列>` | 逗号分隔的 CSV 表头列名，无表头时用 `#1,#2` 等列号，默认识别常见正文名里的日文 |
+| `--pdf-ocr auto\|vertical\|horizontal\|off` | PDF 识别方式，默认 `auto` 为文字优先、扫描页自动 OCR。需要[日文 OCR 模型](../FORK.md#pdf-与日文-ocr) |
 | `--output-dir <目录>` | 批量输出目录（默认保存到源文件同目录，禁止指向 `outputs/` 内部归档目录） |
-| `--dry-run` | 仅输出展开后的输入、目标路径、冲突检查与脱敏后的生效参数，不执行推理 |
+| `--dry-run` | 仅输出展开后的输入、目标路径、冲突检查与脱敏后的生效参数，不执行推理。JSON、CSV 会实际读取以校验字段和列，PDF 只检查 OCR 模型是否存在。每个文档的 `items` 含 `document_options`，以及 `text_count` 或 `missing_ocr_models`，出错时有 `error_code`、`error`，此时 `ok` 为 `false`、退出码为 2。没有对应文件的选项列在 `warnings` |
 | `--backend llamacpp\|openai` | 覆盖翻译后端 |
 | `--source-lang <语言>`（别名 `--asr-lang`） | 指定源语音语言（如 `ja` / `en` / `ru` / `ko` / `auto`），同步影响多音轨选择、ASR 提示词与翻译提示词；留空默认按日语优化 |
 | `--target-lang <语言>` | 覆盖目标翻译语言 |
@@ -185,10 +193,10 @@
 | 方法与路径 | 说明 |
 | --- | --- |
 | `GET /api/config` | 获取版本号、`epoch`、`revision`、配置问题与近期日志 |
-| `GET /api/settings` | 读取当前翻译、词表与代理设置（API Key 仅返回脱敏预览） |
-| `POST /api/settings` | 更新界面可写设置（未知字段返回 `422`，非法值返回 `400`） |
+| `GET /api/settings` | 读取翻译、作品库和代理设置。hymt_work_id 为影视选择，work_id 为 ACG 选择。API Key 仅返回脱敏预览 |
+| `POST /api/settings` | 更新界面可写设置。HYMT_WORK_ID 和 SAKURA_WORK_ID 从同一作品库选择，空字符串取消对应选择。作品译名是中文，`TARGET_LANG` 不是中文时任务不使用作品，设置值保留（未知字段返回 `422`，非法值返回 `400`） |
 | `POST /api/jobs/preflight` | 预检目标路径是否与已有字幕、本批次或队列冲突 |
-| `POST /api/jobs` | 提交视频、字幕或 TXT 任务（支持 `on_exists=overwrite\|skip\|rename`，冲突返回 `409`） |
+| `POST /api/jobs` | 提交视频、字幕或文档任务（支持 `on_exists=overwrite\|skip\|rename`，冲突返回 `409`） |
 | `GET /api/jobs` | 获取任务列表、全局暂停状态、`epoch` 与 `revision` |
 | `GET /api/jobs/{job_id}` | 查询单个任务详情（已删除返回 `410`，不存在返回 `404`） |
 | `GET /api/jobs/{job_id}/subtitles` | 读取已完成任务经 SHA-256 校验的结构化双语字幕（详见下文） |
@@ -220,7 +228,14 @@
 }
 ```
 
-预检和提交使用相同的输出参数。可选的 `output_format` 默认为 `source`，保留 ASS、SSA、VTT 原格式。设为 `srt` 时这三种字幕转为 SRT，视频仍导出 SRT，TXT 始终导出 TXT。`output_subfolder: true` 让每个输入保存到各自源目录下的「译文」子目录，不可同时传非空 `output_dir`。字幕与文本输入仅允许 `zh`、`bilingual`。TXT 归档使用行序作为内部位置，不能当作音视频秒数。
+预检和提交使用相同的输出参数。可选的 `output_format` 默认为 `source`，保留 ASS、SSA、VTT 原格式。设为 `srt` 时这三种字幕转为 SRT，视频仍导出 SRT，TXT、EPUB、JSON、CSV、PDF 始终保持原格式。`output_subfolder: true` 让每个输入保存到各自源目录下的「译文」子目录，不可同时传非空 `output_dir`。字幕与文本输入仅允许 `zh`、`bilingual`。文档归档使用行序或段落序号作为内部位置，不能当作音视频秒数。
+
+提交文档时还可传以下可选字段，只对相应类型的输入生效，并随任务保存：
+
+- `json_fields`、`csv_columns`：逗号分隔的字段名或列名，默认空字符串，识别常见正文名里含日文的值，跳过网址、资源路径、文件名和带下划线的标识符。JSON 可用 `*`，无表头 CSV 可用 `#1,#2`。最长 1024 个字符。
+- `pdf_ocr`：`auto`（默认）、`vertical`、`horizontal`、`off`。
+
+文档内容或字段错误时任务以 `INVALID_DOCUMENT` 失败。扫描页缺少或无法加载 OCR 模型时为 `OCR_MODEL_MISSING`、`OCR_MODEL_INVALID`，OCR 组件无法加载时为 `OCR_UNAVAILABLE`，单页识别出错时为 `OCR_FAILED`。这些失败不写入识别缓存，修复后重试会从该页继续。
 
 提交时省略 `on_exists` 会对磁盘上已有文件自动编号。队列仍检查重复任务和批内路径冲突。显式传 `rename` 可为冲突路径分配新编号。只有显式传 `overwrite` 才允许覆盖已有输出。网页的重新翻译和重新导出始终自动编号。CLI 的 `run`、`jobs retranslate`、`jobs reexport` 同样默认保留已有文件，若脚本需要原地替换，请明确指定 `--on-exists overwrite`。
 
@@ -229,7 +244,7 @@
 `GET /api/jobs/{job_id}/comparison?other_id={另一任务ID}` 返回 `versions`、`other_id` 和 `rows`。首个版本是当前任务，其余是按创建时间倒序排列的同路径、同原文、同时间轴和说话人的译文归档。省略 `other_id` 默认选择最新的另一个版本。没有可比较的版本时返回空字符串和空行列表。指定不可用或不匹配的版本返回 409。
 
 - 版本字段为 `id`、`model`、`profile`、`style`、`created_at`（秒）、`target_lang`、`output_name`。风格来自任务快照，空字符串为默认，未记录或不适用时为 `null`。
-- 每行含原文 `ja`、译文 `a` 与 `b`、`speaker` 和位置。字幕使用 `start`、`end`（秒），TXT 使用从 1 起算的 `line`，不适用字段为 `null`。译文来自归档，未应用导出排版。
+- 每行含原文 `ja`、译文 `a` 与 `b`、`speaker` 和位置。字幕使用 `start`、`end`（秒），文档使用从 1 起算的 `line`（TXT 为行号，其他为段落序号），不适用字段为 `null`。译文来自归档，未应用导出排版。
 
 ### 任务对象关键字段
 
@@ -241,7 +256,7 @@
 | `run_id` | string | 当前执行轮次标识；重试时会变化 |
 | `generation_id` | string | **字幕归档版本的不透明标识**；尚未生成归档时为空字符串 `""` |
 | `status` | string | `queued` / `running` / `cancelling` / `paused` / `done` / `failed` / `cancelled` / `export_failed` |
-| `job_kind` | string | `video`（视频识别与翻译）、`srt`（直接翻译已有字幕或 TXT）、`retranslate`（基于历史归档重译） |
+| `job_kind` | string | `video`（视频识别与翻译）、`srt`（直接翻译已有字幕或文档）、`retranslate`（基于历史归档重译） |
 | `video_path` | string | 任务输入文件绝对路径（当 `job_kind` 为 `srt` 时仍沿用该字段名指向源字幕或文本文件） |
 | `output_path` | string | 实际导出或计划导出的目标文件路径 |
 | `mode` | string | `zh` / `bilingual` / `ja_only` |

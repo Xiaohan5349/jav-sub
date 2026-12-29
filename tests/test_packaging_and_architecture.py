@@ -119,7 +119,7 @@ def test_resolve_dropped_video_paths_expands_folders_and_filters_extensions(tmp_
     sub.mkdir()
     v1 = tmp_path / "sample-a.mp4"
     v2 = sub / "sample-b.mkv"
-    ignored = sub / "readme.pdf"
+    ignored = sub / "readme.docx"
     v1.write_bytes(b"a")
     v2.write_bytes(b"b")
     ignored.write_text("hi", encoding="utf-8")
@@ -128,10 +128,15 @@ def test_resolve_dropped_video_paths_expands_folders_and_filters_extensions(tmp_
     assert resolved == [str(v1.resolve()), str(v2.resolve())]
     docs = tmp_path / "docs"
     docs.mkdir()
-    files = [docs / f"sample.{ext}" for ext in ("ass", "srt", "ssa", "txt", "vtt")]
+    files = [docs / f"sample.{ext}" for ext in ("ass", "epub", "pdf", "srt", "ssa", "txt", "vtt")]
     for path in files:
         path.write_bytes(b"example")
+    # A folder may hold settings in these formats, so they only come in when picked one by one.
+    data = [docs / "config.json", docs / "table.csv"]
+    for path in data:
+        path.write_bytes(b"example")
     assert resolve_dropped_video_paths([str(docs)]) == [str(p) for p in files]
+    assert resolve_dropped_video_paths([str(p) for p in data]) == [str(p) for p in data]
     assert resolve_dropped_video_paths([str(tmp_path)]) == [str(v2.resolve()), str(v1.resolve())]
 
 

@@ -53,7 +53,7 @@
             <h2 class="tile-title" id="pending-files-count">添加文件</h2>
             <span class="tile-header-actions">
               <button class="link-btn" id="btn-clear-pending" type="button" hidden>清空</button>
-              <button class="pill-action" id="btn-add-folder" type="button" title="优先添加文件夹中的视频，没有视频时添加字幕与 TXT">
+              <button class="pill-action" id="btn-add-folder" type="button" title="优先添加文件夹中的视频，没有视频时添加字幕、TXT、EPUB 和 PDF，JSON / CSV 请单独选取">
                 <svg class="icon-xs" viewBox="0 0 24 24" aria-hidden="true">
                   <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
                 </svg>
@@ -71,7 +71,7 @@
               </svg>
             </span>
             <span class="drop-title">点击选择文件，或拖入此处</span>
-            <span class="drop-meta">视频，或日文 srt / ass / ssa / vtt / txt</span>
+            <span class="drop-meta">视频 · 字幕 · TXT · EPUB · JSON · CSV · PDF</span>
           </button>
           <ul class="pending-list" id="pending-files-list"></ul>
         </section>
@@ -116,9 +116,10 @@
             </label>
 
             <div class="config-line" id="work-field" hidden>
-              <label for="anime-work">作品词表</label>
+              <label id="work-label" for="anime-work">作品词表</label>
               <div class="style-picker-row">
                 <select id="anime-work"></select>
+                <select id="hymt-work"></select>
                 <button class="link-btn section-link" id="btn-manage-works" type="button" title="新建、编辑、导入或提取作品词表">管理</button>
               </div>
             </div>
@@ -173,6 +174,25 @@
                 <option value="srt">SRT</option>
               </select>
             </div>
+            <label class="config-line" id="json-fields-row" hidden>
+              <span>JSON 字段</span>
+              <input type="text" id="json-fields" maxlength="1024" placeholder="自动，或 text,message" title="逗号分隔字段名，* 表示所有字符串值">
+            </label>
+            <label class="config-line" id="csv-columns-row" hidden>
+              <span>CSV 列</span>
+              <input type="text" id="csv-columns" maxlength="1024" placeholder="自动，或指定列名" title="逗号分隔表头列名，无表头用 #1,#2">
+            </label>
+            <span id="fields-note" class="hint-text" hidden>留空识别 text、message、原文等常见正文栏里的日文，跳过路径和标识符。多个名称用逗号分隔，无表头 CSV 用 #1、#2。</span>
+            <label class="config-line" id="pdf-ocr-row" hidden>
+              <span>PDF 识别</span>
+              <select id="pdf-ocr">
+                <option value="auto">文字优先，扫描页自动 OCR</option>
+                <option value="vertical">全部按日文竖排 OCR</option>
+                <option value="horizontal">全部按日文横排 OCR</option>
+                <option value="off">仅读取文字层</option>
+              </select>
+            </label>
+            <span id="pdf-note" class="hint-text" hidden>译文按页重排，双语版在原页后附译文。无可识别文字的页面保留原页。</span>
             <label class="config-line">
               <span>保存位置</span>
               <select id="output-dest">
@@ -379,7 +399,7 @@
                   <button class="link-reset-btn" id="btn-jav-candidates" type="button" hidden>从候选追加</button>
                 </div>
                 <textarea id="api-glossary" rows="4" placeholder="例：田中-Tanaka&#10;支持合并：词1/词2-译文"></textarea>
-                <span class="hint-text">优先级高于默认部位译词。</span>
+                <span class="hint-text">影视和 API 共用。原文相同时，影视优先用作品词表，其次是自定义术语，最后是默认译词。</span>
               </div>
             </div>
           </section>
@@ -406,14 +426,14 @@
                 <span class="switch-track"></span>
               </span>
             </label>
-            <p class="hint-text">用空格替代中、日、英文常见标点，保留数字小数点、英文撇号和假名长音。仅原文输出和重新导出也会生效。TXT 文本不去标点。</p>
+            <p class="hint-text">用空格替代中、日、英文常见标点，保留数字小数点、英文撇号和假名长音。仅原文输出和重新导出也会生效。文档不去标点。</p>
             <p class="hint-text" id="ass-style-note" hidden>ASS / SSA 转为 SRT 后不保留样式。</p>
           </section>
 
           <section class="settings-page" data-page="works" hidden>
             <h3>作品词表</h3>
             <p class="hint-text" id="work-note" aria-live="polite"></p>
-            <p class="hint-text">每部作品一份，多集共用。词表在单独的窗口编辑，由那里的「保存词表」保存。</p>
+            <p class="hint-text">影视和 ACG 共用一份作品库，分别记住所选作品。修改词表后，两个模式的新任务都会使用新版本。</p>
             <div><button class="btn btn-secondary" id="btn-settings-works" type="button">管理词表…</button></div>
           </section>
 
@@ -764,11 +784,11 @@
     </div>
   </div>
 
-  <!-- Per-Work Anime Glossary Editor -->
+  <!-- Per-Work Glossary Editor -->
   <div class="modal-backdrop" id="work-modal" hidden>
     <div class="modal-dialog modal-dialog-work" role="dialog" aria-modal="true" aria-labelledby="work-modal-title">
       <div class="modal-header">
-        <span class="modal-title" id="work-modal-title">作品词表（ACG / Sakura）</span>
+        <span class="modal-title" id="work-modal-title">作品词表（影视 / ACG）</span>
         <button class="icon-btn modal-close-btn" id="btn-work-close" type="button" aria-label="关闭">
           <svg class="icon-sm" viewBox="0 0 24 24" aria-hidden="true">
             <line x1="18" y1="6" x2="6" y2="18"></line>
@@ -795,7 +815,7 @@
             <span class="work-state" id="work-state" aria-live="polite"></span>
           </div>
           <textarea id="work-terms" rows="10" spellcheck="false" placeholder="ヒンメル->辛美尔 #人名&#10;シードラット->食籽鼠&#10;可以留空"></textarea>
-          <span class="hint-text">只把每批台词里出现的术语告诉 Sakura，由它结合上下文使用，不会强行替换字幕。一词多义的普通词不要写进来。</span>
+          <span class="hint-text">影视和 ACG 共用词表，分别记住选择。每批只发送命中条目，只有 Sakura 读取说明。一词多义的普通词不要写进来。</span>
         </div>
         <div class="work-actions">
           <button class="btn btn-secondary btn-sm" id="btn-work-extract" type="button" aria-expanded="false" aria-controls="work-extract">从字幕提取</button>

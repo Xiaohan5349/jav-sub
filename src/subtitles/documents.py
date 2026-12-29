@@ -13,6 +13,7 @@ from subtitles.srt import decode_text
 
 _ASS_TAG = re.compile(r"\{[^{}]*\}|\\[Nnh]")
 _VTT_TAG = re.compile(r"<[^>\n]+>|\n")
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff\ufffe\uffff]")
 _VTT_TIME = r"(?:\d{2,}:)?[0-5]\d:[0-5]\d\.\d{3}"
 _ASS_TIME = r"\d+:[0-5]\d:[0-5]\d\.\d{1,3}"
 
@@ -99,8 +100,38 @@ def _chunks(text: str):
         yield text[start:]
 
 
-def load_document(path: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def load_document(
+    path: Path, *, fields="", ocr="auto", models_dir=Path("models"), cancel=None, progress=None, log=None,
+    ocr_cache=None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     ext = path.suffix.lower()
+    if ext in {".json", ".csv", ".epub", ".pdf"}:
+        data = path.read_bytes()
+        if ext == ".epub":
+            from subtitles.epub import read_book
+
+            parts, layout = read_book(data)
+        elif ext == ".pdf":
+            from subtitles.pdf import read_pdf
+
+            parts, layout = read_pdf(data, ocr, models_dir, cancel, progress, log, ocr_cache)
+        else:
+            from subtitles.structured import read_table
+
+            parts, layout = read_table(ext, decode_text(data, path.name), fields)
+        cues, spans = [], []
+        for i, raw in enumerate(parts):
+            start = len(cues)
+            if not any(c.isalpha() for c in raw):
+                spans.append([start, start, raw, ""])  # Numbers and symbols stay as they are.
+                continue
+            for chunk in _chunks(raw.strip()):
+                cues.append(dict(id=len(cues), start=i, end=i + 1, speaker="", text=chunk.strip(),
+                                 continues_from_previous=False, continues_into_next=False))
+            spans.append([start, len(cues), raw[:len(raw) - len(raw.lstrip())], raw[len(raw.rstrip()):]])
+        if not cues:
+            raise AppError("INVALID_DOCUMENT", f"没有找到可翻译的正文：{path.name}")
+        return cues, {**layout, "ext": ext, "spans": spans}
     content = decode_text(path.read_bytes(), path.name)
     if "\x00" in content:
         raise AppError("INVALID_SRT", "请使用纯文本文件。")
@@ -178,7 +209,26 @@ def _styled(raw: str, translated: str, ext: str, strip: bool) -> str:
     return result
 
 
-def render_document(layout: dict[str, Any], translations: list[str], mode: str, strip: bool) -> str:
+def render_document(layout: dict[str, Any], translations: list[str], mode: str, strip: bool) -> str | bytes:
+    if "spans" in layout:
+        # Control characters are invalid in XHTML and have no glyph in a PDF.
+        translations = [_CONTROL.sub("", " ".join(t.splitlines())) for t in translations]
+        if mode != "ja_only" and any(not t.strip() for t in translations):
+            raise AppError("INVALID_DOCUMENT", "存在空译文，已停止导出以免丢失正文。")
+        values = [
+            before + "".join(translations[lo:hi]).strip() + after for lo, hi, before, after in layout["spans"]
+        ]
+        if layout["ext"] == ".epub":
+            from subtitles.epub import write_book
+
+            return write_book(layout, values, mode)
+        if layout["ext"] == ".pdf":
+            from subtitles.pdf import write_pdf
+
+            return write_pdf(layout, values, mode)
+        from subtitles.structured import write_table
+
+        return write_table(layout, values, mode)
     lines, ext = layout["lines"], layout["ext"]
     out = []
     cursor = 0

@@ -480,6 +480,11 @@ body {
   font-size: 12.5px;
 }
 
+.config-line input {
+  min-width: 0;
+  width: 100%;
+}
+
 .config-fixed {
   padding-left: 10px;
   color: var(--text-primary);
@@ -1835,6 +1840,18 @@ textarea:disabled {
 
   .workspace.no-current:has(.log-pane.is-collapsed) {
     grid-template-rows: 45px repeat(2, minmax(var(--list-min), 1fr)) 42px;
+  }
+}
+
+@media (min-height: 701px) and (max-height: 780px) {
+  .sidebar-scroll .tile {
+    padding-block: 9px;
+  }
+
+  .sidebar-scroll,
+  .config-tile,
+  .config-rows {
+    gap: 6px;
   }
 }
 

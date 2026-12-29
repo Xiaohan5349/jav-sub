@@ -1,4 +1,4 @@
-"""Per-work Sakura glossaries: readable text, matching, merging and local storage."""
+"""Per-work glossaries: readable text, matching, merging and local storage."""
 
 from __future__ import annotations
 
@@ -36,6 +36,7 @@ class WorkTerm:
     source: str
     target: str
     note: str = ""
+    ocr: bool = False  # Derived, and only valid for text recognised by OCR.
 
     @property
     def wording(self) -> str:
@@ -78,7 +79,7 @@ def parse_work_terms(raw: str) -> tuple[list[WorkTerm], list[str]]:
     return terms, errors
 
 
-def _source_pattern(source: str) -> re.Pattern[str]:
+def work_source_pattern(source: str) -> re.Pattern[str]:
     # Katakana and Latin words are matched whole: レイ must not hit フレイム.
     before = after = ""
     for chars, char_re in ((_KATAKANA, _KATAKANA_RE), ("A-Za-zＡ-Ｚａ-ｚ", _LATIN_RE)):
@@ -97,10 +98,25 @@ def match_work_terms(terms: Iterable[WorkTerm], text: str) -> list[WorkTerm]:
     for term in sorted(table, key=lambda t: len(t.source), reverse=True):
         if term.source not in masked:
             continue
-        masked, count = _source_pattern(term.source).subn("\n", masked)
+        masked, count = work_source_pattern(term.source).subn("\n", masked)
         if count:
             hits.add(term.source)
     return [term for term in table if term.source in hits]
+
+
+def ocr_variants(terms: Collection[WorkTerm]) -> list[WorkTerm]:
+    """Return each long katakana name with one trailing long-vowel mark, which OCR reads from closing brackets.
+
+    The recognised text is not touched. Short names stay exact: a name like ロビ must not match ロビー.
+    """
+    known = {term.source for term in terms}
+    return [
+        WorkTerm(term.source + "ー", term.target, term.note, ocr=True)
+        for term in terms
+        if re.fullmatch(f"[{_KATAKANA}・=＝]{{4,}}", term.source)
+        and not term.source.endswith("ー")
+        and term.source + "ー" not in known
+    ]
 
 
 def merge_work_terms(current: str, incoming: str, replace: Collection[str] = ()) -> dict[str, Any]:

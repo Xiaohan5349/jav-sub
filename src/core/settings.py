@@ -188,6 +188,7 @@ SETTINGS_SPECS: tuple[SettingSpec, ...] = (
     SettingSpec("LOCAL_STOP_PHRASE_GUARD", "bool", "1", ui_writable=True),
     SettingSpec("LOCAL_SPICY_FALLBACK", "bool", "1", ui_writable=True),
     SettingSpec("LOCAL_TRANSLATION_GGUF_PATH", "text", "", ui_writable=True),
+    SettingSpec("HYMT_WORK_ID", "text", "", ui_writable=True),
     SettingSpec("SAKURA_WORK_ID", "text", "", ui_writable=True),
     SettingSpec("LOCAL_TRANSLATION_BATCH_SIZE", "int", "12", minimum=1, maximum=128),
     SettingSpec("LOCAL_TRANSLATION_BATCH_MAX_SOURCE_CHARS", "int", "1200", minimum=200, maximum=12000),

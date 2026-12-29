@@ -3,7 +3,8 @@
 import { byId, showToast } from './dom.js';
 import { requestJson } from './api.js';
 
-const TEXT_SOURCES = new Set(['srt', 'ass', 'ssa', 'vtt', 'txt']);
+export const DOCUMENTS = new Set(['txt', 'epub', 'csv', 'json', 'pdf']);
+const TEXT_SOURCES = new Set(['srt', 'ass', 'ssa', 'vtt', ...DOCUMENTS]);
 
 /** Lower case and without the dot, or '' when there is none. */
 export function fileExt(path) {
@@ -279,7 +280,7 @@ function isTextSourceJob(job) {
 /** Exporting again keeps the format of the job. */
 export function exportFormat(job) {
   const ext = fileExt(job.output_path) || 'srt';
-  return { ext, noun: ext === 'txt' ? '文本' : '字幕' };
+  return { ext, noun: DOCUMENTS.has(ext) ? '文本' : '字幕' };
 }
 
 function textKindLabel(job) {
@@ -706,7 +707,7 @@ function describeProgress(job) {
   if (job.status === 'failed' || job.status === 'export_failed') return [job.error || '处理失败'];
   if (job.status === 'done') {
     const cues = job.subtitle_cue_count;
-    return [cues !== null && cues !== undefined && `${cues} ${exportFormat(job).ext === 'txt' ? '段文本' : '条字幕'}`, `耗时 ${formatDuration(job.duration_s)}`].filter(Boolean);
+    return [cues !== null && cues !== undefined && `${cues} ${DOCUMENTS.has(exportFormat(job).ext) ? '段文本' : '条字幕'}`, `耗时 ${formatDuration(job.duration_s)}`].filter(Boolean);
   }
   if (job.status === 'cancelling') return ['正在安全停止当前阶段...'];
   // A second window can run a job of its own, which is then listed here with its stage.

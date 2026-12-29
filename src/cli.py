@@ -27,7 +27,7 @@ from core.hub import (
     runtime_spec_for_backend,
     select_runtime_spec,
 )
-from core.media import SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS, find_media_tool
+from core.media import DOCUMENT_EXTENSIONS, SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS, find_media_tool
 from core.mux import (
     VALID_MUX_MODES,
     acquire_mux_slot,
@@ -63,7 +63,8 @@ from core.store import (
     next_translation_path,
     plan_batch_outputs,
 )
-from pipeline.job_options import freeze_job_options, pinned_model_files
+from pipeline.job_options import document_options, freeze_job_options, pinned_model_files
+from subtitles.documents import load_document
 from pipeline.publisher import (
     build_job_subtitles_payload,
     reexport_from_generation,
@@ -191,7 +192,7 @@ def _validate_explicit_output_srt(
         return (None, rc)
     ext = source.suffix.lower()
     allowed = {ext} if ext in SUBTITLE_EXTENSIONS else set()
-    if ext != ".txt":
+    if ext not in DOCUMENT_EXTENSIONS:
         allowed.add(".srt")
     if out_path.suffix.lower() not in allowed:
         rc = _emit_error(
@@ -450,8 +451,12 @@ def _build_parser() -> _JsonFriendlyArgumentParser:
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
     # --- run ---
-    p_run = sub.add_parser("run", help="无头处理一个或多个视频、目录、日文字幕或 TXT 并导出")
-    p_run.add_argument("videos", nargs="+", help="输入视频文件、目录或日文 .srt/.ass/.ssa/.vtt/.txt 文件路径")
+    p_run = sub.add_parser("run", help="无头处理一个或多个视频、目录、日文字幕或文档（TXT、EPUB、JSON、CSV、PDF）并导出")
+    p_run.add_argument("videos", nargs="+", help="输入视频文件、目录或日文 .srt/.ass/.ssa/.vtt/.txt/.epub/.json/.csv/.pdf 文件路径")
+    p_run.add_argument("--json-fields", default="", help="逗号分隔的 JSON 字段名，* 表示所有字符串值，默认识别常见正文字段里的日文")
+    p_run.add_argument("--csv-columns", default="", help="逗号分隔的 CSV 表头列名，或无表头时使用 #1,#2 等列号，默认识别常见正文列里的日文")
+    p_run.add_argument("--pdf-ocr", default="auto", choices=["auto", "vertical", "horizontal", "off"],
+                       help="PDF 识别方式：auto 文字优先、扫描页自动 OCR，vertical 全部竖排 OCR，horizontal 全部横排 OCR，off 仅读取文字层")
     p_run.add_argument("--recursive", "-r", action="store_true", help="输入为目录时递归扫描子目录中的视频")
     p_run.add_argument("--mode", choices=VALID_SUBTITLE_MODES, default="zh", help="字幕输出模式")
     p_run.add_argument("--output", default="", help="单文件模式下的精确目标文件路径（不可与 --output-dir 同用）")
@@ -1268,7 +1273,7 @@ def _handle_jobs(ws: WorkspacePaths, settings: SettingsManager, args: argparse.N
         if args.json_output:
             _emit_json(out_payload)
         else:
-            unit = "段文本" if actual_dest.suffix.lower() == ".txt" else "条字幕"
+            unit = "段文本" if actual_dest.suffix.lower() in DOCUMENT_EXTENSIONS else "条字幕"
             print(f"已重新导出 {cue_count} {unit} -> {actual_dest}")
         return 0
     finally:
@@ -1764,6 +1769,7 @@ def _run_cli_session(
             )
             try:
                 options = freeze_job_options(ws, snap, mode=req.mode)
+                options.update(req.options or {})
             except AppError as exc:
                 return _emit_error(exc.user_message, code=exc.code, json_output=json_output, stream=True)
             try:
@@ -1986,6 +1992,56 @@ def _plan_run_requests(
     return (reqs, pre_skipped, dry_items, has_blocking_conflict, 0)
 
 
+def _check_document_options(ws: WorkspacePaths, items: list[dict[str, Any]], args: argparse.Namespace) -> list[str]:
+    """Add the options each document would be queued with, and read tables to find a wrong field before the real run."""
+    exts = set()
+    for item in items:
+        path = Path(item["input_path"])
+        ext = path.suffix.lower()
+        exts.add(ext)
+        options = document_options(path, args.json_fields, args.csv_columns, args.pdf_ocr)
+        if not options:
+            continue
+        item["document_options"] = options
+        if ext == ".pdf":
+            langs = {"vertical": ("jpn_vert",), "horizontal": ("jpn",), "auto": ("jpn", "jpn_vert"), "off": ()}[args.pdf_ocr]
+            missing = [n for n in langs if not (ws.models_dir / "tessdata" / f"{n}.traineddata").is_file()]
+            item["missing_ocr_models"] = missing
+            if missing and args.pdf_ocr != "auto":
+                item["error_code"] = "OCR_MODEL_MISSING"
+                item["error"] = f"缺少日文 OCR 模型 {missing[0]}.traineddata，请放入 models/tessdata，下载方法见 FORK.md。"
+            continue
+        try:
+            item["text_count"] = len(load_document(path, fields=options["document_fields"])[0])
+        except AppError as exc:
+            item["error_code"], item["error"] = exc.code, exc.user_message
+        except OSError as exc:
+            item["error_code"], item["error"] = "SRT_NOT_FOUND", f"无法读取文件：{exc}"
+    return [
+        f"{flag} 只对 {ext[1:].upper()} 生效，本次输入中没有该类文件。"
+        for flag, value, ext in (
+            ("--json-fields", args.json_fields.strip(), ".json"),
+            ("--csv-columns", args.csv_columns.strip(), ".csv"),
+            ("--pdf-ocr", args.pdf_ocr != "auto", ".pdf"),
+        )
+        if value and ext not in exts
+    ]
+
+
+def _describe_document_options(item: dict[str, Any]) -> str:
+    options = item["document_options"]
+    if "pdf_ocr" in options:
+        text = f"PDF 识别：{options['pdf_ocr']}"
+        if item["missing_ocr_models"] and "error" not in item:
+            text += f"，缺少模型 {'、'.join(item['missing_ocr_models'])}，遇到扫描页会失败"
+    else:
+        kind = "JSON 字段" if item["input_path"].lower().endswith(".json") else "CSV 列"
+        text = f"{kind}：{options['document_fields'] or '自动识别'}"
+        if "text_count" in item:
+            text += f"，共 {item['text_count']} 段"
+    return text + (f"，错误：{item['error']}" if "error" in item else "")
+
+
 def _handle_run(ws: WorkspacePaths, settings: SettingsManager, args: argparse.Namespace) -> int:
     stream = not bool(args.dry_run)
     if args.output and args.output_dir:
@@ -2040,8 +2096,10 @@ def _handle_run(ws: WorkspacePaths, settings: SettingsManager, args: argparse.Na
                 return err_rc
         finally:
             ro_store.close()
+        warnings = _check_document_options(ws, dry_items, args)
+        failed = has_blocking_conflict or any("error" in item for item in dry_items)
         payload = {
-            "ok": not has_blocking_conflict,
+            "ok": not failed,
             "dry_run": True,
             "mode": args.mode,
             "backend": backend,
@@ -2051,6 +2109,7 @@ def _handle_run(ws: WorkspacePaths, settings: SettingsManager, args: argparse.Na
             "on_exists": args.on_exists or "rename",
             "overrides": _mask_overrides_for_output(overrides),
             "items": dry_items,
+            "warnings": warnings,
         }
         if args.json_output:
             _emit_json(payload)
@@ -2062,7 +2121,11 @@ def _handle_run(ws: WorkspacePaths, settings: SettingsManager, args: argparse.Na
             for item in dry_items:
                 tag = "SKIP" if item["skipped"] else ("CONFLICT" if item["conflict_reason"] in ("batch", "active") and args.on_exists in (None, "overwrite") else "PLAN")
                 print(f"  [{tag}] {item['input_path']} -> {item['output_path']}")
-        return 0 if not has_blocking_conflict else 2
+                if "document_options" in item:
+                    print("      " + _describe_document_options(item))
+            for warning in warnings:
+                print(f"  提示：{warning}")
+        return 0 if not failed else 2
 
     def _planner(store: JobStore) -> tuple[list[NewJobRequest], list[dict[str, Any]], int]:
         reqs, pre_skipped, _dry, _conflict, err_rc = _plan_run_requests(
@@ -2075,6 +2138,10 @@ def _handle_run(ws: WorkspacePaths, settings: SettingsManager, args: argparse.Na
             workers=workers,
             stream=True,
         )
+        reqs = [
+            replace(req, options=document_options(req.video_path, args.json_fields, args.csv_columns, args.pdf_ocr))
+            for req in reqs
+        ]
         return (reqs, pre_skipped, err_rc)
 
     return _run_cli_session(

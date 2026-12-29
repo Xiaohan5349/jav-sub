@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from core.errors import AppError
+from core.media import DOCUMENT_EXTENSIONS
 from core.store import JobStore
 from pipeline.publisher import build_job_subtitles_payload
 
@@ -98,7 +99,7 @@ def compare_translations(
         if not selected and (not other_id or candidate["id"] == other_id):
             selected = candidate["id"]
             rows = _rows(
-                current["cues"], other["cues"], text=source.suffix.lower() == ".txt"
+                current["cues"], other["cues"], text=source.suffix.lower() in DOCUMENT_EXTENSIONS
             )
 
     if other_id and not selected:

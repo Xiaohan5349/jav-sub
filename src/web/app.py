@@ -54,6 +54,9 @@ class SubmitJobsBody(BaseModel):
     video_paths: list[str] = Field(..., min_length=1, max_length=500)
     output_format: Literal["source", "srt"] = "source"
     output_subfolder: bool = False
+    json_fields: str = Field(default="", max_length=1024)
+    csv_columns: str = Field(default="", max_length=1024)
+    pdf_ocr: Literal["auto", "vertical", "horizontal", "off"] = "auto"
     mode: str = "zh"
     output_dir: str = ""
     max_workers: int = Field(default=4, ge=1, le=64)
@@ -128,6 +131,7 @@ class SettingsUpdateBody(BaseModel):
     TRANSLATION_BACKEND: str | None = None
     LOCAL_TRANSLATION_GGUF_PATH: str | None = None
     SAKURA_WORK_ID: str | None = None
+    HYMT_WORK_ID: str | None = None
     LOCAL_STOP_PHRASE_GUARD: bool | None = None
     LOCAL_SPICY_FALLBACK: bool | None = None
     API_KEY: str | None = None
@@ -243,6 +247,7 @@ def create_app(
             "MODELS_INVALID_RESPONSE": 502,
             "INVALID_MODE": 400,
             "INVALID_SRT": 400,
+            "INVALID_DOCUMENT": 400,
             "NO_TRANSLATION_IN_ARCHIVE": 400,
             "EMPTY_ARCHIVE": 400,
             "JOB_NOT_DONE": 409,
@@ -311,6 +316,7 @@ def create_app(
             "works": works,
             "works_error": works_error,
             "work_id": snap.raw("SAKURA_WORK_ID"),
+            "hymt_work_id": snap.raw("HYMT_WORK_ID"),
             "translation_backend": snap.translation_backend,
             "local_models": models,
             "sakura_models": [m for m in models if inspect_gguf_geometry(r.paths.root / m).sakura],
@@ -349,11 +355,13 @@ def create_app(
                 if path and path not in local_models(r.paths.root):
                     raise HTTPException(400, "请选择 models/local 目录中的 Sakura 或 Hy-MT3 模型")
                 updates["LOCAL_TRANSLATION_GGUF_PATH"] = path
-        if body.SAKURA_WORK_ID is not None:
-            work_id = body.SAKURA_WORK_ID.strip()
-            if work_id and work_id != prev_snap.raw("SAKURA_WORK_ID"):
-                r.works.get(work_id)
-            updates["SAKURA_WORK_ID"] = work_id
+        for key in ("SAKURA_WORK_ID", "HYMT_WORK_ID"):
+            value = getattr(body, key)
+            if value is not None:
+                work_id = value.strip()
+                if work_id and work_id != prev_snap.raw(key):
+                    r.works.get(work_id)
+                updates[key] = work_id
         if body.TRANSLATION_BACKEND is not None:
             if body.TRANSLATION_BACKEND not in SPEC_BY_KEY["TRANSLATION_BACKEND"].choices:
                 raise HTTPException(400, f"不支持的翻译后端：{body.TRANSLATION_BACKEND}")
@@ -470,8 +478,10 @@ def create_app(
     async def delete_work(work_id: str, revision: int = Query(...)) -> dict[str, Any]:
         r = rt()
         r.works.delete(work_id, revision=revision)
-        if r.settings.current().raw("SAKURA_WORK_ID") == work_id:
-            r.settings.save({"SAKURA_WORK_ID": ""})
+        snap = r.settings.current()
+        clear = {key: "" for key in ("SAKURA_WORK_ID", "HYMT_WORK_ID") if snap.raw(key) == work_id}
+        if clear:
+            r.settings.save(clear)
         return {"ok": True}
 
     @app.post("/api/works/{work_id}/export")
@@ -656,6 +666,7 @@ def create_app(
                 mode=body.mode,
                 output_dir=out_dir,
                 max_workers=body.max_workers,
+                json_fields=body.json_fields, csv_columns=body.csv_columns, pdf_ocr=body.pdf_ocr,
                 on_exists=body.on_exists,
             )
         except ValueError as exc:

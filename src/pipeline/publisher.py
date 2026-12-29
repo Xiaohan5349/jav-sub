@@ -21,6 +21,7 @@ from core.paths import (
     write_bytes_atomic,
     write_json_atomic,
 )
+from core.media import DOCUMENT_EXTENSIONS
 from subtitles.documents import render_document
 from subtitles.srt import build_srt_and_bilingual_records, write_bilingual_sidecar, write_srt_file
 
@@ -234,7 +235,16 @@ def extract_source_cues_from_archive(gen_dir: Path) -> tuple[list[dict[str, Any]
     if not cues:
         raise AppError("EMPTY_ARCHIVE", "历史归档中没有可重新翻译的日文原文。")
     meta = archive.get("metadata") if isinstance(archive.get("metadata"), dict) else {}
+    if "document" in meta:
+        _restore_source(gen_dir, _manifest, meta["document"])
     return (cues, dict(meta))
+
+
+def _restore_source(gen_dir, manifest, layout):
+    if layout["ext"] in {".epub", ".pdf"}:
+        if "source.bin" not in manifest["files"]:
+            raise AppError("CORRUPT_GENERATION", "归档缺少文档原件。")
+        layout["_source"] = (gen_dir / "source.bin").read_bytes()
 
 
 def _split_numbered_stem(base_path: Path) -> tuple[str, int, str]:
@@ -398,7 +408,7 @@ def render_srt_from_generation(
     strip_punctuation: bool = False,
     source_lang: str | None = None,
     output_ext: str = ".srt",
-) -> tuple[str, int, str, str]:
+) -> tuple[str | bytes, int, str, str]:
     """Load a verified archive and render SRT text for `zh` / `bilingual` / `ja_only`.
 
     Returns `(srt_content, exported_cues, effective_target_lang, effective_source_lang)`.
@@ -442,6 +452,7 @@ def render_srt_from_generation(
         layout = meta.get("document")
         if not layout or layout["ext"] != output_ext:
             raise AppError("INVALID_OUTPUT_PATH", "归档格式和导出文件的扩展名不匹配。")
+        _restore_source(gen_dir, _manifest, layout)
         return render_document(layout, translations, mode, strip_punctuation), len(cues), eff_lang, eff_source_lang
     srt_content, records = build_srt_and_bilingual_records(
         cues,
@@ -484,7 +495,7 @@ def reexport_from_generation(
     )
     try:
         actual_dest = write_srt_with_policy(
-            srt_content.encode("utf-8"),
+            srt_content if isinstance(srt_content, bytes) else srt_content.encode("utf-8"),
             target_srt_path,
             on_exists=on_exists,
             run_id="reexport",
@@ -553,6 +564,8 @@ def publish_job_outputs(
     source_lang: str = "",
 ) -> PublishedOutput:
     layout = (metadata or {}).get("document")
+    if target_srt_path.suffix.lower() in DOCUMENT_EXTENSIONS and not layout:
+        raise AppError("INVALID_OUTPUT_PATH", "导出文档需要对应的原始布局。")
     native = layout is not None and target_srt_path.suffix.lower() != ".srt"
     if native:
         if layout["ext"] != target_srt_path.suffix.lower():
@@ -595,13 +608,22 @@ def publish_job_outputs(
     default_srt_name = f"{stem}.ja.srt" if mode == "ja_only" else f"{stem}.srt"
     srt_filename = target_srt_path.name if native or target_srt_path.name.lower().endswith(".srt") else default_srt_name
     bilingual_filename = f"{stem}.bilingual.json"
+    if srt_filename.lower() in {"manifest.json", bilingual_filename.lower()}:
+        srt_filename = "translated.json"
     log_filename = f"{stem}.run.log"
     has_translation = any(bool(str(r.get("translation") or "").strip()) for r in records)
 
     try:
         staged_srt = stage_dir / srt_filename
         staged_bilingual = stage_dir / bilingual_filename
-        write_srt_file(staged_srt, srt_content)
+        if isinstance(srt_content, bytes):
+            write_bytes_atomic(staged_srt, srt_content)
+        else:
+            write_srt_file(staged_srt, srt_content)
+        source = layout.get("_source") if layout else None
+        if source is not None:
+            write_bytes_atomic(stage_dir / "source.bin", source)
+            metadata = {**metadata, "document": {k: v for k, v in layout.items() if k != "_source"}}
         write_bilingual_sidecar(
             staged_bilingual,
             records,
@@ -618,6 +640,7 @@ def publish_job_outputs(
         file_hashes: dict[str, str] = {
             srt_filename: _sha256_file(staged_srt),
             bilingual_filename: _sha256_file(staged_bilingual),
+            **({"source.bin": _sha256_file(stage_dir / "source.bin")} if source is not None else {}),
         }
         if (metadata or {}).get("review_ranges"):
             from asr.review import review_text

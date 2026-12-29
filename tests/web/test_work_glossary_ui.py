@@ -92,7 +92,8 @@ def test_work_routes_never_overwrite_silently(site: Site, monkeypatch: pytest.Mo
     same_name = site.api("POST", "/api/works", body)
     assert (same_name.status_code, same_name.json()["code"]) == (409, "WORK_NAME_EXISTS")
 
-    chosen = site.api("POST", "/api/settings", {"SAKURA_WORK_ID": work["id"]}).json()
+    chosen = site.api("POST", "/api/settings", {"SAKURA_WORK_ID": work["id"], "HYMT_WORK_ID": work["id"]}).json()
+    assert chosen["hymt_work_id"] == work["id"]
     assert (chosen["work_id"], chosen["works"]) == (work["id"], [{"id": work["id"], "name": body["name"], "count": 1}])
 
     empty = site.api("PUT", url, {"name": "芙莉莲", "terms": "", "revision": work["revision"]}).json()
@@ -111,11 +112,12 @@ def test_work_routes_never_overwrite_silently(site: Site, monkeypatch: pytest.Mo
 
     assert site.api("GET", "/api/works/unknown").status_code == 404
     assert site.api("POST", "/api/settings", {"SAKURA_WORK_ID": "unknown"}).status_code == 404
+    assert site.api("POST", "/api/settings", {"HYMT_WORK_ID": "unknown"}).status_code == 404
     assert site.api("GET", "/api/settings").json()["work_id"] == work["id"]
     assert site.api("DELETE", f"{url}?revision={work['revision']}").status_code == 409
     assert site.api("DELETE", f"{url}?revision={empty['revision']}").status_code == 200
     after = site.api("GET", "/api/settings").json()
-    assert (after["works"], after["work_id"]) == ([], "")
+    assert (after["works"], after["work_id"], after["hymt_work_id"]) == ([], "", "")
 
 
 def test_a_damaged_glossary_file_is_reported_without_blocking_settings(site: Site) -> None:
@@ -419,9 +421,40 @@ def page(site: Site, browser: ClientConnection) -> Iterator[Page]:
 
 
 @pytest.mark.e2e
+def test_local_modes_share_works_but_keep_independent_choices(site: Site, page: Page) -> None:
+    page.open_works()
+    page.enter("work-name", "共用词表")
+    page.enter("work-terms", "ヒンメル->辛美尔 #人名")
+    page.save_work()
+    [work] = site.rt.works.list_all()
+    page.wait_for_setting("hymt_work_id", work["id"])
+    page.click("btn-work-close")
+    page.click("preset-anime")
+    assert page.value("anime-work") == ""
+    page.enter("anime-work", work["id"], "change")
+    page.wait_for_setting("work_id", work["id"])
+    page.click("preset-api")
+    assert page.js(f"{_el('work-field')}.hidden")
+    page.click("preset-jav")
+    assert page.value("hymt-work") == work["id"]
+    # Other target languages cannot use Chinese names, but the choice stays.
+    page.enter("api-target-lang", "English", "change")
+    page.wait_for_setting("target_lang", "English")
+    assert page.js(f"{_el('hymt-work')}.disabled") and "只用于中文译文" in page.text("work-warning")
+    assert page.value("hymt-work") == work["id"] == site.rt.settings.current().raw("HYMT_WORK_ID")
+    page.enter("api-target-lang", "简体中文", "change")
+    page.wait_for_setting("target_lang", "简体中文")
+    assert not page.js(f"{_el('hymt-work')}.disabled") and page.js(f"{_el('work-warning')}.hidden")
+    page.enter("hymt-work", "", "change")
+    page.wait_for_setting("hymt_work_id", "")
+    page.click("preset-anime")
+    assert page.value("anime-work") == work["id"]
+
+
+@pytest.mark.e2e
 def test_work_is_created_imported_into_and_protected_while_editing(site: Site, page: Page) -> None:
     works = site.rt.works
-    assert page.js(f"{_el('work-field')}.hidden")
+    assert page.js(f"!{_el('work-field')}.hidden")
     page.click("preset-anime")
     page.open_works()
     page.enter("work-name", "葬送的芙莉莲")
@@ -702,7 +735,7 @@ def test_settings_are_stored_together_or_not_at_all(site: Site, page: Page, size
     edit()
     page.click("btn-settings-cancel")
     page.click("btn-open-subtitle")
-    assert page.pages() == ["[字幕处理]", "翻译引擎", "语音识别", "字幕处理", "网络代理", "模型管理", "存储与缓存"]
+    assert page.pages() == ["[字幕处理]", "翻译引擎", "语音识别", "字幕处理", "作品词表", "网络代理", "模型管理", "存储与缓存"]
     assert not page.js(f"{_el('strip-punctuation')}.checked || {_el('proxy-enabled')}.checked")
     assert page.value("api-glossary") == page.value("proxy-host") == ""
     page.click("btn-settings-cancel")
@@ -874,7 +907,7 @@ def test_the_chosen_files_decide_what_can_be_set(page: Page, monkeypatch: pytest
     choose("a.txt")
     assert formats() == "TXT 纯文本" and page.js(f"{_el('btn-open-subtitle')}.hidden")
     page.click("btn-open-settings")
-    assert page.pages() == ["[翻译引擎]", "翻译引擎", "网络代理", "模型管理", "存储与缓存"]
+    assert page.pages() == ["[翻译引擎]", "翻译引擎", "作品词表", "网络代理", "模型管理", "存储与缓存"]
     page.click("btn-settings-cancel")
     assert "output_format" not in submit()
     choose("a.ass")

@@ -161,6 +161,78 @@ def test_queued_jobs_survive_switching_works_modes_pause_and_restart(desk: Desk)
     }
 
 
+@pytest.mark.parametrize("explicit", [False, True])
+def test_hymt_work_is_frozen_and_retranslation_uses_current_terms(desk: Desk, explicit: bool) -> None:
+    rt = desk.runtime()
+    work, other = _works(rt)
+    settings = {**JAV, "SAKURA_WORK_ID": other["id"], "HYMT_WORK_ID": work["id"],
+                "TRANSLATION_CUSTOM_GLOSSARY": "ヒンメル-旧名\n堀-阿堀", "TRANSLATION_TERM_MALE": "老二"}
+    if explicit:
+        path = write_gguf(desk.ws.models_dir / "local" / "Hy-MT3-Q8.gguf", b"Hy-MT3", b"1")
+        settings["LOCAL_TRANSLATION_GGUF_PATH"] = str(path)
+    rt.settings.save(settings)
+    job = desk.submit(rt, "第1话.srt", "ヒンメルと堀とチンポ。")
+    rt.works.update(work["id"], name="更新", terms="ヒンメル->欣梅尔", revision=work["revision"])
+    desk.reply = lambda p: ("辛美尔" if "辛美尔" in p else "欣梅尔") + "和阿堀的老二。"
+    assert rt.runner.execute_job(job).status == "done"
+    again = rt.retranslate_job(job)["id"]
+    assert rt.runner.execute_job(again).status == "done"
+    first, second = [p for _, p in desk.requests]
+    assert "辛美尔" in first and "欣梅尔" in second
+    for prompt in (first, second):
+        assert "阿堀" in prompt and "老二" in prompt
+        assert not any(s in prompt for s in ("#人名", "旧名", "堀京子"))
+    assert rt.settings.current().glossary == settings["TRANSLATION_CUSTOM_GLOSSARY"]
+
+
+@pytest.mark.parametrize("use_current", [False, True])
+def test_hymt_retry_selects_the_right_work_snapshot(desk: Desk, use_current: bool) -> None:
+    rt = desk.runtime()
+    first, second = _works(rt)
+    rt.settings.save({**JAV, "HYMT_WORK_ID": first["id"]})
+    job = desk.submit(rt, "retry.srt")
+
+    def fail(_prompt: str) -> str:
+        raise AppError("LLM_FAILED", "无法启动")
+
+    desk.reply = fail
+    assert rt.runner.execute_job(job).status == "failed"
+    rt.settings.save({"HYMT_WORK_ID": second["id"]})
+    rt.retry_job(job, use_current_settings=use_current)
+    desk.reply = lambda _: "辛美尔与堀京子。"
+    assert rt.runner.execute_job(job).status == "done"
+    prompt = desk.requests[-1][1]
+    assert ("辛美尔" in prompt, "堀京子" in prompt) == (not use_current, use_current)
+
+
+def test_chinese_names_are_not_forced_on_other_languages(desk: Desk) -> None:
+    rt = desk.runtime()
+    work = rt.works.create("作品", "ヒンメル->辛美尔")
+    rt.settings.save({**JAV, "HYMT_WORK_ID": work["id"], "TARGET_LANG": "English"})
+    desk.reply = lambda _prompt: "Himmel and Hori."
+    job = desk.submit(rt, "第1话.srt")
+    assert not rt.store.get_job_options(job).get("work")
+    assert rt.runner.execute_job(job).status == "done"
+    assert all("辛美尔" not in prompt for _, prompt in desk.requests)
+    # The choice is still there for the next Chinese job.
+    assert rt.settings.current().raw("HYMT_WORK_ID") == work["id"]
+    rt.settings.save({"TARGET_LANG": "繁體中文"})
+    assert rt.store.get_job_options(desk.submit(rt, "第2话.srt"))["work"]["terms"] == work["terms"]
+
+
+def test_a_queued_job_of_an_older_build_ignores_its_work_for_other_languages(desk: Desk) -> None:
+    rt = desk.runtime()
+    work = rt.works.create("作品", "ヒンメル->辛美尔")
+    rt.settings.save({**JAV, "HYMT_WORK_ID": work["id"], "TARGET_LANG": "English"})
+    job = desk.submit(rt, "第1话.srt")
+    options = {**rt.store.get_job_options(job), "work": {"id": work["id"], "name": work["name"], "terms": work["terms"]}}
+    with rt.store._conn as conn:
+        conn.execute("UPDATE jobs SET options_json = ? WHERE job_id = ?", (json.dumps(options), job))
+    desk.reply = lambda _prompt: "Himmel and Hori."
+    assert rt.runner.execute_job(job).status == "done"
+    assert desk.requests and all("辛美尔" not in prompt for _, prompt in desk.requests)
+
+
 def test_retranslation_is_a_new_job_with_the_current_choices(desk: Desk) -> None:
     rt = desk.runtime()
     frieren, horimiya = _works(rt)
@@ -235,6 +307,7 @@ def test_api_jobs_store_no_secret_and_stop_when_the_service_changed(
             "OPENAI_COMPATIBILITY_BASE_URL": "https://a.example/v1",
             "LLM_MODEL_NAME": "model-a",
             "SAKURA_WORK_ID": _works(rt)[0]["id"],
+            "HYMT_WORK_ID": "must-not-read-local-works",
         }
     )
     job = desk.submit(rt, "第1话.srt")

@@ -46,6 +46,11 @@ assert.ok(!source.includes('alert('), 'settings.js must not call blocking alert(
   assert.deepEqual(mod.describeSources(['a.ja.srt']), {
     hasVideo: false, hasText: true, hasSubtitles: true, formats: ['srt'], convertible: false,
   });
+  for (const ext of ['epub', 'json', 'csv', 'pdf']) {
+    assert.deepEqual(mod.describeSources([`a.${ext}`]), {
+      hasVideo: false, hasText: true, hasSubtitles: false, formats: [ext], convertible: false,
+    });
+  }
   for (const ext of ['ass', 'ssa', 'vtt']) {
     assert.deepEqual(mod.describeSources([`a.${ext}`, `b.${ext.toUpperCase()}`]), {
       hasVideo: false, hasText: true, hasSubtitles: true, formats: [ext], convertible: true,

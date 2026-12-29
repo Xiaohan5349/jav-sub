@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import concurrent.futures
 import hashlib
+import itertools
 import logging
 import threading
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit
@@ -16,7 +17,7 @@ from core.gpu import GpuCoordinator
 from core.hub import check_gguf_ready
 from core.paths import WorkspacePaths
 from core.settings import ConfigSnapshot, is_default_japanese_source, normalize_base_url
-from core.works import WorkTerm, match_work_terms, parse_work_terms
+from core.works import WorkTerm, match_work_terms, ocr_variants, parse_work_terms
 from llm.cache import FilmTranslationCache, build_film_cache_key
 from llm.local_server import LlamaServerManager
 from llm.vram import inspect_gguf_geometry
@@ -85,6 +86,10 @@ def _stop_hints(texts: list[str], entries: list[GlossaryEntry]) -> list[Glossary
             continue
         hints.append(GlossaryEntry(key, target))
     return [*entries, *hints]
+
+
+def _terms_for(cue: int, terms: Sequence[Any], ocr_cues: Collection[int]) -> list[Any]:
+    return [t for t in terms if not t.ocr or cue in ocr_cues]
 
 
 def _cache_model_identity(
@@ -196,6 +201,7 @@ class SubtitleTranslator:
         *,
         max_workers_override: int | None = None,
         work_terms: str = "",
+        ocr_cues: Collection[int] = (),
         cancel_event: threading.Event | None = None,
         on_stage: Callable[[str, int, int], None] | None = None,
         on_status: Callable[[str], None] | None = None,
@@ -211,7 +217,7 @@ class SubtitleTranslator:
         term_male_raw = snapshot.term_male
         term_female_raw = snapshot.term_female
         glossary_raw = snapshot.glossary
-        glossary_entries = resolve_glossary_entries(
+        base_entries = resolve_glossary_entries(
             glossary_raw,
             target_lang=target_lang,
             term_male=term_male_raw,
@@ -219,10 +225,22 @@ class SubtitleTranslator:
             source_lang=source_lang,
         )
 
+        glossary_entries = base_entries
         film_terms: list[WorkTerm] = []
+
+        def _add_ocr_terms(explicit: Collection[str] = ()) -> str:
+            """Add the variants occurring in OCR text. A name the user wrote down always wins over a derived one."""
+            terms = parse_work_terms(work_terms)[0]
+            variants = [t for t in ocr_variants(terms) if t.source not in explicit]
+            text = "\n".join(str(cues[i].get("text", "")) for i in sorted(ocr_cues))
+            hits = [t for t in match_work_terms([*terms, *variants], text) if t.ocr]
+            film_terms.extend(hits)
+            return "\n".join(["", "ocr-terms-v1", *(t.line for t in hits), str(sorted(ocr_cues))]) if hits else ""
 
         def _open_cache(mid: str) -> tuple[FilmTranslationCache, dict[int, str], list[int]]:
             nonlocal glossary_entries, film_terms
+            glossary_entries = base_entries
+            film_terms = []
             jav_settings = {
                 "glossary": glossary_raw,
                 "style": style_raw,
@@ -240,7 +258,20 @@ class SubtitleTranslator:
                     "\n".join(ln for cue in cues for ln in sakura_cue_lines(str(cue.get("text", "")))),
                 )
                 mid = "\n".join([mid, *(term.line for term in film_terms)])
+                mid += _add_ocr_terms()
             elif backend == "llamacpp":
+                if work_terms:
+                    film_terms = match_work_terms(
+                        parse_work_terms(work_terms)[0], "\n".join(str(c.get("text", "")) for c in cues)
+                    )
+                    exact = list(film_terms)
+                    ocr_key = _add_ocr_terms({e.source for e in base_entries})
+                    if film_terms:
+                        # Keep literal names (including "=" and "/") out of the global glossary parser.
+                        entries = [GlossaryEntry(t.source, t.target, is_work=True, ocr=t.ocr) for t in film_terms]
+                        sources = {t.source for t in film_terms}
+                        glossary_entries = entries + [e for e in base_entries if e.source not in sources]
+                        mid = "\n".join([mid, "hymt-work-v1", *(f"{t.source}->{t.target}" for t in exact)]) + ocr_key
                 guard, fallback = _local_guards(snapshot)
                 if guard or fallback:
                     mid = f"guards-v1-{int(guard)}{int(fallback)}:{mid}"
@@ -261,7 +292,7 @@ class SubtitleTranslator:
                     str(cues[i].get("text", "")),
                     cached.get(i),
                     target_lang=target_lang,
-                    glossary_entries=glossary_entries,
+                    glossary_entries=_terms_for(i, glossary_entries, ocr_cues),
                 )
             ]
             return (store, cached, pending)
@@ -295,7 +326,7 @@ class SubtitleTranslator:
                             on_stage("translating", total, total)
                         return [translations.get(i, "") for i in range(total)]
                     if film_terms and on_status is not None:
-                        on_status(f"作品词表在本片命中 {len(film_terms)} 条，只随出现该词的字幕发送给模型。")
+                        on_status(f"作品词表命中 {len(film_terms)} 条，只发送当前批次用到的条目。")
                     self._execute_local_native_translation_and_repair(
                         cues=cues,
                         pending_ids=pending_ids,
@@ -306,6 +337,7 @@ class SubtitleTranslator:
                         local_base_url=endpoint.base_url,
                         sakura=actual_model_id.startswith(_SAKURA_PROFILE),
                         work_terms=film_terms,
+                        ocr_cues=ocr_cues,
                         workers=max(1, endpoint.plan.parallel),
                         batch_size=int(snapshot.get("LOCAL_TRANSLATION_BATCH_SIZE", 12)),
                         max_source_chars=int(snapshot.get("LOCAL_TRANSLATION_BATCH_MAX_SOURCE_CHARS", 1200)),
@@ -719,6 +751,7 @@ class SubtitleTranslator:
         local_base_url: str,
         sakura: bool = False,
         work_terms: Sequence[WorkTerm] = (),
+        ocr_cues: Collection[int] = (),
         workers: int,
         batch_size: int,
         max_source_chars: int,
@@ -745,6 +778,9 @@ class SubtitleTranslator:
             max_source_chars=max(200, max_source_chars),
             max_gap_s=LOCAL_SCENE_GAP_S,
         )
+        if any(t.ocr for t in work_terms):
+            # The terms of a request apply to all its lines, so OCR text and original text go separately.
+            batches = [list(ids) for batch in batches for _, ids in itertools.groupby(batch, ocr_cues.__contains__)]
         state_lock = threading.Lock()
         done_cues = total - len(pending_ids)
         if on_stage is not None:
@@ -758,7 +794,7 @@ class SubtitleTranslator:
                 self._translate_sakura_lines(
                     local_base_url,
                     rows,
-                    terms=work_terms,
+                    terms=_terms_for(ids[0], work_terms, ocr_cues),
                     ctx_per_slot=ctx_per_slot,
                     cancel_event=cancel_event,
                     forbid_kana=forbid_kana,
@@ -778,6 +814,7 @@ class SubtitleTranslator:
             if sakura:
                 return _translate_sakura([cue_idx], forbid_kana=forbid_kana)[cue_idx]
             ja = str(cues[cue_idx].get("text", "")).strip()
+            terms = _terms_for(cue_idx, glossary_entries, ocr_cues)
             base_budget = estimate_local_single_budget(ja)
             last_err: Exception | None = None
             prev_truncated = False
@@ -801,7 +838,7 @@ class SubtitleTranslator:
                     cues,
                     cue_idx,
                     target_lang=target_lang,
-                    glossary_entries=_stop_hints([ja], glossary_entries) if guard else glossary_entries,
+                    glossary_entries=_stop_hints([ja], terms) if guard else terms,
                     style="" if fallback and (batch_failed or repair_hint) else style_raw,
                     repair_hint=repair_hint,
                     include_context=include_ctx,
@@ -839,9 +876,9 @@ class SubtitleTranslator:
                 LOCAL_BATCH_DELIMITER in str(cues[i].get("text", "")) for i in batch_ids
             )
             if can_use_delim:
-                batch_terms = glossary_entries
+                batch_terms = _terms_for(batch_ids[0], glossary_entries, ocr_cues)
                 if guard:
-                    batch_terms = _stop_hints([str(cues[i]["text"]) for i in batch_ids], glossary_entries)
+                    batch_terms = _stop_hints([str(cues[i]["text"]) for i in batch_ids], batch_terms)
                 messages = build_local_delimiter_messages(
                     cues,
                     batch_ids,
@@ -903,7 +940,7 @@ class SubtitleTranslator:
                 str(cues[i].get("text", "")),
                 translations.get(i),
                 target_lang=target_lang,
-                glossary_entries=glossary_entries,
+                glossary_entries=_terms_for(i, glossary_entries, ocr_cues),
             )
         ]
         if not suspect_ids:
@@ -967,7 +1004,7 @@ class SubtitleTranslator:
                     ja_src,
                     cur_tr,
                     target_lang=target_lang,
-                    glossary_entries=glossary_entries,
+                    glossary_entries=_terms_for(idx, glossary_entries, ocr_cues),
                 )
             )
             if still_bad and allow_no_kana_grammar:

@@ -26,6 +26,7 @@ from core.events import (
 )
 from core.gpu import GpuCoordinator
 from core.media import (
+    DOCUMENT_EXTENSIONS,
     SUBTITLE_EXTENSIONS,
     compute_media_fingerprint,
     extract_audio_16k_wav,
@@ -48,6 +49,7 @@ from asr.review import review_ranges, review_text
 from subtitles.documents import load_document
 from subtitles.planner import plan_source_cues
 from subtitles.srt import load_srt_file
+from subtitles.zh_style import is_chinese_target
 
 logger = logging.getLogger(__name__)
 
@@ -123,7 +125,7 @@ class PipelineRunner:
         run_id = str(job["run_id"])
         video_path = Path(job["video_path"])
         target_srt_path = Path(job["output_path"])
-        cue_unit = "段文本" if target_srt_path.suffix.lower() == ".txt" else "条字幕"
+        cue_unit = "段文本" if target_srt_path.suffix.lower() in DOCUMENT_EXTENSIONS else "条字幕"
         mode = str(job["mode"])
         job_kind = str(job.get("job_kind") or "video")
         source_gen_str = str(job.get("source_generation_dir") or "").strip()
@@ -284,7 +286,8 @@ class PipelineRunner:
                 # Queued by an older version: follow the current settings, as that version did.
                 options = freeze_job_options(self.paths, snapshot, mode=mode)
             check_api_endpoint(options, snapshot)
-            work = options.get("work")
+            # Jobs queued by older builds may carry a work together with another target language.
+            work = options.get("work") if is_chinese_target(snapshot.target_lang) else None
 
             publish_meta: dict[str, Any] = {
                 "job_kind": job_kind,
@@ -333,7 +336,12 @@ class PipelineRunner:
                     cues = load_srt_file(video_path)
                     publish_meta["source_srt"] = video_path.name
                 else:
-                    cues, publish_meta["document"] = load_document(video_path)
+                    cues, publish_meta["document"] = load_document(
+                        video_path, fields=options.get("document_fields", ""),
+                        ocr=options.get("pdf_ocr", "auto"), models_dir=self.paths.models_dir,
+                        cancel=cancel_event, progress=lambda i, n: _report_stage(StageId.PROBING.value, i, n),
+                        log=_log, ocr_cache=job_tmp_dir / "ocr.json",
+                    )
                 _log(f"已解析日文 {fmt} 文件，共 {len(cues)} 条，跳过语音识别直接翻译")
             else:
                 if not video_path.is_file():
@@ -458,11 +466,15 @@ class PipelineRunner:
             if not skip_translation and cues:
                 if work:
                     _log(f"使用作品词表「{work['name']}」（{work['count']} 条，提交任务时的版本）")
+                # Ranges of paragraphs. Archives of older builds do not say which text came from OCR and stay exact.
+                ocr = (publish_meta.get("document") or {}).get("ocr")
+                ocr_parts = {n for lo, hi in ocr for n in range(lo, hi)} if isinstance(ocr, list) else set()
                 translations = self.translator.translate_cues(
                     cues,
                     snapshot,
                     max_workers_override=int(job["max_workers"]),
                     **({"work_terms": work["terms"]} if work else {}),
+                    **({"ocr_cues": {i for i, c in enumerate(cues) if c["start"] in ocr_parts}} if work and ocr_parts else {}),
                     cancel_event=cancel_event,
                     on_stage=_report_stage,
                     on_status=_log,

@@ -187,7 +187,7 @@ def scan_video_folder(folder: Path, *, max_depth: int = 4, limit: int = 500) -> 
             elif entry.is_file():
                 if entry.suffix.lower() in VIDEO_EXTENSIONS:
                     found.append(entry.resolve())
-                elif entry.suffix.lower() in SUBTITLE_EXTENSIONS and len(documents) < limit:
+                elif entry.suffix.lower() in SUBTITLE_EXTENSIONS - {".json", ".csv"} and len(documents) < limit:
                     documents.append(entry.resolve())
 
     _walk(root, 0)
@@ -254,7 +254,7 @@ def pick_native_directory(title: str = "选择文件夹") -> str:
 
 
 def pick_native_folder() -> list[str]:
-    selected = pick_native_directory("选择文件夹（优先视频，没有视频时导入字幕和 TXT）")
+    selected = pick_native_directory("选择文件夹（优先视频，没有视频时导入字幕、TXT、EPUB 和 PDF）")
     if not selected:
         return []
     return scan_video_folder(Path(selected))

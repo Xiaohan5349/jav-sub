@@ -13,6 +13,11 @@ dependencies = [
     "pywebview",
     "uvicorn",
     "onnxruntime>=1.24",
+    "lxml>=6.2.1",
+    "pypdf>=7.4.2",
+    "reportlab>=5.2.0",
+    "tesserocr>=2.13.0",
+    "pypdfium2>=5.16.1",
 ]
 
 [dependency-groups]
