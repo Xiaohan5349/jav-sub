@@ -193,7 +193,7 @@ API 翻译与本地翻译均按批处理，遇到空译文、原文回显、假�
 
 ## 从源码运行
 
-从源码运行需要 Git、`uv`、满足 `pyproject.toml` 要求的 Python（`> 3.14`），以及 `PATH` 中可用的 `ffmpeg` 与 `ffprobe`：
+从源码运行需要 Git、`uv`、满足 `pyproject.toml` 要求的 Python（`>= 3.14, < 3.16`），以及 `PATH` 中可用的 `ffmpeg` 与 `ffprobe`：
 
 ```powershell
 winget install --id Gyan.FFmpeg --exact

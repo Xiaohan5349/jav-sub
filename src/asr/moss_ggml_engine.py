@@ -58,9 +58,21 @@ _MOSS_EXTRA_SLOT_OVERHEAD_MIB = 80.0
 _MOSS_POOL_SAFETY_MARGIN_TOKENS = 256
 
 _MOSS_STRUCTURAL_TOKEN_RE = re.compile(r"^[\u0120\s0-9\[\]\.\:Ss_-]+$")
+_EMPTY_BRACKET_TOKEN_RE = re.compile(r"\[[\u0120\s]*\]")
 _AUDIO_TOKENS_PER_SECOND = 12.5
 _TIME_MARKER_EVERY_SECONDS = 5
 _TOKENS_PER_MARKER = int(_AUDIO_TOKENS_PER_SECOND * _TIME_MARKER_EVERY_SECONDS)  # 62
+
+
+def is_moss_structural_token_text(txt: str) -> bool:
+    """Return True for valid MOSS structural tokens exempt from recent-repeat penalty."""
+    if not txt:
+        return False
+    if txt.startswith("<|"):
+        return True
+    return bool(
+        _MOSS_STRUCTURAL_TOKEN_RE.match(txt) and not _EMPTY_BRACKET_TOKEN_RE.search(txt)
+    )
 
 _DLL_LOCK = threading.Lock()
 _REGISTERED_DLL_DIRS: dict[str, Any] = {}
@@ -1392,7 +1404,7 @@ class MossGgmlEngine:
             if not raw:
                 continue
             txt = raw.decode("utf-8", errors="replace")
-            if txt.startswith("<|") or _MOSS_STRUCTURAL_TOKEN_RE.match(txt):
+            if is_moss_structural_token_text(txt):
                 mask[tid] = True
         return mask
 

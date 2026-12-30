@@ -28,6 +28,7 @@ from asr.moss_spec import (
     build_moss_prompt,
     compute_moss_max_new_tokens,
     detect_moss_repetition_loop,
+    has_moss_speech_text,
     has_moss_structural_markers,
     normalize_japanese_text,
     parse_moss_transcript,
@@ -441,6 +442,9 @@ class AsrWorkerManager:
 
             msg = value
             event = msg.get("event")
+            if event == "chunk_progress":
+                last_activity = time.monotonic()
+                continue
             if event == "chunk_done":
                 last_activity = time.monotonic()
                 try:
@@ -943,13 +947,48 @@ class AsrWorkerManager:
                         "（全片 5% 且不超过 60s）。该异常分块未写入缓存，请检查音频或重试。",
                     )
 
-                if resp.get("bisected") and not chunk_degraded_global:
+                init_tok = resp.get("initial_generated_tokens")
+                gen_tok = resp.get("generated_tokens")
+                tok_note = f"{init_tok}->{gen_tok}" if init_tok is not None else f"{gen_tok}"
+                diag_tail = (
+                    f"{worker_backend or 'auto'} / {self._loaded_parallel}路 / "
+                    f"ctx={self._loaded_ctx} / tokens={tok_note}"
+                )
+
+                if resp.get("serial_empty_rechecked") and segs and not chunk_degraded_global:
                     logger.warning(
-                        "ASR chunk %s (%.1fs) hit loop/cap and was recovered via automatic sub-chunk bisection (%d segments).",
+                        "ASR chunk %s (%.1fs) returned empty in concurrent batch and was recovered via serial recheck "
+                        "(backend=%s, parallel=%d, n_ctx=%d, initial_tokens=%s, gen_tokens=%s, segments=%d).",
                         ch.index,
                         ch.duration_s,
+                        worker_backend or "auto",
+                        self._loaded_parallel,
+                        self._loaded_ctx,
+                        init_tok,
+                        gen_tok,
                         len(segs),
                     )
+                    if on_status is not None:
+                        on_status(
+                            f"语音识别分块 #{ch.index + 1}（{ch.duration_s:.1f}s）并发空输出已单路复核救回 {len(segs)} 段（{diag_tail}）"
+                        )
+                elif resp.get("bisected") and segs and not chunk_degraded_global:
+                    logger.warning(
+                        "ASR chunk %s (%.1fs) hit loop/cap and was recovered via automatic sub-chunk bisection "
+                        "(backend=%s, parallel=%d, n_ctx=%d, initial_tokens=%s, gen_tokens=%s, segments=%d).",
+                        ch.index,
+                        ch.duration_s,
+                        worker_backend or "auto",
+                        self._loaded_parallel,
+                        self._loaded_ctx,
+                        init_tok,
+                        gen_tok,
+                        len(segs),
+                    )
+                    if on_status is not None:
+                        on_status(
+                            f"语音识别分块 #{ch.index + 1}（{ch.duration_s:.1f}s）已通过自动二分恢复 {len(segs)} 段（{diag_tail}）"
+                        )
 
                 if chunk_empty_ranges:
                     span_desc = "、".join(
@@ -958,7 +997,7 @@ class AsrWorkerManager:
                     )
                     _emit_warning(
                         f"语音识别存在未恢复区间：{span_desc} 经细分与重试后仍未能正常解码，"
-                        "已跳过该区间并继续处理（未写入缓存），其余字幕正常保留，建议检查对应时间段。"
+                        f"已跳过该区间并继续处理（未写入缓存，{diag_tail}），其余字幕正常保留，建议检查对应时间段。"
                     )
                 elif chunk_degraded_global:
                     span_desc = "、".join(
@@ -966,15 +1005,20 @@ class AsrWorkerManager:
                         for r in chunk_degraded_global
                     )
                     _emit_warning(
-                        f"语音识别区间 {span_desc} 存在局部截断或循环，已保留有效片段（未写入缓存），建议复核该段字幕。"
+                        f"语音识别区间 {span_desc} 存在局部截断或循环，已保留有效片段（未写入缓存，{diag_tail}），建议复核该段字幕。"
                     )
 
                 by_index[ch.index] = segs
                 if trunc_flag or loop_flag or chunk_degraded_global or used_enhanced_retry:
                     logger.warning(
-                        "ASR chunk %s (%.1fs) ended with degraded/enhanced flag; skipping cache write (%d segments).",
+                        "ASR chunk %s (%.1fs) ended with degraded/enhanced flag; skipping cache write "
+                        "(backend=%s, parallel=%d, n_ctx=%d, gen_tokens=%s, segments=%d).",
                         ch.index,
                         ch.duration_s,
+                        worker_backend or "auto",
+                        self._loaded_parallel,
+                        self._loaded_ctx,
+                        gen_tok,
                         len(segs),
                     )
                 else:
@@ -1271,6 +1315,7 @@ def reconcile_seam_segments(
 _BISECT_MIN_DURATION_S = 20.0
 _BISECT_MAX_DEPTH = 3
 _BISECT_SAMPLE_RATE = 16000
+_BATCH_EMPTY_RECHECK_MAX_CHUNKS = 6
 _LEAF_RETRY_MIN_REPETITION_PENALTY = 1.25
 _LEAF_RETRY_MIN_RECENT_REPEAT_PENALTY = 1.00
 _DEGRADED_EMPTY_MAX_RATIO = 0.05
@@ -1391,6 +1436,9 @@ def transcribe_audio_with_bisect(
     degraded = bool(out.truncated_at_cap) or loop_hit
 
     if degraded and _depth < max_depth and duration_s > min_split_duration_s and len(audio) >= sample_rate * 4:
+        initial_had_speech = bool(
+            parse_moss_transcript(out.text, duration_s=duration_s)
+        ) or has_moss_speech_text(out.text)
         split_idx = _pick_low_energy_split_index(audio, sr=sample_rate)
         left_audio = audio[:split_idx]
         right_audio = audio[split_idx:]
@@ -1464,11 +1512,29 @@ def transcribe_audio_with_bisect(
                 }
             )
         merged_degraded.sort(key=lambda item: (item["start"], item["end"]))
+        unrecovered_speech_loss = not merged and not merged_degraded and initial_had_speech
+        if unrecovered_speech_loss:
+            merged_degraded.append(
+                {
+                    "start": 0.0,
+                    "end": round(max(0.0, float(duration_s)), 4),
+                    "reason": "loop_detected" if loop_hit else "truncated_at_cap",
+                    "empty": True,
+                }
+            )
         return {
             "raw_text": "\n".join(p for p in (left_res["raw_text"], right_res["raw_text"]) if p),
             "segments": merged,
-            "truncated_at_cap": bool(left_res["truncated_at_cap"] or right_res["truncated_at_cap"]),
-            "loop_detected": bool(left_res["loop_detected"] or right_res["loop_detected"]),
+            "truncated_at_cap": bool(
+                left_res["truncated_at_cap"]
+                or right_res["truncated_at_cap"]
+                or (unrecovered_speech_loss and bool(out.truncated_at_cap) and not loop_hit)
+            ),
+            "loop_detected": bool(
+                left_res["loop_detected"]
+                or right_res["loop_detected"]
+                or (unrecovered_speech_loss and loop_hit)
+            ),
             "generated_tokens": int(left_res["generated_tokens"]) + int(right_res["generated_tokens"]),
             "bisected": True,
             "degraded_ranges": merged_degraded,
@@ -1668,27 +1734,43 @@ def run_worker_stdio_loop() -> int:
                         )
 
                     needs_bisect: list[tuple[dict[str, Any], Any]] = []
+                    empty_candidates: list[tuple[dict[str, Any], Any]] = []
+                    is_concurrent_batch = (
+                        int(getattr(engine, "base_n_seq_max", 1)) > 1
+                        and len(batch_items) > 1
+                    )
 
-                    def _emit_chunk_done(item_id: int, res_dict: dict[str, Any]) -> None:
+                    def _emit_chunk_progress(item_id: int) -> None:
                         sys.stdout.write(
                             json.dumps(
-                                {
-                                    "event": "chunk_done",
-                                    "ok": True,
-                                    "item_id": item_id,
-                                    "raw_text": res_dict["raw_text"],
-                                    "segments": res_dict["segments"],
-                                    "truncated_at_cap": res_dict["truncated_at_cap"],
-                                    "loop_detected": res_dict["loop_detected"],
-                                    "generated_tokens": res_dict["generated_tokens"],
-                                    "bisected": res_dict["bisected"],
-                                    "degraded_ranges": res_dict["degraded_ranges"],
-                                    "used_enhanced_retry": res_dict["used_enhanced_retry"],
-                                },
+                                {"event": "chunk_progress", "item_id": int(item_id)},
                                 ensure_ascii=False,
                             )
                             + "\n"
                         )
+                        sys.stdout.flush()
+
+                    def _emit_chunk_done(item_id: int, res_dict: dict[str, Any]) -> None:
+                        payload: dict[str, Any] = {
+                            "event": "chunk_done",
+                            "ok": True,
+                            "item_id": item_id,
+                            "raw_text": res_dict["raw_text"],
+                            "segments": res_dict["segments"],
+                            "truncated_at_cap": res_dict["truncated_at_cap"],
+                            "loop_detected": res_dict["loop_detected"],
+                            "generated_tokens": res_dict["generated_tokens"],
+                            "bisected": res_dict["bisected"],
+                            "degraded_ranges": res_dict["degraded_ranges"],
+                            "used_enhanced_retry": res_dict["used_enhanced_retry"],
+                        }
+                        if res_dict.get("serial_empty_rechecked"):
+                            payload["serial_empty_rechecked"] = True
+                        if res_dict.get("initial_generated_tokens") is not None:
+                            payload["initial_generated_tokens"] = int(
+                                res_dict["initial_generated_tokens"]
+                            )
+                        sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
                         sys.stdout.flush()
 
                     def _on_first_pass_done(
@@ -1697,6 +1779,8 @@ def run_worker_stdio_loop() -> int:
                         *,
                         _meta: dict[int, dict[str, Any]] = meta_by_id,
                         _bisect: list[tuple[dict[str, Any], Any]] = needs_bisect,
+                        _empty_candidates: list[tuple[dict[str, Any], Any]] = empty_candidates,
+                        _concurrent: bool = is_concurrent_batch,
                     ) -> None:
                         entry_ref = _meta[item_id]
                         dur_s = float(entry_ref.get("duration_s") or 0.0)
@@ -1705,8 +1789,13 @@ def run_worker_stdio_loop() -> int:
                         )
                         if bool(out.truncated_at_cap) or loop_hit:
                             _bisect.append((entry_ref, out))
+                            _emit_chunk_progress(item_id)
                             return
                         segments = _extract_segments_from_decode(out, dur_s, loop_detected=False)
+                        if not segments and _concurrent:
+                            _empty_candidates.append((entry_ref, out))
+                            _emit_chunk_progress(item_id)
+                            return
                         _emit_chunk_done(
                             item_id,
                             {
@@ -1743,7 +1832,56 @@ def run_worker_stdio_loop() -> int:
                             recent_repeat_penalty=rec_pen,
                             initial_out=initial_out,
                         )
+                        res["initial_generated_tokens"] = int(initial_out.generated_tokens)
                         _emit_chunk_done(int(entry_ref["item_id"]), res)
+
+                    if empty_candidates:
+                        empty_candidates.sort(
+                            key=lambda pair: (
+                                0 if not str(pair[1].text or "").strip() else 1,
+                                int(pair[0]["item_id"]),
+                            )
+                        )
+                        recheck_targets = empty_candidates[:_BATCH_EMPTY_RECHECK_MAX_CHUNKS]
+                        passthrough_empty = empty_candidates[_BATCH_EMPTY_RECHECK_MAX_CHUNKS:]
+
+                        for entry_ref, initial_out in recheck_targets:
+                            audio = load_wav_16k_float32(
+                                entry_ref["wav_path"],
+                                start_frame=entry_ref.get("start_frame"),
+                                end_frame=entry_ref.get("end_frame"),
+                            )
+                            dur_s = float(entry_ref.get("duration_s") or (len(audio) / 16000.0))
+                            res = transcribe_audio_with_bisect(
+                                engine,
+                                audio,
+                                duration_s=dur_s,
+                                prompt=prompt_str,
+                                max_new_tokens=int(entry_ref["max_new_tokens"]),
+                                tokens_per_second=tok_per_s,
+                                repetition_penalty=rep_pen,
+                                recent_repeat_window=rec_win,
+                                recent_repeat_min_count=rec_min,
+                                recent_repeat_penalty=rec_pen,
+                            )
+                            res["serial_empty_rechecked"] = True
+                            res["initial_generated_tokens"] = int(initial_out.generated_tokens)
+                            _emit_chunk_done(int(entry_ref["item_id"]), res)
+
+                        for entry_ref, initial_out in passthrough_empty:
+                            _emit_chunk_done(
+                                int(entry_ref["item_id"]),
+                                {
+                                    "raw_text": initial_out.text,
+                                    "segments": [],
+                                    "truncated_at_cap": False,
+                                    "loop_detected": False,
+                                    "generated_tokens": int(initial_out.generated_tokens),
+                                    "bisected": False,
+                                    "degraded_ranges": [],
+                                    "used_enhanced_retry": False,
+                                },
+                            )
 
                     sys.stdout.write(json.dumps({"event": "batch_done", "ok": True}) + "\n")
                     sys.stdout.flush()

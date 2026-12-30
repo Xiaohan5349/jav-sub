@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import re
 import sqlite3
 import time
 from pathlib import Path
@@ -26,6 +27,7 @@ PRUNE_TARGET_RATIO = 0.80
 _TOUCH_UPDATE_THRESHOLD_S = 3600
 _PRUNE_BATCH_SIZE = 2000
 _INCREMENTAL_VACUUM_PAGES = 400
+_POISONED_EMPTY_BRACKET_RE = re.compile(r"\[\s*\]")
 
 
 def compute_asr_signature(
@@ -97,6 +99,8 @@ def _validate_segments(raw: Any) -> list[dict[str, Any]] | None:
             return None
         text = item.get("text")
         if not isinstance(text, str):
+            return None
+        if len(_POISONED_EMPTY_BRACKET_RE.findall(text)) >= 2:
             return None
         speaker = item.get("speaker", "")
         if speaker is not None and not isinstance(speaker, str):

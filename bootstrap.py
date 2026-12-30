@@ -294,7 +294,7 @@ def read_local_version(base: Path = ROOT) -> str:
             return m.group(1).strip()
     except OSError:
         pass
-    return "1.1.20"
+    return "1.1.21"
 
 
 def _user_agent(base: Path = ROOT) -> str:
