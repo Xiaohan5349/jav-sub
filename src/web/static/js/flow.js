@@ -41,11 +41,19 @@ export function unfold() {
 
 // --- The girl. She stands ready, waits, or runs: eight small pictures a second. ---
 
-export function setGirl(girl, pose) {
+function setGirl(girl, pose) {
   if (girl.classList.contains(pose)) return;
   girl.classList.remove('run', 'ready', 'wait');
   girl.classList.add(pose);
   if (pose !== 'run') girl.style.removeProperty('--fr');
+}
+
+export function restGirl() {
+  const girl = byId('start-girl');
+  if (girl.classList.contains('leave')) return;
+  const start = byId('btn-submit');
+  const busy = start.getAttribute('aria-busy') === 'true';
+  setGirl(girl, busy && !isCalm() ? 'run' : start.disabled && !busy ? 'wait' : 'ready');
 }
 
 function bindGirl() {
@@ -63,9 +71,7 @@ function bindGirl() {
   start.addEventListener('pointerenter', () => {
     if (!start.disabled && !isCalm()) setGirl(girl, 'run');
   });
-  start.addEventListener('pointerleave', () => {
-    if (!girl.classList.contains('leave')) setGirl(girl, start.disabled ? 'wait' : 'ready');
-  });
+  start.addEventListener('pointerleave', restGirl);
 }
 
 /** A batch was started: she runs out of the board and comes back. */
@@ -76,7 +82,7 @@ export function sendGirl() {
   girl.classList.add('leave');
   setTimeout(() => {
     girl.classList.remove('leave');
-    setGirl(girl, byId('btn-submit').disabled ? 'wait' : 'ready');
+    restGirl();
   }, 900);
 }
 

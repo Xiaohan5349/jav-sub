@@ -430,20 +430,30 @@ class WebRuntime:
         output_dir: str = "",
         output_format: str = "source",
         output_subfolder: bool = False,
+        preview_lang: str | None = None,
     ) -> dict[str, Any]:
-        """Inspect disk, batch, and active-queue output collisions using the shared output planner."""
-        snap = self.settings.current()
+        """Inspect collisions or preview the default numbered outputs without reserving them."""
         plans = plan_batch_outputs(
             input_paths,
             mode=mode,
             output_dir=output_dir,
-            target_lang=snap.target_lang,
-            on_exists="skip",
+            target_lang=preview_lang or self.settings.current().target_lang,
+            on_exists="rename" if preview_lang is not None else "skip",
             active_output_norms=self.store.active_output_srt_norms(),
             active_input_srt_norms=self.store.active_input_srt_norms(),
             output_format=output_format,
             output_subfolder=output_subfolder,
         )
+        if preview_lang is not None:
+            groups: dict[str, dict[str, Any]] = {}
+            for item in plans:
+                path = item.resolved_srt
+                assert path is not None  # rename never skips a file
+                fmt = path.suffix[1:].upper()
+                group = groups.setdefault(fmt, {"format": fmt, "count": 0, "example": path.name})
+                group["count"] += 1
+            return {"groups": list(groups.values()), "numbered": any(item.conflict for item in plans)}
+
         existing: list[dict[str, str]] = []
         srt_count = 0
         for item in plans:

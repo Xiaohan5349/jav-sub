@@ -36,3 +36,10 @@ def _isolated_workspace_root(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
         ):
             monkeypatch.delenv(key, raising=False)
     return ws_root
+
+
+@pytest.fixture(autouse=True)
+def _quiet_desktop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The page asks for these when a queue ends: no test may beep, or put the computer to sleep or switch it off."""
+    for name in ("remind", "suspend_computer", "shut_down_computer"):
+        monkeypatch.setattr(f"web.app.{name}", lambda: None)

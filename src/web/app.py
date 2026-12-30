@@ -68,6 +68,7 @@ class SubmitJobsBody(BaseModel):
 
 
 class PreflightJobsBody(BaseModel):
+    preview_lang: str | None = None
     video_paths: list[str] = Field(..., min_length=1, max_length=MAX_BATCH_VIDEO_PATHS)
     output_format: Literal["source", "srt"] = "source"
     output_subfolder: bool = False
@@ -671,6 +672,7 @@ def create_app(
             cleaned_paths, out_dir = _resolve_batch_inputs(body.video_paths, body.output_dir)
             return r.preflight_jobs(
                 cleaned_paths,
+                preview_lang=body.preview_lang,
                 output_format=body.output_format,
                 output_subfolder=body.output_subfolder,
                 mode=body.mode,

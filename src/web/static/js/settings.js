@@ -121,6 +121,89 @@ function initOutputControls(onChange) {
   const dirInput = byId('f-output-dir');
   const pdfOcr = byId('pdf-ocr');
   let sources = describeSources([]);
+  let pending = [];
+  let previewKey = '';
+  let timer;
+  let request;
+  let editingDir = false;
+  const examples = byId('output-examples');
+
+  const summary = byId('preview-summary');
+  function showSummary(text) {
+    const line = document.createElement('span');
+    line.textContent = text;
+    summary.replaceChildren(line);
+    summary.title = text;
+  }
+
+  function previewStatus(text) {
+    showSummary(text);
+    examples.textContent = text;
+  }
+
+  function preview(lang) {
+    if (editingDir && destSel.value === 'custom') {
+      previewStatus(pending.length ? '确认目录后预览文件名' : '');
+      return;
+    }
+    const custom = destSel.value === 'custom';
+    const dir = custom ? dirInput.value.trim() : '';
+    const key = JSON.stringify([lang, modeInput.value, formatSel.value, destSel.value, dir]);
+    if (previewKey === key) return;
+    previewKey = key;
+    clearTimeout(timer);
+    request?.abort();
+    examples.textContent = '';
+    if (!pending.length) {
+      byId('preview-detail').hidePopover();
+      return;
+    }
+    if (custom && !dir) {
+      previewStatus('选择保存目录后预览文件名');
+      return;
+    }
+    request = new AbortController();
+    const { signal } = request;
+    previewStatus('正在预览…');
+    timer = setTimeout(async () => {
+      try {
+        const { data } = await requestJson('/api/jobs/preflight', {
+          method: 'POST', signal,
+          body: {
+            video_paths: pending, preview_lang: lang, mode: modeInput.value,
+            output_format: formatSel.value, output_dir: dir, output_subfolder: destSel.value === 'subfolder',
+          },
+        });
+        if (signal.aborted) return;
+        showSummary(data.groups.length === 1
+          ? data.groups[0].format + (pending.length > 1 ? ' × ' + pending.length : '') + ' · ' + data.groups[0].example
+          : data.groups.map((g) => g.format + ' × ' + g.count).join(' · '));
+        examples.replaceChildren();
+        for (const group of data.groups) {
+          const row = document.createElement('div');
+          const label = document.createElement('b');
+          label.textContent = pending.length > 1 ? group.format + ' × ' + group.count : group.format;
+          const name = document.createElement('span');
+          name.textContent = group.example;
+          row.append(label, name);
+          examples.append(row);
+        }
+        if (data.numbered) examples.append('同名文件预选跳过。选择另存时才会自动编号。');
+      } catch {
+        if (signal.aborted) return;
+        const retry = document.createElement('button');
+        retry.type = 'button';
+        retry.className = 'link';
+        retry.textContent = '预览失败，点击重试';
+        retry.onclick = () => {
+          previewKey = '';
+          preview(byId('api-target-lang').value);
+        };
+        showSummary('预览失败');
+        examples.replaceChildren(retry);
+      }
+    }, 180);
+  }
   let translatedMode = 'zh';
 
   function sync() {
@@ -139,8 +222,10 @@ function initOutputControls(onChange) {
       new Option(others.length ? '字幕都导出为 SRT' : 'SRT', 'srt'),
     ]);
     formatSel.value = sources.convertible && prefs.format === 'srt' ? 'srt' : 'source';
-    formatInfo.hidden = sources.convertible;
-    formatInfo.textContent = others.length ? '按文件类型分别导出' : first === 'txt' ? 'TXT 纯文本' : first === 'srt' ? 'SRT 字幕' : first.toUpperCase();
+    formatInfo.hidden = pending.length > 0;
+    summary.hidden = !pending.length;
+    formatInfo.textContent = !pending.length ? '按输入自动匹配'
+      : first === 'txt' ? 'TXT 纯文本' : first === 'srt' ? 'SRT 字幕' : first.toUpperCase();
     const has = (ext) => sources.formats.includes(ext);
     byId('json-fields-row').hidden = !has('json');
     byId('csv-columns-row').hidden = !has('csv');
@@ -171,7 +256,22 @@ function initOutputControls(onChange) {
     sync();
   });
   pdfOcr.addEventListener('change', () => savePrefs({ pdfOcr: pdfOcr.value }));
-  dirInput.addEventListener('change', saveDir);
+  dirInput.addEventListener('input', () => {
+    editingDir = true;
+    clearTimeout(timer);
+    request?.abort();
+    previewKey = '';
+    previewStatus(pending.length ? '确认目录后预览文件名' : '');
+  });
+  dirInput.addEventListener('blur', () => {
+    editingDir = false;
+    preview(byId('api-target-lang').value);
+  });
+  dirInput.addEventListener('change', () => {
+    editingDir = false;
+    saveDir();
+    preview(byId('api-target-lang').value);
+  });
   destSel.addEventListener('change', () => {
     saveDir();
     sync();
@@ -187,7 +287,12 @@ function initOutputControls(onChange) {
       if ([...pdfOcr.options].some((option) => option.value === prefs.pdfOcr)) pdfOcr.value = prefs.pdfOcr;
       setMode(['zh', 'bilingual', 'ja_only'].includes(prefs.mode) ? prefs.mode : 'zh');
     },
+    preview,
     setSources(paths) {
+      if (pending.length !== paths.length || paths.some((path, i) => pending[i] !== path)) {
+        pending = paths.slice();
+        previewKey = '';
+      }
       sources = describeSources(paths);
       if (sources.hasText && modeInput.value === 'ja_only') {
         setMode(translatedMode);
@@ -1190,6 +1295,7 @@ export function initSettingsController() {
     byId('brief-tr').textContent = original
       ? '只要原文，跳过'
       : [PROFILE_LABELS[engine], targetLangSel.value, !api && works.find((w) => w.id === activeWork().value)?.name].filter(Boolean).join('，');
+    output.preview(targetLangSel.value);
     byId('brief-out').textContent = `${output.modeLabel()}，${output.destLabel()}`;
 
     const model = api ? modelInput.value.trim() || '未选择模型' : localGguf.selectedOptions[0]?.textContent;

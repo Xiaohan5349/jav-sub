@@ -224,13 +224,41 @@ em {
 
 :is(.glass, .modal-dialog, .job-more-menu, .ctx-paste-menu, .combobox-list, .toast-item) {
   --tint: rgb(var(--tone) / var(--a));
-  background: linear-gradient(var(--tint), var(--tint)), var(--frost) 0 0 / 100% 100% fixed;
+  --glass-bg: linear-gradient(var(--tint), var(--tint)), var(--frost) 0 0 / 100% 100% fixed;
+  background: var(--glass-bg);
   border: 1px solid var(--rim);
   border-top-color: var(--hi);
 }
 
 .glass {
   border-radius: var(--r-panel);
+}
+
+/* Fade the tint and softened picture together, leaving text, controls and popups intact. */
+[data-clear] .app-shell .glass:not(.pop) {
+  position: relative;
+  isolation: isolate;
+  background: none;
+  text-shadow: 0 0 2px var(--plain), 0 0 4px var(--plain);
+}
+
+[data-clear] .glass:not(.pop) :is(button:not(.is-active, .btn-primary), input, select) {
+  text-shadow: inherit;
+}
+
+[data-clear] .status-pill {
+  text-shadow: none;
+}
+
+[data-clear]:not([data-clear="100"]) .app-shell .glass:not(.pop)::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  background: var(--glass-bg);
+  opacity: var(--glass-opacity);
+  pointer-events: none;
 }
 
 :is(.modal-dialog, .job-more-menu, .ctx-paste-menu, .combobox-list, .toast-item, .pop, .dropover .glass) {
@@ -2088,7 +2116,7 @@ textarea:disabled {
 
 .signs {
   display: flex;
-  gap: 10px;
+  gap: 8px;
   height: 190px;
 }
 
@@ -2099,11 +2127,11 @@ textarea:disabled {
   overflow: hidden;
 }
 
-.m-in { flex: 1.3 1 262px; }
-.m-asr { flex: 0.6 1 146px; }
-.m-tr { flex: 1.6 1 336px; }
-.m-out { flex: 1.15 1 262px; }
-.m-go { flex: 0.4 0 130px; }
+.m-in { flex: 1.3 1 250px; }
+.m-asr { flex: 0.4 0 122px; }
+.m-tr { flex: 1.6 1 302px; }
+.m-out { flex: 1.1 1 246px; }
+.m-go { flex: 0.6 1 180px; max-width: 260px; }
 
 .sign header {
   position: relative;
@@ -2395,6 +2423,66 @@ textarea:disabled {
   min-width: 0;
 }
 
+#output-preview {
+  flex: none;
+  color: var(--fg2);
+  font-size: 12.5px;
+  line-height: 20px;
+}
+
+#preview-summary {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  padding: 0;
+  color: var(--fg);
+  font: inherit;
+}
+
+#preview-summary span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+#preview-summary::after {
+  content: '预览';
+  margin-left: auto;
+  flex: none;
+  text-decoration: underline;
+}
+
+#preview-detail {
+  margin: auto;
+  width: min(440px, 90vw);
+  padding: 16px;
+  border: 1px solid var(--edge);
+  border-radius: var(--r-ctl);
+  background: rgb(var(--tone));
+  color: var(--fg);
+  overflow-wrap: anywhere;
+  line-height: 1.8;
+}
+
+#preview-detail button {
+  float: right;
+}
+
+#output-examples {
+  margin-top: 8px;
+}
+
+#output-examples > div {
+  display: flex;
+  gap: 8px;
+}
+
+#output-examples b {
+  flex: none;
+  color: var(--fg);
+}
+
 .m-out .pf {
   display: grid;
   gap: 1px;
@@ -2495,47 +2583,95 @@ textarea:disabled {
   opacity: 0.6;
 }
 
+/* The button is the platform: the girl stands on its right end and her head reaches over the line of the sign.
+   The number and the girl belong to the button too. */
+.m-go .mb {
+  container-type: inline-size;
+}
+
 .cta {
+  --bar: 48px;
+  position: relative;
   flex: 1;
   display: flex;
   flex-direction: column;
-  align-items: center;
   justify-content: flex-end;
   min-height: 0;
-  font: 700 14.5px/1 var(--font);
+  font: 700 17px/1 var(--font-big);
 }
 
-.cta .girl {
-  --w: 78px;
-  margin-bottom: -3px;
+.cta-n {
+  display: grid;
+  justify-items: start;
+  margin-bottom: 10px;
+}
+
+.cta-n b {
+  font: 700 40px/36px var(--font-num);
+  font-variant-numeric: tabular-nums;
+}
+
+.cta-n b:where(.long) {
+  font-size: 27px;
+}
+
+.cta-n small {
+  color: var(--fg2);
+  font: 400 12.5px/16px var(--font);
 }
 
 .cta-t {
+  flex: none;
   display: grid;
   place-items: center;
-  width: 100%;
-  height: 36px;
+  height: var(--bar);
   border: 1.5px solid var(--fg);
-  border-radius: 8px;
+  border-radius: 10px;
+  background: var(--fill);
+  letter-spacing: 0.06em;
   white-space: nowrap;
 }
 
-.cta:hover:not(:disabled) .cta-t {
+.cta .girl {
+  --w: 108px;
+  position: absolute;
+  right: calc(var(--w) * -0.115);
+  bottom: calc(var(--bar) - 3px);
+}
+
+.app-shell:not(.folded) .cta:hover:not(:disabled) .cta-t {
   background: var(--fill2);
+}
+
+.cta:focus-visible {
+  outline: 0;
+}
+
+.cta:focus-visible .cta-t {
+  outline: 2px solid var(--act);
+  outline-offset: 2px;
 }
 
 .cta:disabled {
   color: var(--fg2);
-  font-weight: 600;
 }
 
 .cta:disabled .cta-t {
   border-color: var(--off);
   border-style: dashed;
+  background: none;
+  font-weight: 600;
 }
 
-.cta:disabled .girl {
-  opacity: 0.75;
+.cta[aria-busy="true"] {
+  color: var(--fg);
+  cursor: progress;
+}
+
+.cta[aria-busy="true"] .cta-t {
+  border-color: var(--fg);
+  border-style: solid;
+  background: var(--fill2);
 }
 
 /* --- The girl: one strip of ten cells (0-7 running, 8 standing, 9 waiting). She stands on the line, so her head
@@ -2567,8 +2703,8 @@ textarea:disabled {
 
 @keyframes leave {
   0% { translate: 0; }
-  48% { translate: 115px; }
-  49% { translate: -115px; }
+  48% { translate: 100cqi; animation-timing-function: step-end; }
+  49% { translate: calc(-100cqi - 24px); }
   100% { translate: 0; }
 }
 
@@ -2687,8 +2823,8 @@ textarea:disabled {
   height: 18px;
 }
 
-.folded .m-asr { flex-basis: 178px; }
-.folded .m-go { flex-basis: 158px; }
+.folded .m-asr { flex: 0.6 1 178px; }
+.folded .m-go { flex: 0.4 0 158px; }
 .folded .m-go header { display: none; }
 
 .folded .m-go .mb {
@@ -2701,23 +2837,42 @@ textarea:disabled {
   flex-direction: row;
   align-items: center;
   justify-content: center;
-  gap: 5px;
-  font-size: 14px;
+  gap: 7px;
+  font-size: 15px;
 }
 
 .folded .cta .girl {
   --w: 36px;
-  margin: 0;
+  position: static;
 }
 
-.folded .cta-t {
-  width: auto;
+.folded .cta .cta-t {
+  order: 1;
   height: auto;
   border: 0;
+  background: none;
 }
 
-.folded .cta:hover:not(:disabled) .cta-t {
-  background: none;
+.folded .cta-n {
+  order: 2;
+  place-items: center;
+  min-width: 22px;
+  height: 22px;
+  margin: 0;
+  padding: 0 6px;
+  border-radius: 11px;
+  background: var(--k);
+  color: var(--ink);
+  text-shadow: none;
+}
+
+.folded .cta-n b {
+  font: 700 13px/1 var(--font-num);
+}
+
+.folded .cta-n small,
+.folded .cta:disabled:not([aria-busy="true"]) .cta-n {
+  display: none;
 }
 
 .folded .cta:hover:not(:disabled) {
@@ -2770,7 +2925,7 @@ textarea:disabled {
   font-size: 13.5px;
 }
 
-:is(.gpu, .env)::before {
+:is(.gpu, .env)::after {
   content: "";
   position: absolute;
   inset: 0 auto 0 0;
@@ -3564,7 +3719,14 @@ textarea:disabled {
 
 .clr input {
   flex: 1;
+  min-width: 0;
   accent-color: var(--act);
+}
+
+.clr output {
+  min-width: 4ch;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
 }
 
 .page-switch {
@@ -3666,6 +3828,19 @@ textarea:disabled {
   }
 }
 
+/* The start board already shows the count. Leave room for both input actions. */
+@media (max-width: 1240px) {
+  .m-in .sub {
+    display: none;
+  }
+}
+
+@media (max-width: 1140px) {
+  .cta .girl {
+    --w: 96px;
+  }
+}
+
 @media (max-width: 1080px) {
   :root {
     --free: 0px;
@@ -3679,7 +3854,7 @@ textarea:disabled {
   .sign h2 small,
   .m-tr .pf:not(#work-field) > :first-child,
   .m-tr #work-field > label,
-  :is(.m-in, .m-tr) .sub,
+  .m-tr .sub,
   .job-actions .job-retry-current {
     display: none;
   }
@@ -3688,17 +3863,23 @@ textarea:disabled {
     display: inline-flex;
   }
 
-  .signs {
-    gap: 8px;
-  }
-
   .sign header {
     gap: 6px;
     padding: 0 8px;
   }
 
   .m-out header {
+    gap: 3px;
+    padding-inline: 6px;
+  }
+
+  :is(.m-tr, .m-out) .way button {
+    padding-inline: 5px;
     gap: 5px;
+  }
+
+  :is(.m-tr, .m-out) .way button + button::after {
+    left: 10.5px;
   }
 
   .mb {
@@ -3718,14 +3899,28 @@ textarea:disabled {
     gap: 8px;
   }
 
-  .m-in { flex-basis: 220px; }
-  .m-asr { flex-basis: 116px; }
-  .m-tr { flex-basis: 250px; }
-  .m-out { flex-basis: 212px; }
-  .m-go { flex-basis: 112px; }
+  .m-in { flex-basis: 196px; }
+  .m-asr { flex-basis: 108px; }
+  .m-tr { flex-basis: 222px; }
+  .m-out { flex-basis: 189px; }
+  .m-go { flex-basis: 153px; }
 
   .cta {
-    font-size: 14px;
+    --bar: 44px;
+    font-size: 16px;
+  }
+
+  .cta .girl {
+    --w: 84px;
+  }
+
+  .cta-n b {
+    font-size: 32px;
+    line-height: 30px;
+  }
+
+  .cta-n b:where(.long) {
+    font-size: 24px;
   }
 
   .aim,
@@ -3754,7 +3949,7 @@ textarea:disabled {
   }
 
   .plat {
-    padding-top: 7px;
+    padding: 7px 12px 0;
   }
 
   .signs {
@@ -3772,10 +3967,6 @@ textarea:disabled {
   .fold {
     height: 22px;
     margin: 3px 0 1px auto;
-  }
-
-  .cta .girl {
-    --w: 72px;
   }
 
   .floor {
@@ -3849,6 +4040,7 @@ textarea:disabled {
 
   .app-shell:not(.folded) .m-go {
     flex-grow: 1;
+    max-width: none;
   }
 
   .col,
@@ -3863,6 +4055,10 @@ textarea:disabled {
 }
 
 @media (max-width: 860px) {
+  .app-shell:not(.folded) .m-out {
+    flex-basis: 300px;
+  }
+
   .folded .signs {
     flex-wrap: wrap;
     height: auto;

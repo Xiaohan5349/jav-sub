@@ -126,7 +126,6 @@
           <header>
             <span class="no" aria-hidden="true"><i>SS</i><b>04</b></span>
             <h2>输出<small aria-hidden="true">Shutsuryoku</small></h2>
-            <span class="sub" id="output-format-info">SRT 字幕</span>
             <span class="sp"></span>
             <span class="side"><button class="link" id="btn-open-subtitle" type="button" aria-haspopup="dialog">字幕处理</button></span>
           </header>
@@ -154,6 +153,15 @@
                 <p class="hint-text" id="mode-note" hidden>这批文件里已有原文，可输出译文或双语。</p>
               </div>
             </div>
+            <div id="output-preview" aria-live="polite">
+              <span id="output-format-info">按输入自动匹配</span>
+              <button id="preview-summary" type="button" popovertarget="preview-detail" hidden></button>
+            </div>
+            <div id="preview-detail" popover>
+              <strong>输出预览</strong>
+              <button class="link" type="button" popovertarget="preview-detail" popovertargetaction="hide">关闭</button>
+              <div id="output-examples"></div>
+            </div>
           </div>
         </section>
         <section class="sign glass k-go m-go" id="section-start" aria-label="开始">
@@ -165,7 +173,11 @@
             <span class="side"></span>
           </header>
           <div class="mb">
-            <button class="cta" id="btn-submit" type="button" disabled><span class="girl wait" id="start-girl" aria-hidden="true"></span><span class="cta-t" id="submit-text">先添加文件</span></button>
+            <button class="cta" id="btn-submit" type="button" disabled>
+              <span class="cta-n"><b id="submit-count">0</b><small>个文件</small></span>
+              <span class="girl wait" id="start-girl" aria-hidden="true"></span>
+              <span class="cta-t" id="submit-text">先添加文件</span>
+            </button>
           </div>
         </section>
       </div>
@@ -258,8 +270,8 @@
       <div class="thumbs" id="picture-list" role="radiogroup" aria-label="选择背景图片"></div>
       <div class="aim-t" id="aim-head"><span>点一下不想被板块挡住的地方，比如脸</span><button class="link" id="btn-aim-off" type="button" hidden>取消</button></div>
       <div class="aim" id="picture-aim" role="button" tabindex="0" aria-label="在画面里点不想被板块挡住的地方，也可以用方向键移动"><i hidden></i></div>
-      <label class="clr"><span>板块透明度</span><input type="range" id="picture-clear" min="0" max="100" value="100"></label>
-      <p class="hint-text">拉到最右，是这张图上还能看清字的最透程度。</p>
+      <label class="clr"><span>板块透明度</span><input type="range" id="picture-clear" min="0" max="100" value="80"><output id="picture-clear-value" for="picture-clear">80%</output></label>
+      <p class="hint-text">80% 保留磨砂效果，100% 完全透明。超过 80% 时图片铺满窗口，避让范围会缩小。</p>
       <p class="hint-text page-switch">不习惯新界面？<button class="link" id="btn-old-page" type="button">换回旧界面</button></p>
     </section>
   </div>

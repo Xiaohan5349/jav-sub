@@ -18,7 +18,8 @@ const MAX_WIDTH = 3840;
 // Where the crossing and the station sign are in the two drawn pictures.
 const OWN_POINT = [0.75, 0.5];
 
-const memory = { pic: 'own', points: {}, clear: 100 };
+const GLASS_LIMIT = 80; // Above this point the entire glass layer fades away.
+const memory = { pic: 'own', points: {}, clear: GLASS_LIMIT, clearVersion: 2 };
 const scene = { image: null, imageUrl: '', frost: '', at: null, tones: null, needs: [], run: 0, folder: '', names: [] };
 let root = null;
 
@@ -180,11 +181,19 @@ function measureTints(ctx) {
 }
 
 function applyTints() {
+  if (!scene.tones) return;
   const name = theme();
-  const strength = (need) => need[name] + (0.95 - need[name]) * (1 - memory.clear / 100);
+  const strength = (need) => 1 - (1 - need[name]) * Math.min(1, memory.clear / GLASS_LIMIT);
   root.style.setProperty('--tone', scene.tones[name].join(' '));
   for (const need of scene.needs) need.node.style.setProperty('--a', strength(need).toFixed(3));
   root.style.setProperty('--ad', Math.max(0.84, ...scene.needs.map(strength)).toFixed(3));
+  if (memory.clear > GLASS_LIMIT) {
+    root.dataset.clear = memory.clear;
+    root.style.setProperty('--glass-opacity', (100 - memory.clear) / (100 - GLASS_LIMIT));
+  } else {
+    delete root.dataset.clear;
+  }
+  byId('picture-clear-value').textContent = `${memory.clear}%`;
 }
 
 /** Where the tasks start with the boards open, and how much higher that is with the boards folded. */
@@ -207,8 +216,11 @@ function place(width, height) {
   const free = parseFloat(getComputedStyle(root).getPropertyValue('--free')) || 0;
   const { floor, rise, folded } = measureFloor();
   const aim = free ? pointOf(pictureKey()) : null;
+  // Without the glass, cover the entire window so no blurred filler shows at the edges.
+  const clear = memory.clear > GLASS_LIMIT;
   const top = Math.min(floor.y, height * 0.6) - (aim ? 60 : 140);
-  const scale = Math.max(width / image.width, (height - top + rise) / image.height);
+  const coverHeight = clear ? Math.max(height, height - top + rise) : height - top + rise;
+  const scale = Math.max(width / image.width, coverHeight / image.height);
   const w = image.width * scale;
   const h = image.height * scale;
   let x = (width - w) / 2;
@@ -218,6 +230,7 @@ function place(width, height) {
     y = clamp(floor.y + floor.height * 0.24 - aim[1] * h, height - h, top);
   }
   if (folded) y = Math.max(y - rise, height - h);
+  if (clear) return { x: Math.min(x, 0), y: Math.min(y, 0), w, h, fadeTop: 0, fadeLeft: 0 };
   return { x, y, w, h, fadeTop: y > 0 ? 70 : 0, fadeLeft: x > 0 ? 180 : 0 };
 }
 
@@ -567,8 +580,10 @@ function bindPopup() {
   const clear = byId('picture-clear');
   clear.value = memory.clear;
   clear.addEventListener('input', () => {
+    const wasClear = memory.clear > GLASS_LIMIT;
     memory.clear = Number(clear.value);
-    applyTints();
+    if (wasClear !== (memory.clear > GLASS_LIMIT)) void paintScene();
+    else applyTints();
   });
   clear.addEventListener('change', saveMemory);
 
@@ -584,7 +599,11 @@ export function initScene() {
     const saved = JSON.parse(recall(MEMORY_KEY)) || {};
     if (typeof saved.pic === 'string' && saved.pic) memory.pic = saved.pic;
     if (saved.points && typeof saved.points === 'object') memory.points = saved.points;
-    if (Number.isFinite(saved.clear)) memory.clear = clamp(saved.clear, 0, 100);
+    if (Number.isFinite(saved.clear)) {
+      const value = clamp(saved.clear, 0, 100);
+      memory.clear = saved.clearVersion === 2 ? value : Math.round(value * GLASS_LIMIT / 100);
+      if (saved.clearVersion !== 2) saveMemory();
+    }
   } catch {
     // Start with the drawn picture
   }

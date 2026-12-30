@@ -266,7 +266,7 @@ export function initBatch(environment) {
     if (button) void ACTIONS[button.dataset.act](button);
   });
   document.addEventListener('keydown', (ev) => {
-    if (working || !listed.length || document.querySelector('.modal-backdrop:not([hidden]), .job-more-menu, .ctx-paste-menu, #picture-pop:not([hidden])')) return;
+    if (working || !listed.length || document.querySelector('.modal-backdrop:not([hidden]), .job-more-menu, .ctx-paste-menu, #picture-pop:not([hidden]), #preview-detail:popover-open')) return;
     if (ev.target.closest?.('input:not([type="checkbox"]), textarea, select, #picture-pop, #clear-confirm, #log-scroll')) return;
     if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'a') {
       ev.preventDefault();

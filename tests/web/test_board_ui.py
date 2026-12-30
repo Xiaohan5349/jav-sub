@@ -231,6 +231,81 @@ def test_one_action_for_several_tasks(site: Site, page: Page) -> None:
 
 
 @pytest.mark.e2e
+def test_output_examples_and_failed_submission(site: Site, page: Page, monkeypatch: pytest.MonkeyPatch) -> None:
+    files = [site.root / name for name in ("song.wav", "episode.ass", "book.txt", "table.csv")]
+    for path in files:
+        path.touch()
+    (site.root / "song.srt").touch()
+    monkeypatch.setattr("web.app.pick_native_videos", lambda: list(map(str, files)))
+    assert page.text("output-format-info") == "按输入自动匹配"
+    page.click("drop-zone")
+    preview = _el("output-examples")
+    page.wait(f"{preview}.textContent.includes('episode.zh.ass')")
+    assert "SRT × 1" in page.text("preview-summary")
+    assert page.js(
+        "(() => { const b = document.querySelector('#preview-summary').getBoundingClientRect();"
+        " const panel = document.querySelector('#section-output').getBoundingClientRect();"
+        " return b.height >= 18 && b.bottom <= panel.bottom && b.right <= panel.right; })()"
+    )
+    _seed(site, "running", "queued", "queued")
+    page.wait("document.querySelector('[data-job-id=j1] .job-pick')")
+    page.click("[data-job-id=j1] .job-pick")
+    page.wait(f"!{_el('batch-bar')}.hidden")
+    page.click("preview-summary")
+    page.wait(f"{_el('preview-detail')}.matches(':popover-open')")
+    assert all(name in page.text("output-examples") for name in ("song.1.srt", "book.zh.txt", "table.zh.csv", "编号"))
+    page.press("Escape", 27)
+    page.wait(f"!{_el('preview-detail')}.matches(':popover-open')")
+    assert page.js(f"!{_el('batch-bar')}.hidden")
+    page.click("btn-submit")
+    page.wait(f"{_el('submit-text')}.textContent === '等待选择'")
+    assert page.js(f"{_el('conflict-opt-skip')}.checked")
+    page.click("btn-conflict-cancel")
+    page.wait(f"!{_el('btn-submit')}.disabled")
+    page.enter("output-format", "srt", "change")
+    page.wait(f"{preview}.textContent.includes('SRT × 2')")
+    assert "ASS" not in page.text("output-examples")
+    page.click("preset-anime")
+    page.click('#mode-segmented [data-mode="bilingual"]')
+    page.wait(f"{preview}.textContent.includes('book.bilingual.txt')")
+    page.enter("output-dest", "subfolder", "change")
+    page.wait(f"{preview}.textContent.includes('book.txt')")
+    assert not (site.root / "译文").exists()
+    page.js("window.fetch = ((real) => (url, options) => url === '/api/jobs' && options?.method === 'POST'"
+            " ? Promise.resolve(new Response('{}', {status: 409})) : real(url, options))(window.fetch)")
+    page.click("btn-submit")
+    page.wait("document.querySelector('.toast-item.error')")
+    page.wait(f"!{_el('btn-submit')}.disabled && {_el('btn-submit')}.getAttribute('aria-busy') === 'false'")
+    assert page.text("submit-count") == "4" and page.text("submit-text") == "开始任务"
+    page.click("btn-clear-pending")
+    assert not page.text("output-examples") and page.text("output-format-info") == "按输入自动匹配"
+
+
+@pytest.mark.e2e
+def test_start_button_fits_a_full_batch(page: Page, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("web.app.pick_native_videos", lambda: [f"D:/clips/{i}.mp4" for i in range(2000)])
+    page.click("drop-zone")
+    page.wait(f"{_el('btn-submit')}.disabled === false")
+    assert "2000" in page.text("btn-submit")
+    for folded in (False, True):
+        if folded:
+            page.click("btn-fold")
+            page.wait("document.querySelector('#steps').getAnimations().length === 0")
+        for width, height in [(924, 580), (1081, 700), (1164, 741), (1440, 900)]:
+            page.resize(width, height)
+            if not folded:
+                assert page.js("(e => e.scrollWidth <= e.clientWidth)(document.querySelector('.m-in header'))")
+                assert page.js(f"{_el('submit-text')}.offsetWidth >= 130 && {_el('submit-text')}.offsetHeight >= 44")
+            assert page.js(
+                "(button => { const box = button.getBoundingClientRect();"
+                " const text = document.createRange(); text.selectNodeContents(document.getElementById('submit-text'));"
+                " const label = text.getBoundingClientRect();"
+                " return box.width >= 110 && label.left >= box.left && label.right <= box.right &&"
+                " label.top >= box.top && label.bottom <= box.bottom; })(document.getElementById('btn-submit'))"
+            ), (width, folded)
+
+
+@pytest.mark.e2e
 def test_the_boards_fold_and_stay_usable(site: Site, page: Page, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("web.app.pick_native_videos", lambda: [str(site.srt("第1话.srt"))])
     folded = "document.querySelector('.app-shell').classList.contains('folded')"
@@ -381,6 +456,36 @@ def test_a_background_picture_and_the_old_page(site: Site, page: Page, monkeypat
     page.wait("location.pathname === '/v1/' && document.querySelector('.sidebar-scroll')")
     page.js("[...document.querySelectorAll('button')].find(b => b.textContent.includes('换到新界面')).click()")
     page.wait("location.pathname === '/' && document.querySelector('.signs')")
+
+
+@pytest.mark.e2e
+def test_board_transparency_leaves_the_picture_sharp_and_the_controls_visible(page: Page) -> None:
+    page.wait("document.documentElement.dataset.ready === '1'")
+    page.click("btn-pictures")
+    assert page.value("picture-clear") == "80"
+    page.js("localStorage.setItem('jav_sub.scene', JSON.stringify({clear:100, pic:'own', points:{}}))")
+    page.load()
+    page.wait("document.documentElement.dataset.ready === '1'")
+    page.click("btn-pictures")
+    assert page.value("picture-clear") == "80"
+    assert page.js("JSON.parse(localStorage.getItem('jav_sub.scene')).clearVersion") == 2
+    page.enter("picture-clear", "90")
+    assert page.js(f"getComputedStyle({_el('section-source')}, '::before').opacity") == "0.5"
+    page.enter("picture-clear", "100")
+    page.enter("picture-clear", "100", "change")
+    assert page.text("picture-clear-value") == "100%"
+    assert page.js(f"getComputedStyle({_el('picture-pop')}).backgroundImage.includes('url(')")
+    page.load()
+    page.wait("document.documentElement.dataset.ready === '1'")
+    assert page.value("picture-clear") == "100"
+    assert page.js(f"getComputedStyle({_el('btn-submit')}).opacity === '1'")
+    assert page.js(
+        "[...document.querySelectorAll('.app-shell .glass:not(.pop)')].every(e => "
+        "getComputedStyle(e).backgroundImage === 'none' && getComputedStyle(e, '::before').content === 'none')"
+    )
+    page.enter("picture-clear", "0")
+    assert page.text("picture-clear-value") == "0%"
+    assert page.js(f"getComputedStyle({_el('section-source')}).getPropertyValue('--a')") == "1.000"
 
 
 @pytest.mark.e2e

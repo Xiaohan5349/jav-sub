@@ -21,7 +21,7 @@ import {
 import { initCompareDialog } from './compare.js';
 import { initBatch, retryJobs, syncBatch } from './batch.js';
 import { initFinish, watchFinish } from './finish.js';
-import { initFlow, sendGirl, setGirl } from './flow.js';
+import { initFlow, restGirl, sendGirl } from './flow.js';
 import { initScene } from './scene.js';
 
 const MAX_PENDING_VIDEO_PATHS = 2000;
@@ -50,11 +50,14 @@ function renderPendingQueue() {
   const listEl = byId('pending-files-list');
   const btnSubmit = byId('btn-submit');
 
-  btnSubmit.disabled = submittingJobs || pendingVideoPaths.length === 0;
   const count = pendingVideoPaths.length;
-  byId('submit-text').textContent = submittingJobs ? '正在提交...' : count > 0 ? `开始任务 (${count})` : '先添加文件';
-  const girl = byId('start-girl');
-  if (!girl.classList.contains('leave')) setGirl(girl, count > 0 ? 'ready' : 'wait');
+  btnSubmit.disabled = submittingJobs || !count;
+  btnSubmit.setAttribute('aria-busy', String(submittingJobs));
+  const submitCount = byId('submit-count');
+  submitCount.textContent = count;
+  submitCount.classList.toggle('long', count >= 1000);
+  byId('submit-text').textContent = submittingJobs ? '正在提交…' : count ? '开始任务' : '先添加文件';
+  restGirl();
 
   settingsCtrl.setSources(pendingVideoPaths);
 
@@ -753,11 +756,17 @@ function initFilePickerAndSubmit(conflictModal) {
         },
       });
       if (preflight && Number(preflight.existing_count || 0) > 0) {
+        btnSubmit.setAttribute('aria-busy', 'false');
+        byId('submit-text').textContent = '等待选择';
+        restGirl();
         const chosen = await conflictModal.ask(preflight);
         if (!chosen) {
           return;
         }
         onExists = chosen;
+        btnSubmit.setAttribute('aria-busy', 'true');
+        byId('submit-text').textContent = '正在提交…';
+        restGirl();
       }
       const { data: created } = await requestJson('/api/jobs', {
         method: 'POST',

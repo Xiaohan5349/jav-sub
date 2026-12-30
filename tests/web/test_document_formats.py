@@ -192,6 +192,13 @@ def test_subfolder_per_source_and_preflight(site: Site) -> None:
         assert dest.read_bytes().decode() == TXT.replace("おはよう。", "译文")
         assert resolve_dropped_video_paths([str(dest.parent.parent)]) == [source]
     assert site.api("POST", "/api/jobs/preflight", body).json()["existing_count"] == 2
+    preview = site.api("POST", "/api/jobs/preflight", {**body, "preview_lang": "简体中文"}).json()
+    assert preview == {"groups": [{"format": "TXT", "count": 2, "example": "chapter.1.txt"}], "numbered": True}
+    ids = site.api("POST", "/api/jobs", {**body, "on_exists": "rename"}).json()["ids"]
+    jobs = _wait_until_finished(site.rt)
+    assert len(ids) == 2
+    for jid in ids:
+        assert Path(jobs[jid]["output_path"]).name == preview["groups"][0]["example"]
 
 
 def test_submit_mixed_documents_from_browser(site: Site, page: ui.Page, monkeypatch: pytest.MonkeyPatch) -> None:

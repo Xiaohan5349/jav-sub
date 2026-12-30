@@ -855,6 +855,8 @@ def test_the_chosen_files_decide_what_can_be_set(page: Page, monkeypatch: pytest
     page.js(
         "(() => { const real = window.fetch; window.sent = []; window.fetch = (url, options) => {"
         " if (!/^\\/api\\/jobs(\\/preflight)?$/.test(url) || options.method !== 'POST') return real(url, options);"
+        " if (JSON.parse(options.body).preview_lang != null)"
+        " return Promise.resolve(new Response(JSON.stringify({groups: [], numbered: false}))); "
         " window.sent.push([url, JSON.parse(options.body)]);"
         " return Promise.resolve(new Response(JSON.stringify({ existing_count: 0, ids: [] }))); }; })()"
     )
