@@ -459,3 +459,30 @@ def test_name_drafts_wait_for_the_queue(desk: Desk) -> None:
         rt.draft_term_names(["ヒンメル"])
     rt.pause_all_jobs()
     assert rt.draft_term_names(["ヒンメル"]) == ["译文。"]
+
+
+def test_prefetch_uses_queued_audio_language(desk: Desk, monkeypatch: pytest.MonkeyPatch) -> None:
+    rt = desk.runtime()
+    audio = desk.root / "track.wav"
+    audio.write_bytes(b"audio")
+    rt.settings.save({"ASR_SOURCE_LANG": "ja"})
+    document = desk.root / "book.txt"
+    document.write_text("test", encoding="utf-8")
+    rt.submit_user_paths([audio, desk.srt("dialog.srt"), document], mode="zh")
+    rt.settings.save({"ASR_SOURCE_LANG": "en"})
+    # The queue worker has exited. Allow only the candidate lookup.
+    monkeypatch.setattr(rt, "_closed", False)
+    media, subtitle, book = rt._prefetch_candidates()
+    assert media.job_kind == "video" and media.snapshot.asr_source_lang == "ja"
+    assert subtitle.job_kind == book.job_kind == "srt"
+
+
+def test_prefetch_blocks_idle_action(desk: Desk, monkeypatch: pytest.MonkeyPatch) -> None:
+    rt = desk.runtime()
+    monkeypatch.setattr(WorkspaceInstanceLock, "active_peer_count", lambda _self: 0)
+    calls = []
+    monkeypatch.setattr(rt.prefetch, "has_active_workers", lambda: True)
+    assert not rt.when_idle(lambda: calls.append("early"))
+    monkeypatch.setattr(rt.prefetch, "has_active_workers", lambda: False)
+    assert rt.when_idle(lambda: calls.append("done"))
+    assert calls == ["done"]

@@ -65,7 +65,7 @@
 # --on-exists: overwrite | skip | rename（已有文件默认自动编号另存）
 .\jav-sub-cli.cmd run sample-a.mp4 --mode bilingual --on-exists skip --json
 
-# 递归扫描目录中全部音视频，预演执行计划后再正式运行
+# 递归扫描目录中全部音视频，预演执行计划后再正式运行（支持 --set AUDIO_PREFETCH_CONCURRENCY=2 叠加云盘/NAS 多路音频预取）
 .\jav-sub-cli.cmd run D:\media\batch --recursive --output-dir D:\subs --dry-run --json
 .\jav-sub-cli.cmd run D:\media\batch --recursive --output-dir D:\subs --on-exists skip --json
 
@@ -167,8 +167,10 @@
 # 查看运行库、ASR 与本地翻译模型就绪状态
 .\jav-sub-cli.cmd models status --json
 
-# 显式预下载并校验运行库与模型（支持 --backend、--ja-only 与 --set 临时指定自定义模型或 CN_MIRROR_ENABLED=1）
+# 显式预下载并校验运行库与模型（支持 --backend、--ja-only、--runtime-only 与 --set 临时指定自定义模型、GPU_BACKEND 或 CN_MIRROR_ENABLED=1）
 .\jav-sub-cli.cmd models prepare --json
+# 仅准备并自检本地推理运行库（不下载或加载语音识别与翻译模型，便于排查显卡驱动与 CUDA/Vulkan）
+.\jav-sub-cli.cmd models prepare --runtime-only --json
 
 # 拉取当前配置的 OpenAI 兼容 API 端点可用模型列表（支持 --base-url 与 --set 单次覆盖）
 .\jav-sub-cli.cmd models list-api --json

@@ -195,6 +195,7 @@ SETTINGS_SPECS: tuple[SettingSpec, ...] = (
     # Audio & system
     SettingSpec("AUDIO_DYNAUDNORM", "bool", "1"),
     SettingSpec("AUDIO_LOUDNORM", "bool", "0"),
+    SettingSpec("AUDIO_PREFETCH_CONCURRENCY", "auto_or_int", "auto", minimum=0, maximum=3),
     SettingSpec("FFPROBE_TIMEOUT_S", "float", "60.0", minimum=5.0, maximum=600.0),
     SettingSpec("RUN_LOG_ENABLED", "bool", "1"),
     SettingSpec("JAV_SUB_PORT", "int", "2233", minimum=1024, maximum=65535),
@@ -449,6 +450,13 @@ class ConfigSnapshot:
     def strip_punctuation(self) -> bool:
         return bool(self.get("SUBTITLE_STRIP_PUNCTUATION", False))
 
+    @property
+    def audio_prefetch_concurrency(self) -> str | int:
+        val = self.get("AUDIO_PREFETCH_CONCURRENCY", "auto")
+        if val == "auto":
+            return "auto"
+        return max(0, min(3, int(val)))
+
     def with_overrides(self, **overrides: Any) -> ConfigSnapshot:
         merged_raw = dict(self._raw)
         for key, value in overrides.items():
@@ -504,14 +512,28 @@ def evaluate_settings(raw_values: dict[str, str]) -> tuple[dict[str, Any], tuple
             if not cleaned or cleaned == "auto":
                 val = "auto"
             else:
-                parsed_int, issue_msg = _parse_int(
-                    raw,
-                    0,
-                    minimum=spec.minimum,
-                    maximum=spec.maximum,
-                    clamp=spec.clamp,
-                )
-                val = "auto" if issue_msg and parsed_int == 0 else parsed_int
+                try:
+                    parsed_num = int(cleaned)
+                except ValueError:
+                    val = "auto"
+                    issue_msg = f"配置值 {raw!r} 无法解析，已回退默认值 'auto'"
+                else:
+                    if spec.minimum is not None and parsed_num < int(spec.minimum):
+                        if spec.clamp:
+                            val = int(spec.minimum)
+                            issue_msg = f"低于最小值 {int(spec.minimum)}，已按边界处理"
+                        else:
+                            val = "auto"
+                            issue_msg = f"低于最小值 {int(spec.minimum)}，已回退默认值 'auto'"
+                    elif spec.maximum is not None and parsed_num > int(spec.maximum):
+                        if spec.clamp:
+                            val = int(spec.maximum)
+                            issue_msg = f"高于最大值 {int(spec.maximum)}，已按边界处理"
+                        else:
+                            val = "auto"
+                            issue_msg = f"高于最大值 {int(spec.maximum)}，已回退默认值 'auto'"
+                    else:
+                        val = parsed_num
         elif spec.kind == "float":
             val, issue_msg = _parse_float(
                 raw,

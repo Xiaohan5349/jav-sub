@@ -868,6 +868,16 @@ class JobStore:
             )
             return self._fetch_job_dict(job_id)
 
+    def list_queued_jobs(self, *, limit: int = 16) -> list[dict[str, Any]]:
+        """Read-only snapshot of upcoming queued jobs ordered by `queue_order`."""
+        lim = max(1, int(limit))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM jobs WHERE status = 'queued' ORDER BY queue_order ASC, rowid ASC LIMIT ?",
+                (lim,),
+            ).fetchall()
+        return [self._row_to_dict(r) for r in rows]
+
     def pause_all(self) -> tuple[list[str], int, int]:
         """Transition all queued jobs to `paused` and return currently running job IDs for cooperative stop."""
         with self._tx():

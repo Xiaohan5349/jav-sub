@@ -33,11 +33,13 @@ from core.hub import (
     build_sync_http_client,
     check_gguf_ready,
     check_llama_runtime_ready,
+    describe_runtime_missing_reason,
     ensure_llama_runtime,
     format_network_error,
     resolve_gguf_files,
     runtime_spec_for_backend,
     select_runtime_spec,
+    verify_llama_runtime_devices,
 )
 from core.media import AUDIO_EXTENSIONS, DOCUMENT_EXTENSIONS, MEDIA_EXTENSIONS, SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS, find_media_tool
 from core.mux import (
@@ -60,6 +62,7 @@ from core.model_updater import (
 from core.paths import WorkspaceInstanceLock, WorkspacePaths, default_paths, read_app_version
 from core.settings import (
     SPEC_BY_KEY,
+    VALID_GPU_BACKENDS,
     VALID_PROXY_PROTOCOLS,
     VALID_SUBTITLE_MODES,
     VALID_TRANSLATION_BACKENDS,
@@ -91,6 +94,7 @@ from core.store import (
 from pipeline.job_options import document_options, freeze_job_options, pinned_model_files
 from subtitles.documents import load_document
 from llm.transport import fetch_available_models
+from pipeline.prefetch import AudioScheduler, PrefetchCandidate
 from pipeline.publisher import (
     build_job_subtitles_payload,
     reexport_from_generation,
@@ -186,7 +190,16 @@ def _parse_set_pairs(pairs: list[str]) -> dict[str, str]:
         key = k.strip()
         if key not in SPEC_BY_KEY:
             raise _CliUsageError("UNKNOWN_SETTING", f"未知配置项：{key!r}")
-        updates[key] = v.strip()
+        val = v.strip()
+        if key == "GPU_BACKEND":
+            raw_val = val
+            val = val.lower()
+            if val not in VALID_GPU_BACKENDS:
+                raise _CliUsageError(
+                    "INVALID_ARGS",
+                    f"无效的 GPU_BACKEND {raw_val!r}，允许取值：{', '.join(VALID_GPU_BACKENDS)}",
+                )
+        updates[key] = val
     return updates
 
 
@@ -627,6 +640,11 @@ def _build_parser() -> _JsonFriendlyArgumentParser:
     p_mp.add_argument("--backend", choices=VALID_TRANSLATION_BACKENDS, default="", help="目标翻译后端（默认读取配置）")
     p_mp.add_argument("--ja-only", action="store_true", help="仅准备运行库与语音识别模型，不下载本地翻译模型")
     p_mp.add_argument(
+        "--runtime-only",
+        action="store_true",
+        help="仅准备并自检本地推理运行库（不下载或加载语音识别与翻译模型）",
+    )
+    p_mp.add_argument(
         "--set",
         action="append",
         default=[],
@@ -859,7 +877,13 @@ def _handle_doctor(ws: WorkspacePaths, settings: SettingsManager, args: argparse
         m = report["models"]
         rt_name = runtime_spec_for_backend(active_backend).display_name
         rt_label = f"{rt_name} 推理运行库".ljust(12)
-        print(f"  {rt_label}: {'已就绪' if m['llama_cpp_runtime_ready'] else '首次使用时自动下载'}")
+        if m["llama_cpp_runtime_ready"]:
+            rt_status = "已就绪"
+        elif bool(settings.current().get("LLAMACPP_AUTO_DOWNLOAD", True)):
+            rt_status = "首次使用时自动下载"
+        else:
+            rt_status = "未就绪（已关闭自动下载）"
+        print(f"  {rt_label}: {rt_status}")
         print(f"  MOSS 识别模型    : {'已就绪' if m['asr_gguf_ready'] else '首次转录时自动下载'}")
         print(f"  本地翻译模型     : {'已就绪' if m['local_llm_gguf_ready'] else '首次本地翻译时自动下载'}")
         if report["config"]["file_error"]:
@@ -1961,8 +1985,8 @@ def _handle_models(ws: WorkspacePaths, settings: SettingsManager, args: argparse
             rt = status["runtime"]
             asr = status["asr"]
             llm = status["local_llm"]
-            rt_missing = rt["missing_reason"] or "需下载"
-            rt_status = "已就绪" if rt["ready"] else f"未就绪 ({rt_missing})"
+            rt_missing = describe_runtime_missing_reason(rt["missing_reason"])
+            rt_status = "已就绪" if rt["ready"] else f"未就绪（{rt_missing}）"
             print(f"GPU 后端        : {status['gpu']['backend']}")
             print(f"推理运行库 ({rt['display_name']}) : {rt_status}")
             print(f"ASR 模型        : {'已就绪' if asr['ready'] else '未下载'} ({asr['repo']} / {asr['model_file']})")
@@ -2182,14 +2206,23 @@ def _handle_models(ws: WorkspacePaths, settings: SettingsManager, args: argparse
             instance_lock.release(sweep_tmp=False)
 
     # action == "prepare"
+    if args.runtime_only and args.ja_only:
+        raise _CliUsageError("INVALID_ARGS", "--runtime-only 与 --ja-only 不能同时使用。")
+    if args.runtime_only and args.backend:
+        raise _CliUsageError(
+            "INVALID_ARGS",
+            "--runtime-only 仅准备并自检本地推理运行库，不能与 --backend（翻译后端）同时使用；如需指定 GPU 后端，请使用 --set GPU_BACKEND=cuda|vulkan。",
+        )
     overrides = _parse_set_pairs(args.set_pairs) if args.set_pairs else {}
     eff_backend = args.backend or overrides.get("TRANSLATION_BACKEND") or snap.translation_backend
-    if eff_backend not in VALID_TRANSLATION_BACKENDS:
+    if not args.runtime_only and eff_backend not in VALID_TRANSLATION_BACKENDS:
         raise _CliUsageError(
             "INVALID_ARGS",
             f"无效的翻译后端 {eff_backend!r}，允许取值：{', '.join(VALID_TRANSLATION_BACKENDS)}",
         )
-    eff_snap = snap.with_overrides(**{**overrides, "TRANSLATION_BACKEND": eff_backend})
+    eff_snap = snap.with_overrides(
+        **({**overrides, "TRANSLATION_BACKEND": eff_backend} if not args.runtime_only else overrides)
+    )
 
     def _emit_status(msg: str) -> None:
         if not msg:
@@ -2208,6 +2241,63 @@ def _handle_models(ws: WorkspacePaths, settings: SettingsManager, args: argparse
     prev_sigint = signal.getsignal(signal.SIGINT)
     try:
         signal.signal(signal.SIGINT, lambda *_a: cancel_ev.set())
+
+        def _check_cancel() -> None:
+            if cancel_ev.is_set():
+                raise JobCancelledError("任务已取消")
+
+        if args.runtime_only:
+            selected_rt = select_runtime_spec(eff_snap, ws)
+            rt_spec, _ = selected_rt
+            probed_devices: list[dict[str, Any]] = []
+            runtime_dir = ensure_llama_runtime(
+                ws,
+                eff_snap,
+                require_ggml_dlls=True,
+                cancel_event=cancel_ev,
+                on_status=_emit_status,
+                probe_devices_out=probed_devices,
+                selected_runtime=selected_rt,
+            )
+            _check_cancel()
+            if not probed_devices:
+                _emit_status(f"正在自检本地 {rt_spec.display_name} 推理运行库...")
+                probed_devices = verify_llama_runtime_devices(
+                    runtime_dir,
+                    eff_snap,
+                    backend=rt_spec.backend,
+                )
+                _check_cancel()
+            devices_payload = [
+                {
+                    "name": str(d.get("name") or ""),
+                    "description": str(d.get("description") or ""),
+                    "backend": str(d.get("backend") or rt_spec.backend),
+                    "total_mb": int(d.get("total_mb") or 0),
+                    "free_mb": int(d.get("free_mb") or 0),
+                }
+                for d in probed_devices
+            ]
+            summary = {
+                "kind": "summary",
+                "ok": True,
+                "runtime_only": True,
+                "gpu_backend": rt_spec.backend,
+                "display_name": rt_spec.display_name,
+                "runtime_dir": str(runtime_dir),
+                "devices": devices_payload,
+                "asr": {"prepared": False},
+                "local_llm": {"prepared": False, "paths": []},
+            }
+            if args.json_output:
+                _emit_json(summary, stream=True)
+            else:
+                print(f"本地 {rt_spec.display_name} 推理运行库自检通过（{runtime_dir}）：")
+                for dev in devices_payload:
+                    label = dev["description"] or dev["name"]
+                    print(f"  - {dev['name']}: {label} ({dev['total_mb']} MiB, 空闲 {dev['free_mb']} MiB)")
+            return 0
+
         runtime_dir = ensure_llama_runtime(
             ws,
             eff_snap,
@@ -2215,12 +2305,14 @@ def _handle_models(ws: WorkspacePaths, settings: SettingsManager, args: argparse
             cancel_event=cancel_ev,
             on_status=_emit_status,
         )
+        _check_cancel()
         asr_pair = ensure_asr_model_pair(
             ws,
             eff_snap,
             cancel_event=cancel_ev,
             on_status=_emit_status,
         )
+        _check_cancel()
         llm_paths: list[Path] = []
         if eff_backend == "llamacpp" and not args.ja_only:
             llm_paths = resolve_gguf_files(
@@ -2233,6 +2325,7 @@ def _handle_models(ws: WorkspacePaths, settings: SettingsManager, args: argparse
                 cancel_event=cancel_ev,
                 on_status=_emit_status,
             )
+            _check_cancel()
         summary = {
             "kind": "summary",
             "ok": True,
@@ -2251,12 +2344,18 @@ def _handle_models(ws: WorkspacePaths, settings: SettingsManager, args: argparse
         }
         if args.json_output:
             _emit_json(summary, stream=True)
+        elif llm_paths:
+            print("运行库、语音识别与本地翻译模型已全部准备就绪。")
         else:
-            print("模型与运行库已全部准备就绪。")
+            print("运行库与语音识别模型已准备就绪。")
         return 0
     except JobCancelledError:
-        return _emit_error("下载已取消", code="CANCELLED", json_output=args.json_output, stream=True, exit_code=130)
+        cancel_msg = "操作已取消" if args.runtime_only else "下载已取消"
+        return _emit_error(cancel_msg, code="CANCELLED", json_output=args.json_output, stream=True, exit_code=130)
     except BaseException as exc:
+        if cancel_ev.is_set():
+            cancel_msg = "操作已取消" if args.runtime_only else "下载已取消"
+            return _emit_error(cancel_msg, code="CANCELLED", json_output=args.json_output, stream=True, exit_code=130)
         code, user_msg = classify_job_error(exc)
         return _emit_error(user_msg, code=code, json_output=args.json_output, stream=True, exit_code=4)
     finally:
@@ -2388,6 +2487,7 @@ def _run_cli_session(
         return _emit_error(str(exc), code="WORKSPACE_BUSY", json_output=json_output, stream=True)
     store: JobStore | None = None
     runner: PipelineRunner | None = None
+    prefetch: AudioScheduler | None = None
     prev_sigint = signal.getsignal(signal.SIGINT)
 
     exit_code = 0
@@ -2405,12 +2505,60 @@ def _run_cli_session(
         if plan_rc != 0:
             return plan_rc
 
-        runner = PipelineRunner(ws, settings, store, event_bus=bus)
+        indexed_reqs = [(f"cli-{idx}", req) for idx, req in enumerate(reqs)]
+        next_req_idx = [0]
+        eff_session_snap = settings.current().with_overrides(**(snapshot_overrides or {}))
+
+        if len(indexed_reqs) >= 2 and eff_session_snap.audio_prefetch_concurrency != 0:
+            _CLI_PREFETCH_WINDOW = 16
+
+            def _cli_candidates() -> list[PrefetchCandidate]:
+                base_snap = settings.current()
+                snap_cache: dict[tuple[str, str, int], ConfigSnapshot] = {}
+                cands: list[PrefetchCandidate] = []
+                start = next_req_idx[0]
+                for pf_key, r in indexed_reqs[start : start + _CLI_PREFETCH_WINDOW]:
+                    cache_key = (str(r.backend), str(r.target_lang), int(r.max_workers))
+                    job_snap = snap_cache.get(cache_key)
+                    if job_snap is None:
+                        merged: dict[str, Any] = dict(snapshot_overrides or {})
+                        merged.update(
+                            TRANSLATION_BACKEND=r.backend,
+                            TARGET_LANG=r.target_lang,
+                            TRANSLATION_MAX_WORKERS=r.max_workers,
+                        )
+                        job_snap = base_snap.with_overrides(**merged)
+                        snap_cache[cache_key] = job_snap
+                    cands.append(
+                        PrefetchCandidate(
+                            key=pf_key,
+                            video_path=Path(r.video_path),
+                            snapshot=job_snap,
+                            job_kind=str(r.job_kind or "video"),
+                            has_generation=False,
+                            display_name=Path(r.video_path).name,
+                        )
+                    )
+                return cands
+
+            prefetch = AudioScheduler(
+                ws,
+                event_bus=bus,
+                candidate_provider=_cli_candidates,
+            )
+
+        runner = PipelineRunner(ws, settings, store, event_bus=bus, prefetch_manager=prefetch)
         cancel_ev = threading.Event()
-        signal.signal(signal.SIGINT, lambda *_a: cancel_ev.set())
+
+        def _on_sigint(*_a: Any) -> None:
+            cancel_ev.set()
+            if prefetch is not None:
+                prefetch.signal_cancel()
+
+        signal.signal(signal.SIGINT, _on_sigint)
         results = list(pre_skipped)
 
-        def _execute_claimed(claimed: dict[str, Any]) -> bool:
+        def _execute_claimed(claimed: dict[str, Any], *, prefetch_key: str | None = None) -> bool:
             nonlocal exit_code
             exec_kw: dict[str, Any] = {
                 "cancel_event": cancel_ev,
@@ -2418,6 +2566,8 @@ def _run_cli_session(
             }
             if snapshot_overrides:
                 exec_kw["snapshot_overrides"] = snapshot_overrides
+            if prefetch_key is not None:
+                exec_kw["prefetch_key"] = prefetch_key
             res = runner.execute_job(str(claimed["job_id"]), **exec_kw)
             if res is not None:
                 results.append(res.__dict__)
@@ -2435,34 +2585,46 @@ def _run_cli_session(
             if not _execute_claimed(claimed):
                 break
 
-        for req in reqs:
-            if cancel_ev.is_set():
-                exit_code = 130
-                break
-            snap = settings.current().with_overrides(
-                **{**snapshot_overrides, "TRANSLATION_BACKEND": req.backend, "TARGET_LANG": req.target_lang}
-            )
-            try:
-                options = freeze_job_options(ws, snap, mode=req.mode)
-                options.update(req.options or {})
-            except AppError as exc:
-                return _emit_error(exc.user_message, code=exc.code, json_output=json_output, stream=True)
-            try:
-                claimed = store.submit_and_start(replace(req, options=options))
-            except OutputConflictError as exc:
-                msg = (
-                    f"[{req.video_path.name}] 与队列中未结束任务输出路径冲突：{exc.output_path}。"
-                    "请先等待/取消对应任务，或改用 --on-exists rename / skip。"
+        for idx, (pf_key, req) in enumerate(indexed_reqs):
+            if prefetch is not None:
+                prefetch.claim_foreground(
+                    pf_key,
+                    needs_audio=(str(req.job_kind or "video") == "video"),
                 )
-                return _emit_error(msg, code="OUTPUT_CONFLICT", json_output=json_output, stream=True)
-            if not _execute_claimed(claimed):
-                break
+            try:
+                next_req_idx[0] = idx + 1
+                if cancel_ev.is_set():
+                    exit_code = 130
+                    break
+                snap = settings.current().with_overrides(
+                    **{**snapshot_overrides, "TRANSLATION_BACKEND": req.backend, "TARGET_LANG": req.target_lang}
+                )
+                try:
+                    options = freeze_job_options(ws, snap, mode=req.mode)
+                    options.update(req.options or {})
+                except AppError as exc:
+                    return _emit_error(exc.user_message, code=exc.code, json_output=json_output, stream=True)
+                try:
+                    claimed = store.submit_and_start(replace(req, options=options))
+                except OutputConflictError as exc:
+                    msg = (
+                        f"[{req.video_path.name}] 与队列中未结束任务输出路径冲突：{exc.output_path}。"
+                        "请先等待/取消对应任务，或改用 --on-exists rename / skip。"
+                    )
+                    return _emit_error(msg, code="OUTPUT_CONFLICT", json_output=json_output, stream=True)
+                if not _execute_claimed(claimed, prefetch_key=pf_key if prefetch is not None else None):
+                    break
+            finally:
+                if prefetch is not None:
+                    prefetch.release_foreground(pf_key)
         if json_output:
             _emit_json({"kind": "summary", "ok": exit_code == 0, "results": results}, stream=True)
     finally:
         signal.signal(signal.SIGINT, prev_sigint)
         failed_ids: set[str] = set()
         can_sweep = False
+        if prefetch is not None:
+            prefetch.shutdown()
         if runner is not None:
             runner.shutdown()
         if store is not None:

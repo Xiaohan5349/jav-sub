@@ -6,7 +6,7 @@
 
 [快速开始](#快速开始) · [自己打包安装包](#自己打包安装包) · [版本说明](https://github.com/Xiaohan5349/subsakura/releases) · [翻译模式](#选择翻译模式) · [升级与模型更新](#升级与模型更新) · [常见问题](#常见问题)
 
-> **适用环境**：Windows 10/11 + NVIDIA（CUDA 13）、AMD（Vulkan）或 Intel Arc（Vulkan，实验性支持）独立显卡（需 ≥ 8 GB 显存）。字幕默认保存到视频所在目录。
+> **适用环境**：Windows 10/11 + NVIDIA（CUDA 13）、AMD（Vulkan）或 Intel Arc（Vulkan）独立显卡（需 ≥ 8 GB 显存）。字幕默认保存到视频所在目录。
 
 如果 `jav-sub` 对你有帮助，欢迎点击页面右上角的 **Star** 支持一下！
 
@@ -21,7 +21,7 @@
 | 项目 | 要求 |
 | --- | --- |
 | **系统** | Windows 10 / 11（64 位） |
-| **显卡** | NVIDIA 独立显卡（Turing 及以上支持 CUDA 13；不支持 CUDA 13 的旧款 N 卡如 GTX 10 系列自动回退 Vulkan，实验性）、AMD 独立显卡（Vulkan）或 Intel Arc 独立显卡（Vulkan，实验性支持），需 **≥ 8 GB 显存** |
+| **显卡** | NVIDIA 独立显卡（Turing 及以上支持 CUDA 13；不支持 CUDA 13 的旧款 N 卡如 GTX 10 系列自动回退 Vulkan，实验性）、AMD 独立显卡（Vulkan）或 Intel Arc 独立显卡（Vulkan），需 **≥ 8 GB 显存** |
 | **磁盘** | 放在普通可写目录（勿放 `C:\Program Files`），预留约 **10 GB** 空间 |
 | **网络** | 首次安装依赖与下载模型需联网（建议准备代理）；API 翻译全程需联网 |
 

@@ -108,7 +108,7 @@ API 翻译与本地翻译均按批处理，遇到空译文、原文回显、假�
 
 - **共享推理运行库**：MOSS 语音识别与本地翻译共用 `./models/runtime/llama-cpp/` 下的官方 Windows x64 `llama.cpp`（`b12977`）运行库；缺失时按显卡自动下载——NVIDIA 显卡使用 CUDA 13.5 及配套 `cudart` DLL（约 630 MB），AMD 与 Intel Arc 显卡使用 Vulkan 运行库（约 37 MB）。
 - **自适应显存**：首次本地翻译自动下载 `Hy-MT3-7B-Q4_K_M.gguf`（约 4.8 GB）。`LOCAL_TRANSLATION_CTX_SIZE` 与 `LOCAL_TRANSLATION_PARALLEL` 默认为 `auto`，启动时按模型 GGUF 几何参数与空闲显存自动推算并发槽数（每槽默认 `2048` 上下文、单句模式为 `1024`，8 GB 显卡常用 `4–5` 槽，12 GB+ 自动扩展至自动上限 `8` 槽），也可在 `config/config.json` 填写整数覆盖（手动上限 `16` 槽）。
-- **后端选择与离线覆盖**：`GPU_BACKEND` 默认为 `auto`（优先使用支持 CUDA 13 的 NVIDIA 显卡；不支持 CUDA 13 的旧款 N 卡如 GTX 10 系列，以及无 N 卡时的 AMD / Intel Arc 独立显卡均自动回退至 Vulkan 后端），必要时可在 `config/config.json` 中手动设为 `cuda` 或 `vulkan`。如需手动提供共享运行库或权重，可将对应后端的官方 Windows x64 运行库解压到 `./models/runtime/llama-cpp/`（或在 `config/config.json` 设置 `LLAMACPP_SERVER_PATH`），并通过 `LOCAL_TRANSLATION_GGUF_PATH`（或 `LOCAL_TRANSLATION_MODEL_REPO` / `LOCAL_TRANSLATION_MODEL_FILE`）指定本地 GGUF 翻译模型。
+- **后端选择与离线覆盖**：`GPU_BACKEND` 默认为 `auto`（优先使用支持 CUDA 13 的 NVIDIA 显卡；不支持 CUDA 13 的旧款 N 卡如 GTX 10 系列，以及无 N 卡时的 AMD / Intel Arc 独立显卡均自动回退至 Vulkan 后端），必要时可在 `config/config.json` 中手动设为 `cuda` 或 `vulkan`。如需手动提供共享运行库或权重，可将对应后端的官方 Windows x64 运行库解压到 `./models/runtime/llama-cpp/`（`LLAMACPP_SERVER_PATH` 仅用于指定外部本地翻译 `llama-server`，语音识别仍使用受管 GGML 运行库），并通过 `LOCAL_TRANSLATION_GGUF_PATH`（或 `LOCAL_TRANSLATION_MODEL_REPO` / `LOCAL_TRANSLATION_MODEL_FILE`）指定本地 GGUF 翻译模型。
 
 ## 翻译风格与词表
 
@@ -122,7 +122,7 @@ API 翻译与本地翻译均按批处理，遇到空译文、原文回显、假�
 
 ### 显卡不可用或显存不足
 
-语音识别与本地翻译优先使用 NVIDIA CUDA 13 加速（Turing / RTX 20 / GTX 16 及以上，计算能力 ≥ 7.5）；不支持 CUDA 13 的旧款 NVIDIA 独立显卡（如 GTX 10 系列，计算能力 < 7.5，实验性）、AMD 独立显卡（请使用较新 AMD Adrenalin 驱动）及 Intel Arc 独立显卡（实验性支持，请使用较新 Intel Graphics 驱动）均自动使用 Vulkan 后端，不支持核显或 CPU 回退。显卡物理显存门槛为 **≥ 8 GB**（`GPU_MIN_PHYSICAL_VRAM_MB` 默认 `7168`，可兼容实际报告 `7949–8192 MiB` 的各类 8 GB 显卡）。
+语音识别与本地翻译优先使用 NVIDIA CUDA 13 加速（Turing / RTX 20 / GTX 16 及以上，计算能力 ≥ 7.5）；不支持 CUDA 13 的旧款 NVIDIA 独立显卡（如 GTX 10 系列，计算能力 < 7.5，实验性）、AMD 独立显卡（请使用较新 AMD Adrenalin 驱动）及 Intel Arc 独立显卡（请使用较新 Intel Graphics 驱动）均自动使用 Vulkan 后端，不支持核显或 CPU 回退。显卡物理显存门槛为 **≥ 8 GB**（`GPU_MIN_PHYSICAL_VRAM_MB` 默认 `7168`，可兼容实际报告 `7949–8192 MiB` 的各类 8 GB 显卡）。如需在不下载模型的情况下单独验证运行库与显卡驱动自检，可执行 `.\jav-sub-cli.cmd models prepare --runtime-only`（支持 `--set GPU_BACKEND=vulkan --json`）。
 
 ### 语音识别与自定义模型
 
@@ -133,6 +133,7 @@ API 翻译与本地翻译均按批处理，遇到空译文、原文回显、假�
 - `ASR_PARALLEL`：语音识别并发槽位数（默认 `auto`，按显卡类型与可用显存自动选择多路 F16 共享 KV 池并发，8 GB NVIDIA 显卡通常自动启用 4 路、12–16 GB 自动扩展至 6 路、24 GB+ 自动扩展至 8 路，并按每块最坏上下文预算动态准入与补位）；也可在 `config/config.json` 或 CLI `--set` 中手动指定 `1`–`8`（设为 `1` 可切回单路串行便于兼容性排查）。
 - `ASR_SOURCE_LANG`：指定源视频语音语言（如 `en`、`ru`、`ko`、`auto`，留空默认按日语优化），同步控制多音轨匹配、ASR 提示词与翻译提示词；也可在命令行通过 `--source-lang` 单次覆盖。
 - `ASR_HOTWORDS`：补充人名、专有名词等识别热词。
+- `AUDIO_PREFETCH_CONCURRENCY`：批量队列与 CLI 批处理的后台音频预提取并发数（默认 `auto`）。`auto` 模式下检测到 UNC / 映射网络盘，或本轮实测某来源提取明显较慢时自动开启单路预取，使后续任务的音频提取与当前任务的 GPU 推理重叠，本地快盘默认关闭；设为 `0` 完全关闭；若使用支持多连接叠加带宽的云盘或高速存储，可在 `config/config.json` 或 CLI `--set` 中手动设为 `1`–`3`（严格限制并发提取与待消费临时音频总数，并额外保留至少 2 GiB 磁盘余量）。
 - `SUBTITLE_FILTER_VOCALISATIONS`：设为 `"1"` 开启纯喘息 / 语气词过滤（默认 `"0"` 关闭，也可在主界面的 **识别** 中直接切换）；在分句后、翻译与排版前生效，保留独立回答、问句及正常对白，规则阈值位于 `src/subtitles/vocalisation.py` 顶部常量。
 - `SUBTITLE_STRIP_PUNCTUATION`：设为 `"1"` 开启导出 SRT 时去除标点符号并以空格替代（默认 `"0"` 关闭，也可在 **高级设置 → 字幕处理** 中切换）；仅作用于导出排版，保留内部归档原文，切换后可直接对已完成任务执行 **重新导出** 即时生效。
 

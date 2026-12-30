@@ -1624,6 +1624,7 @@ def test_hub_vulkan_runtime_selection_legacy_cuda_compat_and_install(
         cudart_url="",
         cudart_sha256="",
         backend="vulkan",
+        display_name="Vulkan",
         size_hint="~37 MB",
     )
     monkeypatch.setattr(hub_mod, "PINNED_VULKAN_RUNTIME", fake_vk_spec)
@@ -3519,3 +3520,196 @@ def test_bootstrap_update_flag_is_disabled(extra, tmp_path, monkeypatch, capsys)
     assert bootstrap.main(["--update", *extra]) == 1
     assert "已停用在线升级" in capsys.readouterr().err
     assert list(root.iterdir()) == []
+
+
+
+def test_windows_system32_fallbacks_when_path_missing_and_na_memory_tolerance(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import os
+    import subprocess as sp_mod
+
+    from core import gpu as gpu_mod
+    from core import paths as paths_mod
+
+    if os.name != "nt":
+        pytest.skip("Windows System32 fallback test")
+
+    fake_win = tmp_path / "Windows"
+    sys32 = fake_win / "System32"
+    ps_dir = sys32 / "WindowsPowerShell" / "v1.0"
+    ps_dir.mkdir(parents=True)
+    fake_nvsmi = sys32 / "nvidia-smi.exe"
+    fake_taskkill = sys32 / "taskkill.exe"
+    fake_ps = ps_dir / "powershell.exe"
+    fake_nvsmi.write_bytes(b"nvsmi")
+    fake_taskkill.write_bytes(b"taskkill")
+    fake_ps.write_bytes(b"ps")
+
+    monkeypatch.setattr(paths_mod.shutil, "which", lambda _name: None)
+    monkeypatch.setenv("SystemRoot", str(fake_win))
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+
+    assert gpu_mod.find_nvidia_smi() == str(fake_nvsmi)
+    assert paths_mod.find_windows_system_exe("taskkill") == str(fake_taskkill)
+    assert paths_mod.find_windows_system_exe("powershell", relative_subdirs=(r"System32\WindowsPowerShell\v1.0",)) == str(fake_ps)
+
+    # `probe_nvidia_gpus()` derives `free_mb` when `memory.free` is `[N/A]` instead of dropping the GPU.
+    monkeypatch.setattr(
+        gpu_mod.subprocess,
+        "run",
+        lambda cmd, **_kw: sp_mod.CompletedProcess(
+            cmd,
+            0,
+            stdout="0, NVIDIA GeForce RTX 5070 Ti, 16303, [N/A], 2534, 621.47, 12.0\n",
+            stderr="",
+        ),
+    )
+    gpus = gpu_mod.probe_nvidia_gpus()
+    assert len(gpus) == 1
+    assert gpus[0].name == "NVIDIA GeForce RTX 5070 Ti"
+    assert gpus[0].total_mb == 16303
+    assert gpus[0].used_mb == 2534
+    assert gpus[0].free_mb == 16303 - 2534
+    assert gpus[0].compute_cap == "12.0"
+    assert gpu_mod.supports_cuda13(gpus[0]) is True
+
+
+def test_runtime_prefetch_emits_warn_on_failure_and_preserves_zip_until_probe_succeeds(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import hashlib
+    import io
+    import os
+    import subprocess as sp_mod
+    import zipfile
+
+    import httpx
+
+    from core import hub as hub_mod
+    from core.events import EventBus
+    from core.gpu import GpuDeviceInfo
+    from core.settings import SettingsManager
+
+    ws = WorkspacePaths(tmp_path / "prefetch_resilience_ws")
+    ws.ensure_runtime_dirs()
+    snap = SettingsManager(ws).current()
+
+    server_name = "llama-server.exe" if os.name == "nt" else "llama-server"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(server_name, b"vk-srv")
+        for dll in ("ggml.dll", "ggml-base.dll", "ggml-vulkan.dll", "llama.dll"):
+            zf.writestr(dll, b"vk-dll")
+    vk_zip_bytes = buf.getvalue()
+    vk_zip_sha = hashlib.sha256(vk_zip_bytes).hexdigest()
+
+    fake_vk_spec = hub_mod.PinnedRuntimeSpec(
+        version=hub_mod.PINNED_LLAMACPP_VERSION,
+        tag=hub_mod.PINNED_LLAMACPP_ABI_TAG,
+        archive_name="llama-b12977-bin-win-vulkan-x64.zip",
+        archive_url="https://mock.local/llama-b12977-bin-win-vulkan-x64.zip",
+        archive_sha256=vk_zip_sha,
+        cudart_name="",
+        cudart_url="",
+        cudart_sha256="",
+        backend="vulkan",
+        display_name="Vulkan",
+        size_hint="~37 MB",
+    )
+    amd_gpu = GpuDeviceInfo(
+        index=0,
+        name="AMD Radeon RX 7800 XT",
+        total_mb=16368,
+        free_mb=14800,
+        used_mb=1568,
+        backend="vulkan",
+        vendor="amd",
+    )
+    monkeypatch.setattr(hub_mod, "PINNED_VULKAN_RUNTIME", fake_vk_spec)
+    monkeypatch.setattr(hub_mod, "probe_gpus", lambda _s=None: [amd_gpu])
+
+    downloads: list[str] = []
+
+    def _mock_handler(req: httpx.Request) -> httpx.Response:
+        downloads.append(str(req.url))
+        return httpx.Response(200, content=vk_zip_bytes, headers={"Content-Length": str(len(vk_zip_bytes))})
+
+    monkeypatch.setattr(
+        hub_mod,
+        "build_sync_http_client",
+        lambda *_a, **_kw: httpx.Client(transport=httpx.MockTransport(_mock_handler)),
+    )
+
+    # 1. `probe_ggml_discrete_gpus` uses a 45s timeout.
+    seen_timeouts: list[float] = []
+
+    def _capture_timeout(cmd: list[str], **kw: Any) -> sp_mod.CompletedProcess[str]:
+        seen_timeouts.append(float(kw.get("timeout", 0)))
+        return sp_mod.CompletedProcess(
+            cmd,
+            0,
+            stdout=f'{hub_mod.GGML_PROBE_JSON_PREFIX}{{"ok": true, "devices": [{{"name": "Vulkan0", "description": "AMD Radeon RX 7800 XT", "type": 1, "backend": "vulkan", "total_mb": 16368, "free_mb": 14800}}]}}\n',
+            stderr="",
+        )
+
+    orig_sp_run = sp_mod.run
+    monkeypatch.setattr(hub_mod.subprocess, "run", _capture_timeout)
+    devs, _ = hub_mod.probe_ggml_discrete_gpus(tmp_path, backend="vulkan")
+    assert len(devs) == 1 and seen_timeouts == [45.0]
+
+    # TimeoutExpired produces a clean localized timeout message without leaking raw command argv.
+    def _raise_timeout(cmd: list[str], **_kw: Any) -> sp_mod.CompletedProcess[str]:
+        raise sp_mod.TimeoutExpired(cmd=cmd, timeout=45)
+
+    monkeypatch.setattr(hub_mod.subprocess, "run", _raise_timeout)
+    with pytest.raises(FatalCudaError) as timeout_exc:
+        hub_mod.probe_ggml_discrete_gpus(tmp_path, backend="vulkan")
+    monkeypatch.setattr(hub_mod.subprocess, "run", orig_sp_run)
+    assert "自检超时" in timeout_exc.value.user_message
+    assert "asr.worker" not in timeout_exc.value.user_message
+
+    # 2. Failed self-check preserves the verified zip in `.downloads` and emits a redacted warn event in prefetch.
+    probe_calls = 0
+
+    def _flaky_probe(*_a: Any, **_kw: Any) -> tuple[list[dict[str, Any]], str]:
+        nonlocal probe_calls
+        probe_calls += 1
+        if probe_calls == 1:
+            raise FatalCudaError("驱动过旧（代理 http://u:secret42@127.0.0.1:7890）")
+        return (
+            [{"name": "Vulkan0", "description": "AMD Radeon RX 7800 XT", "total_mb": 16368, "free_mb": 14800}],
+            "Vulkan0",
+        )
+
+    monkeypatch.setattr(hub_mod, "probe_ggml_discrete_gpus", _flaky_probe)
+    bus = EventBus()
+    hub_mod._PREFETCH_THREAD = None
+    hub_mod.start_llama_runtime_prefetch(ws, snap, bus)
+    assert hub_mod._PREFETCH_THREAD is not None
+    hub_mod._PREFETCH_THREAD.join(timeout=10.0)
+
+    warn_logs = [item for item in bus.recent_logs() if item.get("level") == "warn"]
+    assert len(warn_logs) == 1
+    assert "后台准备本地 Vulkan 推理运行库未完成" in warn_logs[0]["message"]
+    assert "驱动过旧" in warn_logs[0]["message"]
+    assert "secret42" not in warn_logs[0]["message"]
+    cached_zip = ws.models_dir / "runtime" / ".downloads" / fake_vk_spec.archive_name
+    assert cached_zip.is_file() and len(downloads) == 1
+
+    # 3. Retry reuses the preserved zip (zero extra HTTP downloads); post-install unlink OSError never fails install.
+    orig_unlink = Path.unlink
+
+    def _fail_zip_unlink(self: Path, missing_ok: bool = False) -> None:
+        if self == cached_zip:
+            raise PermissionError("simulated AV handle lock on zip")
+        orig_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", _fail_zip_unlink)
+    probed_out: list[dict[str, Any]] = []
+    rt_dir = hub_mod.ensure_llama_runtime(ws, snap, probe_devices_out=probed_out)
+    monkeypatch.setattr(Path, "unlink", orig_unlink)
+    assert rt_dir == ws.runtime_llama_dir
+    assert len(downloads) == 1
+    assert cached_zip.is_file()  # Cleanup was skipped best-effort while install succeeded.
+    assert len(probed_out) == 1 and probed_out[0]["name"] == "Vulkan0"

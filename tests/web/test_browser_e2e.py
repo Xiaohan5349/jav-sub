@@ -398,17 +398,23 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                         )
                         return (res.get("result") or {}).get("value")
 
+                    async def _wait_until(expr: str, *, tries: int = 60, delay: float = 0.05) -> bool:
+                        for _ in range(tries):
+                            if await _eval(expr):
+                                return True
+                            await asyncio.sleep(delay)
+                        return bool(await _eval(expr))
+
                     await _send("Runtime.enable")
                     await _send("Network.enable")
                     await _send("Page.enable")
 
                     # Wait for SSE green dot (`conn-indicator connected`).
-                    for _ in range(40):
-                        connected = await _eval("document.getElementById('conn-dot')?.classList.contains('connected') || false")
-                        if connected:
-                            break
-                        await asyncio.sleep(0.1)
-                    assert await _eval("document.getElementById('conn-dot').classList.contains('connected')") is True
+                    assert await _wait_until(
+                        "document.getElementById('conn-dot')?.classList.contains('connected') || false",
+                        tries=40,
+                        delay=0.1,
+                    ) is True
 
                     async def _saved(key: str, value: Any) -> None:
                         for _ in range(60):
@@ -589,13 +595,11 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
 
                     # Click drop-zone -> remove single pending item -> re-add -> submit right after another choice, which is saved first.
                     await _eval("document.getElementById('drop-zone').click()")
-                    await asyncio.sleep(0.25)
-                    assert await _eval("document.querySelectorAll('.pending-remove-btn').length") == 1
+                    assert await _wait_until("document.querySelectorAll('.pending-remove-btn').length === 1") is True
                     await _eval("document.querySelector('.pending-remove-btn').click()")
                     assert await _eval("document.getElementById('btn-submit').disabled") is True
                     await _eval("document.getElementById('drop-zone').click()")
-                    await asyncio.sleep(0.25)
-                    assert await _eval("document.getElementById('btn-submit').disabled") is False
+                    assert await _wait_until("!document.getElementById('btn-submit').disabled") is True
                     await _eval(
                         "(() => { const s = document.getElementById('api-style-preset');"
                         "s.value = 'natural'; s.dispatchEvent(new Event('change', {bubbles:true}));"
@@ -614,8 +618,7 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
 
                     # Verify completed card `···` archive menu: quick re-export bilingual, save-as modal, and retranslate.
                     await _eval("document.querySelector('.job-more-btn').click()")
-                    await asyncio.sleep(0.15)
-                    assert await _eval("Boolean(document.querySelector('.job-more-menu'))") is True
+                    assert await _wait_until("Boolean(document.querySelector('.job-more-menu'))") is True
                     await _eval("document.querySelector('[data-menu-action=\"export-bilingual\"]').click()")
                     for _ in range(40):
                         if (tmp_path / "sample-a.1.srt").is_file() and "おはよう\n早安" in (tmp_path / "sample-a.1.srt").read_text(encoding="utf-8"):
@@ -625,7 +628,7 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
 
                     save_as_dir = tmp_path / "e2e_save_as"
                     await _eval("document.querySelector('.job-more-btn').click()")
-                    await asyncio.sleep(0.1)
+                    assert await _wait_until("Boolean(document.querySelector('[data-menu-action=\"export-save-as\"]'))") is True
                     await _eval("document.querySelector('[data-menu-action=\"export-save-as\"]').click()")
                     assert await _eval("!document.getElementById('reexport-modal').hidden") is True
                     await _eval(
@@ -641,7 +644,7 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
 
                     # Open MKV soft-subtitle mux modal via `···` menu, switch to dual tracks, check layout, and close.
                     await _eval("document.querySelector('.job-more-btn').click()")
-                    await asyncio.sleep(0.1)
+                    assert await _wait_until("Boolean(document.querySelector('[data-menu-action=\"mux-mkv\"]'))") is True
                     await _eval("document.querySelector('[data-menu-action=\"mux-mkv\"]').click()")
                     assert await _eval("!document.getElementById('mux-modal').hidden") is True
                     assert await _eval("document.getElementById('mux-output-dir').value") == ""
@@ -650,11 +653,10 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                     assert await _eval("document.getElementById('mux-mode').value") == "dual"
                     assert await _eval("!document.getElementById('mux-mode-hint').hidden") is True
                     await _eval("document.getElementById('btn-mux-cancel').click()")
-                    await asyncio.sleep(0.1)
-                    assert await _eval("document.getElementById('mux-modal').hidden") is True
+                    assert await _wait_until("document.getElementById('mux-modal').hidden") is True
 
                     await _eval("document.querySelector('.job-more-btn').click()")
-                    await asyncio.sleep(0.1)
+                    assert await _wait_until("Boolean(document.querySelector('[data-menu-action=\"retranslate\"]'))") is True
                     await _eval("document.querySelector('[data-menu-action=\"retranslate\"]').click()")
                     for _ in range(40):
                         if await _eval("document.querySelectorAll('.status-pill.done').length") == 2:
@@ -665,7 +667,7 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                     assert (tmp_path / "sample-a.2.srt").is_file()
                     # Re-submit sample-a.mp4 while sample-a.srt exists -> conflict modal opens -> pick rename -> completes cleanly.
                     await _eval("document.getElementById('drop-zone').click()")
-                    await asyncio.sleep(0.2)
+                    assert await _wait_until("!document.getElementById('btn-submit').disabled") is True
                     await _eval("document.getElementById('btn-submit').click()")
                     for _ in range(40):
                         if await _eval("!document.getElementById('conflict-modal').hidden"):
