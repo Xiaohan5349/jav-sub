@@ -206,8 +206,89 @@ def _compute_audio_fs_limit(
     return min(RAW_PCM_MAX_BYTES, dynamic)
 
 
-def _check_audio_extract_disk_space(target_dir: Path, required_bytes: int) -> int | None:
-    """Verify disk free space for ultra-long audio and return safe write ceiling (`free - margin`)."""
+PREFETCH_DISK_RESERVE_BYTES = 2 * 1024 * 1024 * 1024
+WAV_DISK_MARGIN_BYTES = 16 * 1024 * 1024
+
+
+def estimate_audio_extract_bytes(
+    duration_s: float | None,
+    audio_duration_s: float | None = None,
+) -> int | None:
+    """Estimate extracted 16 kHz mono PCM16 audio bytes (bounded by format fs limit), or None if unknown."""
+    est = _effective_pcm_estimate_bytes(duration_s, audio_duration_s)
+    if est is None:
+        return None
+    raw_pcm = should_use_raw_pcm_audio(duration_s, audio_duration_s)
+    fs_limit = _compute_audio_fs_limit(
+        raw_pcm=raw_pcm,
+        duration_s=duration_s,
+        audio_duration_s=audio_duration_s,
+    )
+    overhead = 0 if raw_pcm else 44
+    return min(fs_limit, est + overhead)
+
+
+def compute_foreground_audio_min_free_bytes(
+    *,
+    raw_pcm: bool,
+    duration_s: float | None,
+    audio_duration_s: float | None = None,
+    est_bytes: int | None = None,
+) -> int | None:
+    """Single source of truth for minimum free disk bytes required before starting foreground extraction."""
+    if raw_pcm:
+        base_est = (
+            int(est_bytes)
+            if est_bytes is not None and est_bytes > 0
+            else (_effective_pcm_estimate_bytes(duration_s, audio_duration_s) or RAW_PCM_SWITCH_BYTES)
+        )
+        fs_limit = _compute_audio_fs_limit(
+            raw_pcm=True,
+            duration_s=duration_s,
+            audio_duration_s=audio_duration_s,
+        )
+        required = min(base_est + (16 * 1024 * 1024), fs_limit)
+        return required + RAW_PCM_DISK_MARGIN_BYTES
+    base_est = (
+        int(est_bytes)
+        if est_bytes is not None and est_bytes > 0
+        else estimate_audio_extract_bytes(duration_s, audio_duration_s)
+    )
+    if base_est is None or base_est <= 0:
+        return None
+    return base_est + WAV_DISK_MARGIN_BYTES
+
+
+def check_prefetch_disk_space(
+    target_dir: Path,
+    required_bytes: int,
+    *,
+    reserved_bytes: int = 0,
+    min_free_margin_bytes: int = PREFETCH_DISK_RESERVE_BYTES,
+) -> tuple[bool, int, int]:
+    """Check whether disk space covers `required_bytes + reserved_bytes + min_free_margin_bytes`."""
+    req = max(0, int(required_bytes))
+    res = max(0, int(reserved_bytes))
+    margin = max(0, int(min_free_margin_bytes))
+    needed = req + margin
+    probe_dir = Path(target_dir).expanduser().resolve()
+    while not probe_dir.exists() and probe_dir.parent != probe_dir:
+        probe_dir = probe_dir.parent
+    try:
+        usage = shutil.disk_usage(probe_dir)
+    except OSError:
+        return (False, 0, needed + res)
+    effective_free = int(usage.free) - res
+    return (effective_free >= needed, effective_free, needed)
+
+
+def _check_audio_extract_disk_space(
+    target_dir: Path,
+    min_free_bytes: int,
+    *,
+    raw_pcm: bool = True,
+) -> int | None:
+    """Verify minimum free disk space before extraction and return safe write ceiling for raw PCM."""
     probe_dir = Path(target_dir).expanduser().resolve()
     while not probe_dir.exists() and probe_dir.parent != probe_dir:
         probe_dir = probe_dir.parent
@@ -215,15 +296,18 @@ def _check_audio_extract_disk_space(target_dir: Path, required_bytes: int) -> in
         usage = shutil.disk_usage(probe_dir)
     except OSError:
         return None
-    needed = int(required_bytes) + RAW_PCM_DISK_MARGIN_BYTES
+    needed = max(0, int(min_free_bytes))
     if int(usage.free) < needed:
         need_gb = needed / (1024**3)
         free_gb = usage.free / (1024**3)
+        label = "超长音频" if raw_pcm else "音频"
         raise AppError(
             "INSUFFICIENT_DISK_SPACE",
-            f"临时目录所在磁盘剩余空间不足（提取超长音频需约 {need_gb:.2f} GiB，当前可用 {free_gb:.2f} GiB）。",
+            f"临时目录所在磁盘剩余空间不足（提取{label}需约 {need_gb:.2f} GiB，当前可用 {free_gb:.2f} GiB）。",
         )
-    return max(0, int(usage.free) - RAW_PCM_DISK_MARGIN_BYTES)
+    if raw_pcm:
+        return max(0, int(usage.free) - RAW_PCM_DISK_MARGIN_BYTES)
+    return None
 
 
 class _RawPcm16Reader:
@@ -701,6 +785,7 @@ def extract_audio_16k_wav(
     on_warning: Callable[[str], None] | None = None,
     stall_warn_s: float = 180.0,
     cancel_event: threading.Event | None = None,
+    out_stats: dict[str, Any] | None = None,
 ) -> Path:
     """Extract 16 kHz mono PCM16 WAV via `.partial.wav` and publish atomically."""
     target = Path(output_wav).resolve()
@@ -735,6 +820,9 @@ def extract_audio_16k_wav(
 
     if is_valid_16k_wav(target, max_bytes=fs_limit):
         _warn_if_audio_short(target)
+        if out_stats is not None:
+            out_stats["from_cache"] = True
+            out_stats["extract_elapsed_s"] = 0.0
         if on_progress is not None:
             on_progress(1.0)
         return target
@@ -743,11 +831,14 @@ def extract_audio_16k_wav(
     target.parent.mkdir(parents=True, exist_ok=True)
     partial = target.with_name(f".{target.stem}.partial{target.suffix}")
     partial.unlink(missing_ok=True)
-    if raw_pcm:
-        est_bytes = _effective_pcm_estimate_bytes(duration_s, audio_duration_s) or RAW_PCM_SWITCH_BYTES
-        required = min(est_bytes + (16 * 1024 * 1024), fs_limit)
-        safe_free = _check_audio_extract_disk_space(target.parent, required)
-        if safe_free is not None:
+    min_free = compute_foreground_audio_min_free_bytes(
+        raw_pcm=raw_pcm,
+        duration_s=duration_s,
+        audio_duration_s=audio_duration_s,
+    )
+    if min_free is not None:
+        safe_free = _check_audio_extract_disk_space(target.parent, min_free, raw_pcm=raw_pcm)
+        if raw_pcm and safe_free is not None:
             fs_limit = min(fs_limit, safe_free)
 
     filters: list[str] = ["aresample=async=1:first_pts=0"]
@@ -828,6 +919,7 @@ def extract_audio_16k_wav(
             on_poll=_on_poll,
         )
 
+    extract_started_t = time.monotonic()
     try:
         res = _run_attempt(sequential_video_read)
         if res.returncode != 0 and sequential_video_read and _is_video_stream_fallback_error(res.stderr):
@@ -873,6 +965,10 @@ def extract_audio_16k_wav(
             raise AppError("AUDIO_EXTRACT_FAILED", "提取出的音频为空、不完整或该视频不包含有效音轨。")
 
         replace_atomically(partial, target)
+        extract_elapsed = max(0.0, time.monotonic() - extract_started_t)
+        if out_stats is not None:
+            out_stats["from_cache"] = False
+            out_stats["extract_elapsed_s"] = extract_elapsed
         _warn_if_audio_short(target, res.stderr)
         if on_progress is not None:
             on_progress(1.0)

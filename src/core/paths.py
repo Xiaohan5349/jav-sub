@@ -132,7 +132,7 @@ def read_app_version(root: Path | None = None) -> str:
             return match.group(1).strip()
     except OSError:
         pass
-    return "1.1.19"
+    return "1.1.20"
 
 
 @dataclass(frozen=True)
@@ -227,6 +227,14 @@ class WorkspacePaths:
         return self.web_cache_dir / "mux.lock"
 
     @property
+    def prefetch_tmp_dir(self) -> Path:
+        return self.tmp_dir / "prefetch"
+
+    @property
+    def prefetch_lock_path(self) -> Path:
+        return self.web_cache_dir / "prefetch.lock"
+
+    @property
     def bin_dir(self) -> Path:
         return self.root / "bin"
 
@@ -290,6 +298,30 @@ def write_bytes_atomic(path: Path, data: bytes) -> None:
 
 def write_text_atomic(path: Path, content: str, *, encoding: str = "utf-8") -> None:
     write_bytes_atomic(path, content.encode(encoding))
+
+
+def find_windows_system_exe(
+    name: str,
+    *,
+    relative_subdirs: tuple[str, ...] = ("System32",),
+    extra_candidates: tuple[Path, ...] = (),
+) -> str | None:
+    """Resolve a system executable via PATH first, then standard `%SystemRoot%` / extra locations on Windows."""
+    found = shutil.which(name)
+    if found:
+        return found
+    if os.name != "nt":
+        return None
+    sys_root = Path(os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows")
+    exe_name = name if name.lower().endswith(".exe") else f"{name}.exe"
+    for subdir in relative_subdirs:
+        cand = sys_root / subdir / exe_name
+        if cand.is_file():
+            return str(cand)
+    for cand in extra_candidates:
+        if cand.is_file():
+            return str(cand)
+    return None
 
 
 def no_window_kwargs() -> dict[str, Any]:
@@ -516,6 +548,23 @@ class WorkspaceInstanceLock:
                             pass
             else:
                 shutil.rmtree(self.paths.mux_tmp_dir, ignore_errors=True)
+        if self.paths.prefetch_tmp_dir.is_dir():
+            if self.paths.prefetch_lock_path.exists():
+                pf_lock = FileLock(str(self.paths.prefetch_lock_path), timeout=0.0)
+                try:
+                    pf_lock.acquire()
+                except (Timeout, OSError):
+                    pf_lock = None
+                if pf_lock is not None:
+                    try:
+                        shutil.rmtree(self.paths.prefetch_tmp_dir, ignore_errors=True)
+                    finally:
+                        try:
+                            pf_lock.release()
+                        except OSError:
+                            pass
+            else:
+                shutil.rmtree(self.paths.prefetch_tmp_dir, ignore_errors=True)
         if self.paths.jobs_tmp_dir.is_dir():
             for child in list(self.paths.jobs_tmp_dir.iterdir()):
                 if child.name in preserve_job_ids:

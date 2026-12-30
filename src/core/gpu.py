@@ -7,7 +7,6 @@ import ctypes
 import logging
 import os
 import re
-import shutil
 import subprocess
 import threading
 import time
@@ -16,7 +15,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from core.errors import AppError, FatalCudaError, JobCancelledError
-from core.paths import no_window_kwargs as _no_window_kwargs
+from core.paths import find_windows_system_exe, no_window_kwargs as _no_window_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -79,17 +78,24 @@ def supports_cuda13(gpu: GpuDeviceInfo) -> bool:
 
 
 def find_nvidia_smi() -> str | None:
-    found = shutil.which("nvidia-smi")
-    if found:
-        return found
-    if os.name == "nt" and _NVSMI_FALLBACK_WIN.is_file():
-        return str(_NVSMI_FALLBACK_WIN)
-    return None
+    return find_windows_system_exe(
+        "nvidia-smi",
+        relative_subdirs=("System32", "Sysnative"),
+        extra_candidates=(_NVSMI_FALLBACK_WIN,),
+    )
+
+
+def _parse_optional_mib(raw: str) -> int | None:
+    try:
+        return max(0, int(float(raw)))
+    except ValueError:
+        return None
 
 
 def probe_nvidia_gpus() -> list[GpuDeviceInfo]:
     visible_raw = os.getenv("CUDA_VISIBLE_DEVICES")
     if visible_raw is not None and visible_raw.strip() in ("", "-1", "none"):
+        logger.warning("CUDA_VISIBLE_DEVICES=%r disables NVIDIA GPU discovery", visible_raw)
         return []
 
     exe = find_nvidia_smi()
@@ -123,9 +129,12 @@ def probe_nvidia_gpus() -> list[GpuDeviceInfo]:
                 timeout=8,
                 **_no_window_kwargs(),
             )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("nvidia-smi execution failed (%s): %s", exe, exc)
         return []
     if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[:200]
+        logger.warning("nvidia-smi exited with code %s: %s", proc.returncode, detail)
         return []
 
     all_gpus: list[GpuDeviceInfo] = []
@@ -137,12 +146,16 @@ def probe_nvidia_gpus() -> list[GpuDeviceInfo]:
             hw_idx = int(parts[0])
             name = parts[1]
             total = int(float(parts[2]))
-            free = int(float(parts[3]))
-            used = int(float(parts[4]))
-            driver = parts[5] if len(parts) > 5 else ""
-            compute_cap = parts[6] if len(parts) > 6 else ""
         except ValueError:
             continue
+        free_opt = _parse_optional_mib(parts[3])
+        used_opt = _parse_optional_mib(parts[4])
+        if free_opt is None and used_opt is None:
+            continue
+        free = free_opt if free_opt is not None else max(0, total - int(used_opt or 0))
+        used = used_opt if used_opt is not None else max(0, total - free)
+        driver = parts[5] if len(parts) > 5 else ""
+        compute_cap = parts[6] if len(parts) > 6 else ""
         all_gpus.append(
             GpuDeviceInfo(
                 index=hw_idx,
@@ -154,6 +167,9 @@ def probe_nvidia_gpus() -> list[GpuDeviceInfo]:
                 compute_cap=compute_cap,
             )
         )
+
+    if not all_gpus and proc.stdout.strip():
+        logger.warning("nvidia-smi returned unparseable output: %s", proc.stdout.strip()[:200])
 
     if visible_raw is not None and visible_raw.strip():
         allowed: list[GpuDeviceInfo] = []
@@ -173,6 +189,8 @@ def probe_nvidia_gpus() -> list[GpuDeviceInfo]:
                         compute_cap=src.compute_cap,
                     )
                 )
+        if all_gpus and not allowed:
+            logger.warning("CUDA_VISIBLE_DEVICES=%r excluded all detected NVIDIA GPUs", visible_raw)
         return allowed
     return all_gpus
 
@@ -621,9 +639,10 @@ def terminate_process_tree(proc: subprocess.Popen[Any] | None, *, timeout_s: flo
         return True
     pid = proc.pid
     if os.name == "nt" and pid > 0:
+        taskkill_exe = find_windows_system_exe("taskkill") or "taskkill"
         try:
             subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                [taskkill_exe, "/F", "/T", "/PID", str(pid)],
                 capture_output=True,
                 timeout=max(2.0, timeout_s),
                 **_no_window_kwargs(),

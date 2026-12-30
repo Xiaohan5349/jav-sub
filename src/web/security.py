@@ -14,6 +14,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from core.media import AUDIO_EXTENSIONS, INPUT_EXTENSIONS, MEDIA_EXTENSIONS, VIDEO_EXTENSIONS
+from core.paths import find_windows_system_exe
 
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
@@ -278,6 +279,16 @@ def scan_video_folder_with_status(
     return ([str(p) for p in found], truncated)
 
 
+def _powershell_exe() -> str:
+    return (
+        find_windows_system_exe(
+            "powershell",
+            relative_subdirs=(r"System32\WindowsPowerShell\v1.0", "System32"),
+        )
+        or "powershell"
+    )
+
+
 def pick_native_videos() -> list[str]:
     if os.name != "nt":
         return []
@@ -296,7 +307,7 @@ def pick_native_videos() -> list[str]:
         "} else { '[]' }"
     )
     res = subprocess.run(
-        ["powershell", "-NoProfile", "-STA", "-Command", script],
+        [_powershell_exe(), "-NoProfile", "-STA", "-Command", script],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -325,7 +336,7 @@ def pick_native_directory(title: str = "选择文件夹") -> str:
         "}"
     )
     res = subprocess.run(
-        ["powershell", "-NoProfile", "-STA", "-Command", script],
+        [_powershell_exe(), "-NoProfile", "-STA", "-Command", script],
         capture_output=True,
         text=True,
         encoding="utf-8",

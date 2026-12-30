@@ -31,14 +31,14 @@ from core.media import (
     extract_audio_16k_wav,
     get_wav_duration,
     probe_media_info,
-    should_use_raw_pcm_audio,
-    should_use_sequential_audio_read,
 )
 from core.paths import WorkspacePaths
 from core.settings import ConfigSnapshot, SettingsManager
 from core.store import JobStore
 from llm.local_server import LlamaServerManager
 from llm.translator import SubtitleTranslator
+from pipeline.audio import prepare_job_audio
+from pipeline.prefetch import AudioScheduler
 from pipeline.publisher import (
     export_verified_generation,
     extract_source_cues_from_archive,
@@ -89,12 +89,14 @@ class PipelineRunner:
         store: JobStore,
         gpu: GpuCoordinator | None = None,
         event_bus: EventBus | None = None,
+        prefetch_manager: AudioScheduler | None = None,
     ) -> None:
         self.paths = paths
         self.settings = settings
         self.store = store
         self.gpu = gpu or GpuCoordinator()
         self.event_bus = event_bus or EventBus()
+        self.prefetch_manager = prefetch_manager
         self.asr_worker = AsrWorkerManager(self.paths, self.gpu)
         self.llama_server = LlamaServerManager(self.paths, self.gpu)
         self.translator = SubtitleTranslator(
@@ -113,6 +115,7 @@ class PipelineRunner:
         claimed_job: dict[str, Any] | None = None,
         is_pause_requested: Any | None = None,
         snapshot_overrides: dict[str, Any] | None = None,
+        prefetch_key: str | None = None,
     ) -> JobRunResult | None:
         job = claimed_job if claimed_job is not None else self.store.start_run(job_id)
         if job is None:
@@ -329,71 +332,50 @@ class PipelineRunner:
                 _log(f"开始任务（模式={mode}，后端={'跳过翻译' if skip_translation else snapshot.translation_backend}{model_note}）")
                 _report_stage(StageId.PROBING.value, 0, 1)
 
-                media_fp = compute_media_fingerprint(video_path)
-                probe_timeout_s = float(snapshot.get("FFPROBE_TIMEOUT_S", 60.0))
-                media_info = probe_media_info(
-                    video_path,
-                    paths=self.paths,
-                    timeout_s=probe_timeout_s,
-                    preferred_lang=snapshot.asr_source_lang,
-                    cancel_event=cancel_event,
-                )
-                duration_s = media_info.duration_s
-                audio_streams = media_info.audio_streams
-                selected_audio = media_info.selected_audio
-
-                selected_ordinal: int | None = None
-                if len(audio_streams) > 1 and selected_audio is not None:
-                    selected_ordinal = selected_audio.audio_ordinal
-                    desc_parts = [p for p in (selected_audio.language, selected_audio.title) if p]
-                    track_desc = f"（{' / '.join(desc_parts)}）" if desc_parts else ""
-                    _log(
-                        f"检测到 {len(audio_streams)} 条音轨，自动选择音轨 #{selected_ordinal + 1}{track_desc}"
-                    )
-                    publish_meta["audio_stream_ordinal"] = selected_ordinal
-
-                _report_stage(StageId.EXTRACTING_AUDIO.value, 0, 100)
-                audio_dur = selected_audio.duration_s if selected_audio is not None else None
-                use_raw_pcm = should_use_raw_pcm_audio(duration_s, audio_dur)
-                audio_ext = ".pcm" if use_raw_pcm else ".wav"
-                use_dynaud = bool(snapshot.get("AUDIO_DYNAUDNORM", True))
-                use_loud = bool(snapshot.get("AUDIO_LOUDNORM", False))
-                filter_tag = f".f{int(use_dynaud)}{int(use_loud)}" if (not use_dynaud or use_loud) else ""
-                wav_name = (
-                    f"{media_fp}.a{selected_ordinal}{filter_tag}{audio_ext}"
-                    if selected_ordinal is not None
-                    else f"{media_fp}{filter_tag}{audio_ext}"
-                )
-                wav_path = audio_tmp_dir / wav_name
-                if use_raw_pcm:
-                    est_hours = max(duration_s, audio_dur or 0.0) / 3600.0
-                    _log(
-                        f"源媒体时长约 {est_hours:.1f} 小时，自动切换原始 PCM16 提取以突破 4 GiB WAV 上限"
-                    )
-
                 def _on_extract_progress(frac: float) -> None:
                     pct_units = max(0, min(100, int(round(frac * 100.0))))
                     _report_stage(StageId.EXTRACTING_AUDIO.value, pct_units, 100)
 
-                seq_video_read = should_use_sequential_audio_read(media_info, video_path)
-                if not seq_video_read and should_use_sequential_audio_read(media_info):
-                    _log("检测到网络路径（UNC / 映射网络盘），提取音频时跳过顺序视频轨读取以减少网络传输")
+                def _on_before_extract(_info: Any, _wav: Path, _est: int | None) -> None:
+                    _report_stage(StageId.EXTRACTING_AUDIO.value, 0, 100)
 
-                extract_kw: dict[str, Any] = {
-                    "paths": self.paths,
-                    "dynaudnorm": bool(snapshot.get("AUDIO_DYNAUDNORM", True)),
-                    "loudnorm": bool(snapshot.get("AUDIO_LOUDNORM", False)),
-                    "sequential_video_read": seq_video_read,
-                    "duration_s": duration_s,
-                    "audio_duration_s": audio_dur,
-                    "on_progress": _on_extract_progress,
-                    "on_warning": lambda msg: _log(msg, level="warn"),
-                    "cancel_event": cancel_event,
-                }
-                if selected_ordinal is not None:
-                    extract_kw["audio_stream_ordinal"] = selected_ordinal
-                extract_audio_16k_wav(video_path, wav_path, **extract_kw)
-                wav_dur = get_wav_duration(wav_path) or duration_s
+                if self.prefetch_manager is not None:
+                    prepared = self.prefetch_manager.acquire_audio(
+                        prefetch_key or job_id,
+                        video_path,
+                        audio_tmp_dir,
+                        snapshot,
+                        cancel_event=cancel_event,
+                        on_progress=_on_extract_progress,
+                        on_status=_log,
+                        on_warning=lambda msg: _log(msg, level="warn"),
+                        before_extract=_on_before_extract,
+                        on_wait_prefetch=lambda: _report_stage(StageId.EXTRACTING_AUDIO.value, 0, 100),
+                        probe_fn=probe_media_info,
+                        extract_fn=extract_audio_16k_wav,
+                        fingerprint_fn=compute_media_fingerprint,
+                        wav_duration_fn=get_wav_duration,
+                    )
+                else:
+                    prepared = prepare_job_audio(
+                        video_path,
+                        audio_tmp_dir,
+                        snapshot,
+                        paths=self.paths,
+                        cancel_event=cancel_event,
+                        on_progress=_on_extract_progress,
+                        on_status=_log,
+                        on_warning=lambda msg: _log(msg, level="warn"),
+                        before_extract=_on_before_extract,
+                        probe_fn=probe_media_info,
+                        extract_fn=extract_audio_16k_wav,
+                        fingerprint_fn=compute_media_fingerprint,
+                        wav_duration_fn=get_wav_duration,
+                    )
+                if prepared.selected_ordinal is not None:
+                    publish_meta["audio_stream_ordinal"] = prepared.selected_ordinal
+                wav_path = prepared.wav_path
+                wav_dur = prepared.wav_dur
                 publish_meta["video_duration_s"] = round(wav_dur, 2)
 
                 _report_stage(StageId.CHUNKING.value, 0, 1)

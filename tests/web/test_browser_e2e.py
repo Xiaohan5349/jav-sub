@@ -388,17 +388,23 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                         )
                         return (res.get("result") or {}).get("value")
 
+                    async def _wait_until(expr: str, *, tries: int = 60, delay: float = 0.05) -> bool:
+                        for _ in range(tries):
+                            if await _eval(expr):
+                                return True
+                            await asyncio.sleep(delay)
+                        return bool(await _eval(expr))
+
                     await _send("Runtime.enable")
                     await _send("Network.enable")
                     await _send("Page.enable")
 
                     # Wait for SSE green dot (`conn-indicator connected`).
-                    for _ in range(40):
-                        connected = await _eval("document.getElementById('conn-dot')?.classList.contains('connected') || false")
-                        if connected:
-                            break
-                        await asyncio.sleep(0.1)
-                    assert await _eval("document.getElementById('conn-dot').classList.contains('connected')") is True
+                    assert await _wait_until(
+                        "document.getElementById('conn-dot')?.classList.contains('connected') || false",
+                        tries=40,
+                        delay=0.1,
+                    ) is True
 
                     # Expand translation settings, change target language, save.
                     await _eval("document.querySelector('#panel-translation > summary').click()")
@@ -407,7 +413,11 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                         "s.value = '繁體中文'; s.dispatchEvent(new Event('change', {bubbles:true}));"
                         "document.getElementById('btn-save-translation').click();"
                     )
-                    await asyncio.sleep(0.3)
+                    assert await _wait_until(
+                        "!document.getElementById('btn-save-translation').disabled"
+                        " && !document.getElementById('btn-save-translation').classList.contains('btn-save-dirty')"
+                        " && document.getElementById('translation-summary-tag').textContent === '本地 · 繁中'"
+                    ) is True
                     zh_label = await _eval("document.querySelector('#r-mode option[value=\"zh\"]').textContent")
                     assert zh_label == "繁體中文"
                     seg_zh_label = await _eval("document.querySelector('#mode-segmented [data-mode=\"zh\"]').textContent")
@@ -428,42 +438,40 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                     assert await _eval("document.getElementById('filter-vocalisations').checked") is False
                     assert await _eval("document.getElementById('translation-summary-tag').textContent") == "本地 · 繁中"
                     await _eval("document.getElementById('filter-vocalisations').click()")
-                    for _ in range(40):
-                        if await _eval("(async () => (await (await fetch('/api/settings')).json()).filter_vocalisations)()") is True:
-                            break
-                        await asyncio.sleep(0.05)
+                    assert await _wait_until(
+                        "!document.getElementById('filter-vocalisations').disabled"
+                        " && document.getElementById('filter-vocalisations').checked === true"
+                        " && document.getElementById('translation-summary-tag').textContent === '本地 · 繁中 · 过滤'"
+                    ) is True
                     assert await _eval("(async () => (await (await fetch('/api/settings')).json()).filter_vocalisations)()") is True
-                    assert await _eval("document.getElementById('filter-vocalisations').checked") is True
-                    assert await _eval("document.getElementById('translation-summary-tag').textContent") == "本地 · 繁中 · 过滤"
                     await _eval("document.querySelector('#mode-segmented [data-mode=\"ja_only\"]').click()")
                     assert await _eval("document.getElementById('translation-summary-tag').textContent") == "仅日文 · 过滤"
                     assert await _eval("document.getElementById('translation-summary-tag').dataset.on") == "on"
                     await _eval("document.querySelector('#mode-segmented [data-mode=\"zh\"]').click()")
                     await _eval("document.getElementById('filter-vocalisations').click()")
-                    for _ in range(40):
-                        if await _eval("(async () => (await (await fetch('/api/settings')).json()).filter_vocalisations)()") is False:
-                            break
-                        await asyncio.sleep(0.05)
+                    assert await _wait_until(
+                        "!document.getElementById('filter-vocalisations').disabled"
+                        " && document.getElementById('filter-vocalisations').checked === false"
+                        " && document.getElementById('translation-summary-tag').textContent === '本地 · 繁中'"
+                    ) is True
                     assert await _eval("(async () => (await (await fetch('/api/settings')).json()).filter_vocalisations)()") is False
-                    assert await _eval("document.getElementById('filter-vocalisations').checked") is False
-                    assert await _eval("document.getElementById('translation-summary-tag').textContent") == "本地 · 繁中"
 
                     # Verify strip-punctuation switch defaults OFF, persists immediately, and updates summary tag.
                     assert await _eval("document.getElementById('strip-punctuation').checked") is False
                     await _eval("document.getElementById('strip-punctuation').click()")
-                    for _ in range(40):
-                        if await _eval("(async () => (await (await fetch('/api/settings')).json()).strip_punctuation)()") is True:
-                            break
-                        await asyncio.sleep(0.05)
+                    assert await _wait_until(
+                        "!document.getElementById('strip-punctuation').disabled"
+                        " && document.getElementById('strip-punctuation').checked === true"
+                        " && document.getElementById('translation-summary-tag').textContent === '本地 · 繁中 · 去标点'"
+                    ) is True
                     assert await _eval("(async () => (await (await fetch('/api/settings')).json()).strip_punctuation)()") is True
-                    assert await _eval("document.getElementById('translation-summary-tag').textContent") == "本地 · 繁中 · 去标点"
                     await _eval("document.getElementById('strip-punctuation').click()")
-                    for _ in range(40):
-                        if await _eval("(async () => (await (await fetch('/api/settings')).json()).strip_punctuation)()") is False:
-                            break
-                        await asyncio.sleep(0.05)
+                    assert await _wait_until(
+                        "!document.getElementById('strip-punctuation').disabled"
+                        " && document.getElementById('strip-punctuation').checked === false"
+                        " && document.getElementById('translation-summary-tag').textContent === '本地 · 繁中'"
+                    ) is True
                     assert await _eval("(async () => (await (await fetch('/api/settings')).json()).strip_punctuation)()") is False
-                    assert await _eval("document.getElementById('translation-summary-tag').textContent") == "本地 · 繁中"
 
                     t0 = await _eval("document.documentElement.dataset.theme || 'light'")
                     await _eval("document.getElementById('btn-theme-toggle').click()")
@@ -487,11 +495,10 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                         "  el.checked = true; el.dispatchEvent(new Event('change', {bubbles:true}));"
                         "})()"
                     )
-                    for _ in range(40):
-                        if await _eval("document.getElementById('proxy-status-tag').textContent === '国内镜像'"):
-                            break
-                        await asyncio.sleep(0.1)
-                    assert await _eval("document.getElementById('proxy-status-tag').textContent") == "国内镜像"
+                    assert await _wait_until(
+                        "!document.getElementById('cn-mirror-enabled').disabled"
+                        " && document.getElementById('proxy-status-tag').textContent === '国内镜像'"
+                    ) is True
                     assert await _eval("document.getElementById('proxy-status-tag').dataset.on") == "on"
                     await _eval(
                         "(() => {"
@@ -499,11 +506,10 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                         "  el.checked = false; el.dispatchEvent(new Event('change', {bubbles:true}));"
                         "})()"
                     )
-                    for _ in range(40):
-                        if await _eval("document.getElementById('proxy-status-tag').textContent === '未启用'"):
-                            break
-                        await asyncio.sleep(0.1)
-                    assert await _eval("document.getElementById('proxy-status-tag').textContent") == "未启用"
+                    assert await _wait_until(
+                        "!document.getElementById('cn-mirror-enabled').disabled"
+                        " && document.getElementById('proxy-status-tag').textContent === '未启用'"
+                    ) is True
 
                     # Verify selecting a model from combobox marks translation settings dirty.
                     await _eval(
@@ -659,13 +665,11 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
 
                     # Click drop-zone -> remove single pending item -> re-add -> submit with dirty glossary auto-flush.
                     await _eval("document.getElementById('drop-zone').click()")
-                    await asyncio.sleep(0.25)
-                    assert await _eval("document.querySelectorAll('.pending-remove-btn').length") == 1
+                    assert await _wait_until("document.querySelectorAll('.pending-remove-btn').length === 1") is True
                     await _eval("document.querySelector('.pending-remove-btn').click()")
                     assert await _eval("document.getElementById('btn-submit').disabled") is True
                     await _eval("document.getElementById('drop-zone').click()")
-                    await asyncio.sleep(0.25)
-                    assert await _eval("document.getElementById('btn-submit').disabled") is False
+                    assert await _wait_until("!document.getElementById('btn-submit').disabled") is True
                     await _eval(
                         "const g = document.getElementById('api-glossary');"
                         "g.value = 'テスト-测试'; g.dispatchEvent(new Event('input', {bubbles:true}));"
@@ -685,8 +689,7 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
 
                     # Verify completed card `···` archive menu: quick re-export bilingual, save-as modal, and retranslate.
                     await _eval("document.querySelector('.job-more-btn').click()")
-                    await asyncio.sleep(0.15)
-                    assert await _eval("Boolean(document.querySelector('.job-more-menu'))") is True
+                    assert await _wait_until("Boolean(document.querySelector('.job-more-menu'))") is True
                     await _eval("document.querySelector('[data-menu-action=\"export-bilingual\"]').click()")
                     for _ in range(40):
                         if (tmp_path / "sample-a.srt").is_file() and "おはよう\n早安" in (tmp_path / "sample-a.srt").read_text(encoding="utf-8"):
@@ -696,7 +699,7 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
 
                     save_as_dir = tmp_path / "e2e_save_as"
                     await _eval("document.querySelector('.job-more-btn').click()")
-                    await asyncio.sleep(0.1)
+                    assert await _wait_until("Boolean(document.querySelector('[data-menu-action=\"export-save-as\"]'))") is True
                     await _eval("document.querySelector('[data-menu-action=\"export-save-as\"]').click()")
                     assert await _eval("!document.getElementById('reexport-modal').hidden") is True
                     await _eval(
@@ -712,7 +715,7 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
 
                     # Open MKV soft-subtitle mux modal via `···` menu, switch to dual tracks, check layout, and close.
                     await _eval("document.querySelector('.job-more-btn').click()")
-                    await asyncio.sleep(0.1)
+                    assert await _wait_until("Boolean(document.querySelector('[data-menu-action=\"mux-mkv\"]'))") is True
                     await _eval("document.querySelector('[data-menu-action=\"mux-mkv\"]').click()")
                     assert await _eval("!document.getElementById('mux-modal').hidden") is True
                     assert await _eval("document.getElementById('mux-output-dir').value") == ""
@@ -721,11 +724,10 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                     assert await _eval("document.getElementById('mux-mode').value") == "dual"
                     assert await _eval("!document.getElementById('mux-mode-hint').hidden") is True
                     await _eval("document.getElementById('btn-mux-cancel').click()")
-                    await asyncio.sleep(0.1)
-                    assert await _eval("document.getElementById('mux-modal').hidden") is True
+                    assert await _wait_until("document.getElementById('mux-modal').hidden") is True
 
                     await _eval("document.querySelector('.job-more-btn').click()")
-                    await asyncio.sleep(0.1)
+                    assert await _wait_until("Boolean(document.querySelector('[data-menu-action=\"retranslate\"]'))") is True
                     await _eval("document.querySelector('[data-menu-action=\"retranslate\"]').click()")
                     for _ in range(40):
                         if await _eval("document.querySelectorAll('.status-pill.done').length") == 2:
@@ -735,7 +737,7 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
 
                     # Re-submit sample-a.mp4 while sample-a.srt exists -> conflict modal opens -> pick rename -> completes cleanly.
                     await _eval("document.getElementById('drop-zone').click()")
-                    await asyncio.sleep(0.2)
+                    assert await _wait_until("!document.getElementById('btn-submit').disabled") is True
                     await _eval("document.getElementById('btn-submit').click()")
                     for _ in range(40):
                         if await _eval("!document.getElementById('conflict-modal').hidden"):

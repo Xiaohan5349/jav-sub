@@ -446,14 +446,14 @@ def create_app(
 
     @app.post("/api/jobs/pause-all")
     async def pause_all_jobs(response: Response) -> dict[str, Any]:
-        res = rt().pause_all_jobs()
+        res = await asyncio.to_thread(rt().pause_all_jobs)
         for k, v in _state_headers(res["epoch"], res["revision"]).items():
             response.headers[k] = v
         return res
 
     @app.post("/api/jobs/resume-all")
     async def resume_all_jobs(response: Response) -> dict[str, Any]:
-        res = rt().resume_all_jobs()
+        res = await asyncio.to_thread(rt().resume_all_jobs)
         for k, v in _state_headers(res["epoch"], res["revision"]).items():
             response.headers[k] = v
         return res
@@ -560,7 +560,7 @@ def create_app(
     async def move_job_next(job_id: str, response: Response) -> dict[str, Any]:
         r = rt()
         try:
-            updated = r.move_job_next(job_id)
+            updated = await asyncio.to_thread(r.move_job_next, job_id)
         except KeyError as exc:
             raise HTTPException(404, "找不到该任务") from exc
         except ValueError as exc:

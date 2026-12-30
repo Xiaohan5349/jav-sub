@@ -1212,6 +1212,52 @@ def _build_category_plans(
                 pass
         if mux_idle:
             temp_rules.append(_ScopedRule(paths.mux_tmp_dir, paths.mux_tmp_dir, "all_keep_root"))
+    if paths.prefetch_tmp_dir.is_dir() and not has_reparse_point_between(
+        paths.prefetch_tmp_dir, workspace_root=paths.root
+    ):
+        prefetch_idle = True
+        if paths.prefetch_lock_path.exists():
+            try:
+                from filelock import FileLock, Timeout
+
+                pf_probe = FileLock(str(paths.prefetch_lock_path), timeout=0.0)
+                pf_probe.acquire()
+                pf_probe.release()
+            except Timeout:
+                prefetch_idle = False
+            except OSError:
+                pass
+        if prefetch_idle:
+            keep_pf = protection.protected_tmp_ids | protection.failed_tmp_ids
+            try:
+                for sess_entry in sorted(os.scandir(paths.prefetch_tmp_dir), key=lambda e: e.name):
+                    sess_path = Path(sess_entry.path)
+                    if is_reparse_point(sess_path):
+                        continue
+                    if not sess_entry.is_dir(follow_symlinks=False):
+                        temp_rules.append(_ScopedRule(sess_path, paths.prefetch_tmp_dir, "all_rm_root"))
+                        continue
+                    has_protected_child = False
+                    removable_children: list[Path] = []
+                    try:
+                        for item_entry in sorted(os.scandir(sess_path), key=lambda e: e.name):
+                            item_path = Path(item_entry.path)
+                            if is_reparse_point(item_path):
+                                has_protected_child = True
+                                continue
+                            if item_entry.name in keep_pf:
+                                has_protected_child = True
+                                continue
+                            removable_children.append(item_path)
+                    except OSError:
+                        continue
+                    if not has_protected_child:
+                        temp_rules.append(_ScopedRule(sess_path, paths.prefetch_tmp_dir, "all_rm_root"))
+                    else:
+                        for child_path in removable_children:
+                            temp_rules.append(_ScopedRule(child_path, paths.prefetch_tmp_dir, "all_rm_root"))
+            except OSError:
+                pass
     pending_update = paths.updates_tmp_dir / "pending-update.json"
     if (
         paths.updates_tmp_dir.is_dir()

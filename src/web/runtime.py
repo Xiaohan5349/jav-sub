@@ -56,6 +56,7 @@ from core.store import (
     plan_batch_outputs,
 )
 from core.updater import UpdateManager
+from pipeline.prefetch import AudioScheduler, PrefetchCandidate
 from pipeline.publisher import (
     build_job_subtitles_payload,
     reexport_from_generation,
@@ -93,12 +94,18 @@ class WebRuntime:
             self.paths.web_db_path,
             recover_interrupted=peer_probe.active_peer_count() == 0,
         )
+        self.prefetch = AudioScheduler(
+            self.paths,
+            event_bus=self.event_bus,
+            candidate_provider=self._prefetch_candidates,
+        )
         self.runner = PipelineRunner(
             self.paths,
             self.settings,
             self.store,
             gpu=self.gpu,
             event_bus=self.event_bus,
+            prefetch_manager=self.prefetch,
         )
 
         self._mutation_lock = threading.RLock()
@@ -160,6 +167,43 @@ class WebRuntime:
             )
             self._worker_thread.start()
 
+    def _prefetch_candidates(self) -> list[PrefetchCandidate]:
+        # Invoked on AudioScheduler's single-writer thread: never acquire `_mutation_lock`
+        # here to preserve strict lock ordering (`_mutation_lock` -> `AudioScheduler`).
+        if (
+            self._closed
+            or self._storage_cleaning
+            or (bool(self._pausing_job_ids) and not self._resume_after_pause)
+            or self._worker_thread is None
+        ):
+            return []
+        try:
+            queued = self.store.list_queued_jobs(limit=16)
+        except Exception:
+            return []
+        if not queued:
+            return []
+        base_snap = self.settings.current()
+        cands: list[PrefetchCandidate] = []
+        for j in queued:
+            vpath = Path(str(j["video_path"]))
+            job_snap = base_snap.with_overrides(
+                TRANSLATION_BACKEND=j["backend"],
+                TARGET_LANG=j["target_lang"],
+                TRANSLATION_MAX_WORKERS=j["max_workers"],
+            )
+            cands.append(
+                PrefetchCandidate(
+                    key=str(j["job_id"]),
+                    video_path=vpath,
+                    snapshot=job_snap,
+                    job_kind=str(j.get("job_kind") or "video"),
+                    has_generation=bool(str(j.get("generation_dir") or "").strip()),
+                    display_name=vpath.name,
+                )
+            )
+        return cands
+
     def save_settings_guarded(self, updates: dict[str, Any]) -> Any:
         """Persist settings while serializing against active storage cleanup / workspace maintenance."""
         with self._mutation_lock:
@@ -212,6 +256,7 @@ class WebRuntime:
             mux_t = self._mux_thread
         if mux_ev is not None:
             mux_ev.set()
+        self.prefetch.shutdown()
         if self._worker_thread is not None and self._worker_thread.is_alive():
             self._worker_thread.join(timeout=4.0)
         if mux_t is not None and mux_t.is_alive():
@@ -247,6 +292,8 @@ class WebRuntime:
             return (False, "正在封装 MKV 软字幕，请等待完成或取消后再更新。")
         if self.store.has_active_jobs():
             return (False, "队列中仍有未结束的任务，请完成或取消后再更新。")
+        if self.prefetch.has_active_workers():
+            return (False, "后台音频预提取正在进行，请稍候或暂停队列后再更新。")
         if self.instance_lock is not None and self.instance_lock.active_peer_count() > 0:
             return (False, "同目录下还有其他正在运行的 jav-sub 窗口，请先关闭后再升级。")
         return (True, "")
@@ -284,6 +331,15 @@ class WebRuntime:
                 cancel_ev = threading.Event()
                 self._cancel_events[job_id] = cancel_ev
                 self._active_job_id = job_id
+                needs_audio = (
+                    str(claimed.get("job_kind") or "video") == "video"
+                    and not str(claimed.get("generation_dir") or "").strip()
+                )
+                self.prefetch.claim_foreground(job_id, needs_audio=needs_audio)
+                has_paused = self.store.has_paused_jobs()
+
+            if not has_paused and self.prefetch.is_paused():
+                self.prefetch.resume()
 
             def _is_pause_req(jid: str = job_id) -> bool:
                 with self._mutation_lock:
@@ -300,6 +356,7 @@ class WebRuntime:
             except Exception:
                 logger.exception("Unhandled error dispatching job %s", job_id)
             finally:
+                self.prefetch.release_foreground(job_id)
                 resumed_count = 0
                 resumed_rev = 0
                 should_resume = False
@@ -324,6 +381,7 @@ class WebRuntime:
                         logger.debug("ASR worker shutdown during pause ignored", exc_info=True)
                 if resumed_count > 0:
                     self._publish_queue_resync(resumed_rev, stage="resumed_all")
+                    self.prefetch.resume()
 
     def submit_jobs(self, requests: list[NewJobRequest]) -> tuple[list[str], int]:
         with self._queue_cv:
@@ -335,8 +393,11 @@ class WebRuntime:
                 raise AppError("MODEL_UPDATE_IN_PROGRESS", "正在更新语音识别模型，请等待完成后再提交任务。")
             force_paused: bool | None = True if (self._pausing_job_ids and not self._resume_after_pause) else None
             all_ids, new_ids, rev = self.store.submit_batch(requests, paused=force_paused)
+            active_now = self._active_job_id is not None
             if new_ids:
                 self._queue_cv.notify_all()
+        if new_ids and active_now and self._worker_thread is not None:
+            self.prefetch.update_queue()
         if len(new_ids) > 20:
             self._publish_queue_resync(rev, stage="submitted_batch")
         else:
@@ -984,7 +1045,10 @@ class WebRuntime:
             )
             if updated is None:
                 raise KeyError(job_id)
+            active_now = self._active_job_id is not None
             self._queue_cv.notify_all()
+        if active_now and self._worker_thread is not None:
+            self.prefetch.update_queue()
         self.event_bus.publish(
             AppEvent(
                 kind="job",
@@ -1010,6 +1074,7 @@ class WebRuntime:
                     ev.set()
             pausing_now = bool(self._pausing_job_ids)
             remote_running = any(rid != self._active_job_id for rid in running_ids)
+        self.prefetch.pause()
         if queued_cnt > 0 or pausing_now:
             self._publish_queue_resync(rev, stage="paused_all")
         msg = ""
@@ -1038,6 +1103,8 @@ class WebRuntime:
                 self._resume_after_pause = True
             self._queue_cv.notify_all()
             pausing_now = bool(self._pausing_job_ids) and not self._resume_after_pause
+        if not pausing_now:
+            self.prefetch.resume()
         if resumed > 0:
             self._publish_queue_resync(rev, stage="resumed_all")
         return {
@@ -1052,6 +1119,10 @@ class WebRuntime:
             updated = self.store.move_job_next(job_id)
             if updated is None:
                 raise KeyError(job_id)
+            active_now = self._active_job_id is not None
+        self.prefetch.mark_moved_next(job_id)
+        if active_now and self._worker_thread is not None:
+            self.prefetch.update_queue()
         rev = int(updated["revision"])
         self._publish_queue_resync(rev, stage="reordered")
         return updated
@@ -1074,8 +1145,21 @@ class WebRuntime:
                 action, updated = ("delete", None)
                 deleted, new_rev = self.store.delete_job(job_id)
                 is_active_branch = False
+            active_now = self._active_job_id is not None
+            should_resume_prefetch = (
+                is_active_branch
+                and not self._closed
+                and not self._storage_cleaning
+                and not self._pausing_job_ids
+                and not self.store.has_paused_jobs()
+            )
 
+        self.prefetch.cancel(job_id)
+        if should_resume_prefetch and self.prefetch.is_paused():
+            self.prefetch.resume()
         if is_active_branch:
+            if active_now and self._worker_thread is not None:
+                self.prefetch.update_queue()
             if updated is not None:
                 self.event_bus.publish(
                     AppEvent(
@@ -1126,6 +1210,8 @@ class WebRuntime:
             return (False, "正在读取或导出任务归档，请稍后再清理。")
         if self._active_job_id is not None or self._pausing_job_ids or self.store.has_inflight_jobs():
             return (False, "队列中仍有运行中或排队中的任务，请等待完成或先点击「全部暂停」后再清理。")
+        if self.prefetch.has_active_workers():
+            return (False, "后台音频预提取正在退出，请稍后再清理。")
         if self.updater.is_updating():
             return (False, "正在执行软件版本更新，请等待完成后再清理。")
         if self.model_updater.is_updating():
@@ -1202,7 +1288,9 @@ class WebRuntime:
     def _run_storage_cleanup(self, categories: list[str], model_item_ids: list[str], cleanup_seq: int) -> None:
         result: dict[str, Any]
         maint_lock = self.instance_lock if self.instance_lock is not None else WorkspaceInstanceLock(self.paths)
+        was_prefetch_paused = self.prefetch.is_paused()
         try:
+            self.prefetch.pause()
             with maint_lock.exclusive_maintenance(timeout_s=1.0):
                 if "asr_cache" in categories or model_item_ids:
                     try:
@@ -1232,11 +1320,20 @@ class WebRuntime:
             }
         finally:
             result["seq"] = cleanup_seq
+            should_resume_prefetch = False
             with self._queue_cv:
                 self._storage_cleaning = False
                 self._storage_last_result = result
                 status = self.storage_status()
+                should_resume_prefetch = (
+                    not self._closed
+                    and not was_prefetch_paused
+                    and not self._pausing_job_ids
+                    and not self.store.has_paused_jobs()
+                )
                 self._queue_cv.notify_all()
+            if should_resume_prefetch:
+                self.prefetch.resume()
             self.event_bus.publish(AppEvent(kind="storage", stage="finished", extra={"storage": status}))
             if model_item_ids and not result.get("error"):
                 try:

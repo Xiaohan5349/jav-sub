@@ -4,7 +4,7 @@
 
 [**⬇ 下载 Windows 发布包**](https://github.com/jaykwok/jav-sub/releases/latest/download/jav-sub-windows-x64.zip) · [版本说明](https://github.com/jaykwok/jav-sub/releases/latest) · [快速开始](#快速开始) · [翻译模式](#翻译模式) · [升级与模型更新](#升级与模型更新) · [常见问题](#常见问题)
 
-> **适用环境**：Windows 10/11 + NVIDIA（CUDA 13）、AMD（Vulkan）或 Intel Arc（Vulkan，实验性）独立显卡（**≥ 8 GB 显存**）。字幕默认保存到视频所在目录。
+> **适用环境**：Windows 10/11 + NVIDIA（CUDA 13）、AMD（Vulkan）或 Intel Arc（Vulkan）独立显卡（**≥ 8 GB 显存**）。字幕默认保存到视频所在目录。
 
 如果 `jav-sub` 对你有帮助，欢迎点击页面右上角的 **Star** 支持一下！
 
@@ -28,7 +28,7 @@
 | 项目 | 要求 |
 | --- | --- |
 | **系统** | Windows 10 / 11（64 位） |
-| **显卡** | NVIDIA（Turing 及以上支持 CUDA 13；GTX 10 等旧卡自动回退 Vulkan，实验性）、AMD（Vulkan）或 Intel Arc（Vulkan，实验性）独立显卡，**≥ 8 GB 显存** |
+| **显卡** | NVIDIA（Turing 及以上支持 CUDA 13；GTX 10 等旧卡自动回退 Vulkan，实验性）、AMD（Vulkan）或 Intel Arc（Vulkan）独立显卡，**≥ 8 GB 显存** |
 | **磁盘** | 解压到普通可写目录（勿放 `C:\Program Files`），预留约 **10 GB** 空间 |
 | **网络** | 首次装环境与下载模型需联网（支持一键开启国内镜像加速或配置代理）；API 翻译需联网 |
 

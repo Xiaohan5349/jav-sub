@@ -1858,3 +1858,206 @@ def test_audit_cli_workspace_busy_protocol_help_and_readonly_epoch(
     assert run_cli(["run", str(vid), "--json"], paths=ws) == 2
     err_run = json.loads(capsys.readouterr().out)
     assert err_run["ok"] is False and err_run["code"] == "WORKSPACE_BUSY"
+
+
+def test_cli_doctor_status_cancel_scope_and_runtime_only_prepare(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    import cli as cli_mod
+    from core import hub as hub_mod
+    from core.gpu import GpuDeviceInfo
+    from core.model_updater import AsrModelPairInfo
+
+    ws = WorkspacePaths(tmp_path / "cli_rt_consistency_ws")
+    ws.ensure_runtime_dirs()
+
+    fake_gpu = GpuDeviceInfo(
+        index=0,
+        name="AMD Radeon RX 7800 XT",
+        total_mb=16368,
+        used_mb=1568,
+        free_mb=14800,
+        driver_version="",
+        backend="vulkan",
+        vendor="amd",
+    )
+    monkeypatch.setattr(cli_mod, "find_media_tool", lambda name, _ws=None: tmp_path / f"{name}.exe")
+    monkeypatch.setattr(
+        cli_mod,
+        "select_runtime_spec",
+        lambda _snap, _ws=None, **_kw: (hub_mod.PINNED_VULKAN_RUNTIME, [fake_gpu]),
+    )
+    monkeypatch.setattr(
+        hub_mod,
+        "select_runtime_spec",
+        lambda _snap, _ws=None, **_kw: (hub_mod.PINNED_VULKAN_RUNTIME, [fake_gpu]),
+    )
+
+    # 1. External LLAMACPP_SERVER_PATH does NOT mark managed ASR runtime ready, and
+    #    `doctor` respects LLAMACPP_AUTO_DOWNLOAD=0 while keeping exit code semantics (0).
+    ext_srv = tmp_path / "external-llama-server.exe"
+    ext_srv.write_bytes(b"exe")
+    sm = SettingsManager(ws)
+    sm.save({"LLAMACPP_AUTO_DOWNLOAD": "0", "LLAMACPP_SERVER_PATH": str(ext_srv)})
+    snap = sm.current()
+    assert hub_mod.check_llama_runtime_ready(ws, snap, backend="vulkan") == (False, "missing_dir")
+    assert hub_mod.check_llama_runtime_ready(ws, snap, backend="vulkan", require_ggml_dlls=False) == (True, None)
+
+    assert run_cli(["doctor"], paths=ws) == 0
+    doc_out = capsys.readouterr().out
+    assert "未就绪（已关闭自动下载）" in doc_out
+    assert "首次使用时自动下载" not in doc_out
+
+    # 2. `models status` prints localized Chinese missing reason in text mode, raw code in JSON.
+    monkeypatch.setattr(
+        cli_mod,
+        "check_llama_runtime_ready",
+        lambda _ws, _snap, **_kw: (False, "missing_ggml_dlls"),
+    )
+    assert run_cli(["models", "status"], paths=ws) == 0
+    status_txt = capsys.readouterr().out
+    assert "缺少 GGML 推理动态库" in status_txt
+    assert "missing_ggml_dlls" not in status_txt
+
+    assert run_cli(["models", "status", "--json"], paths=ws) == 0
+    status_json = json.loads(capsys.readouterr().out)
+    assert status_json["runtime"]["ready"] is False
+    assert status_json["runtime"]["missing_reason"] == "missing_ggml_dlls"
+
+    # 3. `models prepare` checks cancel_event between stages even when subsequent models hit cache.
+    sm.save({"LLAMACPP_AUTO_DOWNLOAD": "1", "LLAMACPP_SERVER_PATH": ""})
+
+    def _cancel_during_runtime(p: WorkspacePaths, _s, **kw):
+        kw["cancel_event"].set()
+        return p.runtime_llama_dir
+
+    asr_called: list[bool] = []
+    monkeypatch.setattr(cli_mod, "ensure_llama_runtime", _cancel_during_runtime)
+    monkeypatch.setattr(
+        cli_mod,
+        "ensure_asr_model_pair",
+        lambda p, _s, **_kw: (
+            asr_called.append(True),
+            AsrModelPairInfo("repo", "m.gguf", "p.gguf", p.models_dir / "m.gguf", p.models_dir / "p.gguf", "a", "b"),
+        )[1],
+    )
+    assert run_cli(["models", "prepare", "--json"], paths=ws) == 130
+    cancel_env = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert cancel_env["ok"] is False and cancel_env["code"] == "CANCELLED"
+    assert asr_called == []
+
+    # 4. `models prepare` human-readable completion message reflects prepared scope.
+    monkeypatch.setattr(cli_mod, "ensure_llama_runtime", lambda p, _s, **_kw: p.runtime_llama_dir)
+    monkeypatch.setattr(
+        cli_mod,
+        "resolve_gguf_files",
+        lambda p, *_a, **_kw: [p.models_dir / "llm.gguf"],
+    )
+    assert run_cli(["models", "prepare", "--ja-only"], paths=ws) == 0
+    ja_out = capsys.readouterr().out
+    assert "运行库与语音识别模型已准备就绪。" in ja_out
+    assert "本地翻译模型" not in ja_out
+
+    assert run_cli(["models", "prepare"], paths=ws) == 0
+    full_out = capsys.readouterr().out
+    assert "运行库、语音识别与本地翻译模型已全部准备就绪。" in full_out
+
+    # 5. `models prepare --runtime-only`: mutual exclusion + fresh install avoids double-probe +
+    #    already-installed path runs GGML verification once without downloading models.
+    assert run_cli(["models", "prepare", "--runtime-only", "--ja-only", "--json"], paths=ws) == 2
+    err_ja = json.loads(capsys.readouterr().out)
+    assert err_ja["ok"] is False and err_ja["code"] == "INVALID_ARGS"
+
+    assert run_cli(["models", "prepare", "--runtime-only", "--backend", "llamacpp", "--json"], paths=ws) == 2
+    err_bk = json.loads(capsys.readouterr().out)
+    assert err_bk["ok"] is False and err_bk["code"] == "INVALID_ARGS"
+
+    fake_dev = {
+        "name": "Vulkan0",
+        "description": "AMD Radeon RX 7800 XT",
+        "backend": "vulkan",
+        "total_mb": 16368,
+        "free_mb": 14800,
+    }
+    verify_calls: list[tuple[Path, str]] = []
+    monkeypatch.setattr(
+        cli_mod,
+        "ensure_asr_model_pair",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("runtime-only must not prepare ASR")),
+    )
+    monkeypatch.setattr(
+        cli_mod,
+        "resolve_gguf_files",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("runtime-only must not prepare LLM")),
+    )
+    monkeypatch.setattr(
+        cli_mod,
+        "verify_llama_runtime_devices",
+        lambda rdir, _snap, *, backend: (verify_calls.append((rdir, backend)), [fake_dev])[1],
+    )
+
+    # Fresh install populates `probe_devices_out` -> no redundant second probe.
+    def _fresh_install(p: WorkspacePaths, _s, **kw):
+        kw["probe_devices_out"].append(fake_dev)
+        return p.runtime_llama_dir
+
+    monkeypatch.setattr(cli_mod, "ensure_llama_runtime", _fresh_install)
+    assert run_cli(["models", "prepare", "--runtime-only", "--set", "GPU_BACKEND=vulkan", "--json"], paths=ws) == 0
+    rt_fresh = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert rt_fresh["ok"] is True and rt_fresh["runtime_only"] is True
+    assert rt_fresh["gpu_backend"] == "vulkan"
+    assert rt_fresh["devices"][0]["name"] == "Vulkan0"
+    assert rt_fresh["asr"]["prepared"] is False and rt_fresh["local_llm"]["prepared"] is False
+    assert verify_calls == []
+
+    # Already-installed runtime does not populate `probe_devices_out` -> verifies once and prints devices.
+    captured_selected: list[object] = []
+
+    def _existing_rt(p: WorkspacePaths, _s, **kw):
+        captured_selected.append(kw.get("selected_runtime"))
+        return p.runtime_llama_dir
+
+    monkeypatch.setattr(cli_mod, "ensure_llama_runtime", _existing_rt)
+    assert run_cli(["models", "prepare", "--runtime-only"], paths=ws) == 0
+    rt_txt = capsys.readouterr().out
+    assert "本地 Vulkan 推理运行库自检通过" in rt_txt
+    assert "AMD Radeon RX 7800 XT" in rt_txt
+    assert verify_calls == [(ws.runtime_llama_dir, "vulkan")]
+    assert captured_selected and captured_selected[0] == (hub_mod.PINNED_VULKAN_RUNTIME, [fake_gpu])
+
+    # 6. Typo in `--set GPU_BACKEND=...` is rejected; mixed-case values normalize cleanly to lowercase.
+    assert run_cli(["models", "prepare", "--runtime-only", "--set", "GPU_BACKEND=vulakn", "--json"], paths=ws) == 2
+    err_gpu = json.loads(capsys.readouterr().out)
+    assert err_gpu["ok"] is False and err_gpu["code"] == "INVALID_ARGS"
+    assert cli_mod._parse_set_pairs(["GPU_BACKEND=Vulkan"]) == {"GPU_BACKEND": "vulkan"}
+    assert cli_mod._parse_set_pairs(["GPU_BACKEND=CUDA"]) == {"GPU_BACKEND": "cuda"}
+    assert sm.current().with_overrides(**cli_mod._parse_set_pairs(["GPU_BACKEND=Vulkan"])).get("GPU_BACKEND") == "vulkan"
+    assert sm.current().with_overrides(**cli_mod._parse_set_pairs(["GPU_BACKEND=CUDA"])).get("GPU_BACKEND") == "cuda"
+
+    # 7. Real `ensure_llama_runtime` honors `selected_runtime` without re-probing hardware.
+    hub_probe_calls: list[int] = []
+    monkeypatch.setattr(
+        hub_mod,
+        "select_runtime_spec",
+        lambda *_a, **_kw: (hub_probe_calls.append(1), (hub_mod.PINNED_CUDA13_RUNTIME, []))[1],
+    )
+    monkeypatch.setattr(hub_mod, "_runtime_missing_reason", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cli_mod, "ensure_llama_runtime", hub_mod.ensure_llama_runtime)
+    verify_calls.clear()
+    assert run_cli(["models", "prepare", "--runtime-only", "--json"], paths=ws) == 0
+    rt_reused = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert rt_reused["ok"] is True and rt_reused["gpu_backend"] == "vulkan"
+    assert hub_probe_calls == []
+    assert verify_calls == [(ws.runtime_llama_dir, "vulkan")]
+
+    # 8. Ctrl+C followed by a FatalCudaError timeout still exits as CANCELLED (130), not CUDA_FATAL (4).
+    from core.errors import FatalCudaError
+
+    def _cancel_then_timeout(_p: WorkspacePaths, _s, **kw):
+        kw["cancel_event"].set()
+        raise FatalCudaError("本地 Vulkan 推理运行库设备自检超时（>45s）")
+
+    monkeypatch.setattr(cli_mod, "ensure_llama_runtime", _cancel_then_timeout)
+    assert run_cli(["models", "prepare", "--runtime-only", "--json"], paths=ws) == 130
+    cancel_timeout = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert cancel_timeout["ok"] is False and cancel_timeout["code"] == "CANCELLED"

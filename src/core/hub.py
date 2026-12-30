@@ -819,15 +819,37 @@ def _runtime_missing_reason(
     return None
 
 
+_RUNTIME_MISSING_REASON_LABELS: dict[str, str] = {
+    "missing_dir": "尚未下载",
+    "missing_server": "缺少 llama-server 可执行文件",
+    "corrupt_meta": "安装元数据损坏",
+    "version_mismatch": "运行库版本不匹配",
+    "backend_mismatch": "与当前 GPU 后端不匹配",
+    "missing_ggml_dlls": "缺少 GGML 推理动态库",
+    "missing_cudart": "缺少 CUDA 运行时组件 (cudart)",
+    "missing_explicit_server": "指定的外部 llama-server 不存在",
+}
+
+
+def describe_runtime_missing_reason(reason: str | None) -> str:
+    code = str(reason or "").strip()
+    if not code:
+        return "需下载"
+    return _RUNTIME_MISSING_REASON_LABELS.get(code, code)
+
+
 def check_llama_runtime_ready(
     paths: WorkspacePaths,
     snapshot: ConfigSnapshot,
     *,
     backend: str | None = None,
+    require_ggml_dlls: bool = True,
 ) -> tuple[bool, str | None]:
     explicit = snapshot.raw("LLAMACPP_SERVER_PATH", "").strip()
-    if explicit:
+    if explicit and not require_ggml_dlls:
         p = Path(explicit).expanduser()
+        if not p.is_absolute():
+            p = paths.root / p
         if p.is_dir():
             exe = _server_exe_in_dir(p)
             return (exe is not None, None if exe else "missing_explicit_server")
@@ -839,9 +861,32 @@ def check_llama_runtime_ready(
     reason = _runtime_missing_reason(
         paths.runtime_llama_dir,
         backend=eff_backend,
-        require_ggml_dlls=True,
+        require_ggml_dlls=require_ggml_dlls,
     )
     return (reason is None, reason)
+
+
+def verify_llama_runtime_devices(
+    runtime_dir: Path,
+    snapshot: ConfigSnapshot,
+    *,
+    backend: str,
+) -> list[dict[str, Any]]:
+    """Run GGML discrete GPU self-check against `runtime_dir` and raise FatalCudaError if none found."""
+    discrete_devs, _primary_dev = probe_ggml_discrete_gpus(
+        runtime_dir,
+        backend=backend,
+        allow_non_amd_vulkan=allow_all_vulkan_discrete_devices(snapshot),
+    )
+    if not discrete_devs:
+        if backend == "vulkan":
+            raise FatalCudaError(
+                "本地 Vulkan 推理运行库未能识别到可用的 Vulkan 独立显卡，请更新显卡驱动。"
+            )
+        raise FatalCudaError(
+            "本地 CUDA 推理运行库未能识别到 NVIDIA GPU，请更新显卡驱动（需支持 CUDA 13）。"
+        )
+    return discrete_devs
 
 
 def probe_ggml_discrete_gpus(
@@ -863,10 +908,14 @@ def probe_ggml_discrete_gpus(
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=20,
+            timeout=45,
             env=env,
             **_no_window_kwargs(),
         )
+    except subprocess.TimeoutExpired as exc:
+        raise FatalCudaError(
+            f"本地 {backend_label} 推理运行库设备自检超时（>{45}s），可能受显卡驱动或安全软件扫描影响，请稍后重试或更新显卡驱动。"
+        ) from exc
     except (OSError, subprocess.SubprocessError) as exc:
         raise FatalCudaError(f"无法启动本地 {backend_label} 推理运行库设备自检：{exc}") from exc
 
@@ -1186,6 +1235,8 @@ def ensure_llama_runtime(
     require_ggml_dlls: bool = True,
     cancel_event: threading.Event | None = None,
     on_status: Callable[[str], None] | None = None,
+    probe_devices_out: list[dict[str, Any]] | None = None,
+    selected_runtime: tuple[PinnedRuntimeSpec, list[GpuDeviceInfo]] | None = None,
 ) -> Path:
     """Return verified directory holding `llama-server` + `ggml*.dll` for active CUDA or Vulkan backend."""
     global _RUNTIME_INSTALLING
@@ -1201,7 +1252,9 @@ def ensure_llama_runtime(
 
     runtime_dir = paths.runtime_llama_dir
     pref = resolve_gpu_backend_preference(snapshot)
-    spec, detected_gpus = select_runtime_spec(snapshot, paths)
+    spec, detected_gpus = (
+        selected_runtime if selected_runtime is not None else select_runtime_spec(snapshot, paths)
+    )
     backend_label = spec.display_name
 
     waited_bg = False
@@ -1230,7 +1283,7 @@ def ensure_llama_runtime(
         if not snapshot.get("LLAMACPP_AUTO_DOWNLOAD", True):
             raise AppError(
                 "RUNTIME_MISSING",
-                f"本地 {backend_label} 推理运行库尚未就绪（{reason}），且已禁用自动下载（LLAMACPP_AUTO_DOWNLOAD=0）。",
+                f"本地 {backend_label} 推理运行库尚未就绪（{describe_runtime_missing_reason(reason)}），且已禁用自动下载（LLAMACPP_AUTO_DOWNLOAD=0）。",
             )
         _RUNTIME_INSTALLING = True
 
@@ -1340,35 +1393,17 @@ def ensure_llama_runtime(
                     )
                 _extract_zip_flat_or_safe(cudart_zip, stage_extract)
 
-        # Clean downloaded archives only after all required zips succeeded & extracted.
-        core_zip.unlink(missing_ok=True)
-        if cudart_zip is not None:
-            cudart_zip.unlink(missing_ok=True)
-        try:
-            if download_dir.is_dir() and not any(download_dir.iterdir()):
-                download_dir.rmdir()
-        except OSError:
-            pass
-
         exe = _server_exe_in_dir(stage_extract)
         if exe is None:
             raise AppError("RUNTIME_INVALID", "解压后的运行库缺少 llama-server 可执行文件。")
 
         if on_status is not None:
             on_status(f"正在自检本地 {backend_label} 推理运行库...")
-        discrete_devs, _primary_dev = probe_ggml_discrete_gpus(
+        discrete_devs = verify_llama_runtime_devices(
             stage_extract,
+            snapshot,
             backend=spec.backend,
-            allow_non_amd_vulkan=allow_all_vulkan_discrete_devices(snapshot),
         )
-        if not discrete_devs:
-            if spec.backend == "vulkan":
-                raise FatalCudaError(
-                    "本地 Vulkan 推理运行库未能识别到可用的 Vulkan 独立显卡，请更新显卡驱动。"
-                )
-            raise FatalCudaError(
-                "本地 CUDA 推理运行库未能识别到 NVIDIA GPU，请更新显卡驱动（需支持 CUDA 13）。"
-            )
         devices = [
             f"{d['name']}: {d['description']} ({d['total_mb']} MiB, {d['free_mb']} MiB free)"
             for d in discrete_devs
@@ -1398,6 +1433,18 @@ def ensure_llama_runtime(
             raise
         if backup_dir is not None and backup_dir.exists():
             shutil.rmtree(backup_dir, ignore_errors=True)
+        # Best-effort cleanup of downloaded archives only after self-check and atomic install succeeded,
+        # so a failed self-check can retry without re-downloading and a transient AV lock never fails install.
+        try:
+            core_zip.unlink(missing_ok=True)
+            if cudart_zip is not None:
+                cudart_zip.unlink(missing_ok=True)
+            if download_dir.is_dir() and not any(download_dir.iterdir()):
+                download_dir.rmdir()
+        except OSError as exc:
+            logger.debug("Post-install runtime archive cleanup skipped: %s", exc)
+        if probe_devices_out is not None:
+            probe_devices_out.extend(discrete_devs)
         return runtime_dir
     finally:
         if proc_lock_acquired and proc_lock is not None:
@@ -1431,6 +1478,7 @@ def start_llama_runtime_prefetch(
             return
 
         def _worker() -> None:
+            backend_label = fast_spec.display_name
             try:
                 spec, detected_gpus = select_runtime_spec(snapshot, paths, probe_hardware=True)
                 ready, _ = check_llama_runtime_ready(paths, snapshot, backend=spec.backend)
@@ -1457,10 +1505,24 @@ def start_llama_runtime_prefetch(
                 ensure_llama_runtime(paths, snapshot, on_status=_report)
                 if event_bus is not None:
                     event_bus.publish(
-                        AppEvent(kind="log", message=f"本地 {backend_label} 推理运行库已准备就绪。", level="info")
+                        AppEvent(
+                            kind="log",
+                            message=(
+                                f"本地 {backend_label} 推理运行库已准备就绪，可添加任务"
+                                "（语音识别与翻译模型将在首次使用时自动下载）。"
+                            ),
+                            level="info",
+                        )
                     )
             except Exception as exc:
                 logger.info("Background llama-cpp runtime prefetch deferred: %s", exc)
+                if event_bus is not None:
+                    if isinstance(exc, AppError):
+                        detail = redact_sensitive_text(exc.user_message)
+                        msg = f"后台准备本地 {backend_label} 推理运行库未完成：{detail}"
+                    else:
+                        msg, _ = format_network_error(exc, action=f"后台准备本地 {backend_label} 推理运行库")
+                    event_bus.publish(AppEvent(kind="log", message=msg, level="warn"))
 
         _PREFETCH_THREAD = threading.Thread(
             target=_worker,
