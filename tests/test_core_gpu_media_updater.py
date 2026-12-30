@@ -3532,6 +3532,7 @@ def test_windows_system32_fallbacks_when_path_missing_and_na_memory_tolerance(
 
     monkeypatch.setattr(paths_mod.shutil, "which", lambda _name: None)
     monkeypatch.setenv("SystemRoot", str(fake_win))
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
 
     assert gpu_mod.find_nvidia_smi() == str(fake_nvsmi)
     assert paths_mod.find_windows_system_exe("taskkill") == str(fake_taskkill)
