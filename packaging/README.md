@@ -38,7 +38,7 @@ powershell -ExecutionPolicy Bypass -File packaging/build_setup.ps1 -Clean -Ffmpe
 `jav-sub-windows-x64.zip` 解压后顶层为 `jav-sub/`，包含：
 
 - `jav-sub.exe`：由 `packaging/jav-sub-setup.spec` 编译的纯标准库无黑窗 GUI 启动器与升级器（首次安装或出错时按需弹出控制台）
-- `jav-sub-cli.cmd`：命令行与双击自检抢救入口（`--doctor`、`--update`、`run` 等）
+- `jav-sub-cli.cmd`：命令行与双击自检抢救入口（`--doctor`、`run` 等）
 - `bin/`：随包内置的 `ffmpeg.exe` 与 `ffprobe.exe`（及配套 DLL）
 - `launcher.py`、`pyproject.toml`、`uv.lock`、`src/`：应用源码与锁定依赖清单
 - `README.txt`：随包附带的使用说明（来自 `packaging/setup-readme.txt`）

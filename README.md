@@ -147,7 +147,7 @@ uv sync --frozen
 
 使用自己打的安装包时，更新源码后重新打包，把新压缩包里 `jav-sub` 文件夹的全部内容复制到旧目录，选择 **替换同名文件**。
 
-> **不要运行 `jav-sub-cli.cmd --update`**：它会下载上游 jav-sub 的安装包，覆盖本分支的界面和功能。
+> 在线升级和 `jav-sub-cli.cmd --update` 已停用，避免上游 jav-sub 的安装包覆盖本分支。`subsakura-m2` 及更早版本打的安装包仍会执行这条命令，请不要在旧包里运行。
 >
 > **升级保留**：`.venv`、`.python\`、`models\`、`config\`、`outputs\`、`cache\` 和已导出字幕均自动保留。手动覆盖时不要把压缩包里的 `jav-sub` 文件夹整层放进旧目录，以免形成嵌套目录。
 

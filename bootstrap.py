@@ -1550,7 +1550,7 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     parser = argparse.ArgumentParser(prog="jav-sub", description="jav-sub 启动与安装引导器")
-    parser.add_argument("--update", action="store_true", help="检查并在线升级到最新稳定版")
+    parser.add_argument("--update", action="store_true", help="已停用，请更新源码后重新打包")
     parser.add_argument("--doctor", action="store_true", help="自检并修复运行环境")
     parser.add_argument("--keep-console", action="store_true", help="窗口打开后保留命令行窗口")
     parser.add_argument("--no-window", action="store_true", help="仅启动本地 HTTP/SSE 服务，不打开桌面窗口")
@@ -1560,6 +1560,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--reinstall", action="store_true", help="重新安装 .venv 运行环境")
     parser.add_argument("--install-only", action="store_true", help="仅完成安装/自检/更新后退出，不启动主窗口")
     args = parser.parse_args(raw_args)
+
+    # Upstream release packages would overwrite this fork; see the disabled /api/update routes.
+    if args.update:
+        _ensure_interactive_console()
+        print("已停用在线升级。请更新源码后重新打包，源码目录可直接使用 git pull。", file=sys.stderr, flush=True)
+        return 1
 
     try:
         if (ROOT / "tmp" / "updates" / PENDING_UPDATE_NAME).is_file():
@@ -1579,15 +1585,6 @@ def main(argv: list[str] | None = None) -> int:
         cn_mirror = resolve_cn_mirror_enabled(args.cn_mirror, cfg)
         if args.cn_mirror:
             save_cn_mirror_to_config(True, ROOT)
-
-        if args.update:
-            _ensure_interactive_console()
-            applied: list[bool] = []
-            rc = run_cli_online_update(ROOT, proxy_url=proxy, yes=args.yes, out_applied=applied)
-            if rc == 0 and applied and not args.install_only and FROZEN:
-                _release_allocated_console()
-                return relaunch_clean_executable(ROOT, [a for a in raw_args if a != "--update"])
-            return rc
 
         if args.doctor:
             _ensure_interactive_console()

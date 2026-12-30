@@ -3503,3 +3503,19 @@ def test_audit_p0_p1_error_redaction_hf_endpoint_and_trial_load_subprocess(
         assert stage_srt.is_file(), "Active mux staging dir must not be deleted while mux.lock is held"
     inst_lock._sweep_disposable_tmp(preserve_job_ids=set())
     assert not ws_mux.mux_tmp_dir.exists()
+
+@pytest.mark.parametrize("extra", [[], ["--yes"], ["--install-only", "--yes"]])
+def test_bootstrap_update_flag_is_disabled(extra, tmp_path, monkeypatch, capsys):
+    def unexpected(*_args, **_kwargs):
+        raise AssertionError("--update must not download, install or start anything")
+
+    for name in ("run_cli_online_update", "http_get_bytes", "sync_environment", "apply_pending_update_if_present"):
+        monkeypatch.setattr(bootstrap, name, unexpected)
+    root = tmp_path / "install"
+    root.mkdir()
+    monkeypatch.setattr(bootstrap, "ROOT", root)
+    monkeypatch.setattr(bootstrap, "_ensure_interactive_console", lambda: None)
+
+    assert bootstrap.main(["--update", *extra]) == 1
+    assert "已停用在线升级" in capsys.readouterr().err
+    assert list(root.iterdir()) == []
