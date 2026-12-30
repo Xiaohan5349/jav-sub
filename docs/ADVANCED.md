@@ -8,6 +8,8 @@
 
 ### 程序窗口打不开
 
+本节的 `jav-sub.exe` 和 `jav-sub-cli.cmd` 来自[自己打的安装包](../README.md#自己打包安装包)，从源码运行见 [从源码运行](#从源码运行)。
+
 `jav-sub.exe` 默认以无黑窗桌面方式启动；如需排查启动异常或使用命令行，请使用同目录的 `jav-sub-cli.cmd`。
 
 直接双击 `jav-sub-cli.cmd` 即可运行环境自检与修复，或在 PowerShell 中执行：
@@ -16,13 +18,13 @@
 .\jav-sub-cli.cmd --doctor
 ```
 
-自检会检查程序文件、FFmpeg、可用独立显卡（NVIDIA CUDA / AMD·Intel Vulkan）、推理运行库与 Python 依赖，缺少依赖时自动补装。若提示程序文件不完整，按 [升级与模型更新](../README.md#升级与模型更新) 将同版本压缩包重新覆盖一次即可。
+自检会检查程序文件、FFmpeg、可用独立显卡（NVIDIA CUDA / AMD·Intel Vulkan）、推理运行库与 Python 依赖，缺少依赖时自动补装。若提示程序文件不完整，按 [升级与模型更新](../README.md#升级与模型更新) 用自己打的同版本压缩包重新覆盖一次即可。
 
 启动器常用参数：
 
 | 参数 | 作用 |
 | --- | --- |
-| `--update` | 检查 GitHub Releases 最新稳定版并在线覆盖升级 |
+| `--update` | **不要使用**，会下载上游安装包并覆盖本分支 |
 | `--doctor` | 检查环境与依赖完整性，自动修复缺失依赖 |
 | `--keep-console` | 打开主窗口后保留控制台，便于查看实时日志 |
 | `--no-window` | 仅启动本地 HTTP / SSE 服务，不打开桌面窗口（用于外部工具对接） |
@@ -32,7 +34,7 @@
 | `--reinstall` | 重新安装 `.venv` 运行环境 |
 | `--install-only` | 仅执行安装、自检或升级，不打开主窗口 |
 
-发布包本身约 100 MB（内置 FFmpeg / FFprobe），装齐 Python 环境、推理运行库与默认模型后共占约 10 GB，请预留充足磁盘空间。
+安装包内置 FFmpeg / FFprobe，装齐 Python 环境、推理运行库与默认模型后共占约 10 GB，请预留充足磁盘空间。
 
 ### 下载慢或连接失败
 
@@ -72,13 +74,9 @@ models/
 
 > NVIDIA CUDA 用户需同时下载并解压同版本（`b12977`）的 `llama-b12977-bin-win-cuda-13.5-x64.zip` 与 `cudart-llama-bin-win-cuda-13.5-x64.zip` 到 `models/runtime/llama-cpp/`；AMD / Intel Arc / 旧款 N 卡用户解压 `llama-b12977-bin-win-vulkan-x64.zip` 即可。
 
-### 在线升级
+### 升级
 
-发布版支持在线一键升级（源码 Git 目录默认不覆盖更新，请直接使用 `git pull`）：
-
-- **自动检测**：启动时默认后台查询 GitHub 最新正式版（忽略草稿与预发布版本）。可在右上角版本号弹窗关闭「启动时自动检测新版本」，或在 `config/config.json` 中设置 `"JAV_SUB_DISABLE_UPDATE_CHECK": "1"`。
-- **轻量更新**：点击升级或运行 `jav-sub-cli.cmd --update` 时，若本机 `bin/`（FFmpeg 组件）SHA-256 与新版 `release-manifest.json` 一致，会自动仅下载不含 `bin/` 的 `jav-sub-update.zip`（约 10 MB，支持跨任意版本直接升级）；组件缺失、变更或轻量包不可用时自动回退下载完整 `jav-sub-windows-x64.zip`。
-- **保留数据**：升级过程会自动校验安装包与文件清单，覆盖更新程序文件后自动重启，完整保留 `.venv`、`.python/`、`models/`、`config/`、`outputs/` 与 `cache/`。
+本分支停用了应用内的软件升级。用 `git pull` 更新源码，安装包需要重新打包，步骤见 [升级与模型更新](../README.md#升级与模型更新)。
 
 ### 语音识别模型可选更新
 
@@ -197,8 +195,8 @@ API 翻译与本地翻译均按批处理，遇到空译文、原文回显、假�
 ```powershell
 winget install --id Gyan.FFmpeg --exact
 
-git clone https://github.com/jaykwok/jav-sub.git
-cd jav-sub
+git clone https://github.com/Xiaohan5349/subsakura.git
+cd subsakura
 
 $env:PYTHONIOENCODING = "utf-8"
 uv venv
@@ -210,6 +208,6 @@ uv run --no-sync python launcher.py
 
 ## 反馈问题
 
-请在 [GitHub Issues](https://github.com/jaykwok/jav-sub/issues) 提交反馈，说明所用模式与复现步骤，并附上 `logs/` 中对应的 `.run.log`、`app-<PID>.log` 或 `asr-worker-*.log` 报错片段。
+本仓库没有开启 Issues。原版 jav-sub 也能复现的问题，请到 [上游 Issues](https://github.com/jaykwok/jav-sub/issues) 反馈，说明所用模式与复现步骤，并附上 `logs/` 中对应的 `.run.log`、`app-<PID>.log` 或 `asr-worker-*.log` 报错片段。
 
 > 提交反馈时请勿附带 API Key 或 `config/config.json`。

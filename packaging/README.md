@@ -1,6 +1,8 @@
 # Windows 发布包构建说明
 
-`jav-sub` 通过 `packaging/build_setup.ps1` 构建轻量级 Windows x64 ZIP 发布包（`jav-sub-windows-x64.zip`，约 100 MB）。
+`jav-sub` 通过 `packaging/build_setup.ps1` 构建 Windows x64 ZIP 安装包（`jav-sub-windows-x64.zip`，大小主要取决于所用的 FFmpeg）。文件名沿用上游，内容是本仓库的程序。
+
+打包需要 `uv` 和 FFmpeg，并先在仓库根目录运行 `uv sync --frozen`。
 
 ## CI 与发版检查
 
@@ -12,6 +14,15 @@ GitHub Actions 的 `Windows checks` 工作流在每次推送 `main`、提交 PR 
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File packaging/build_setup.ps1 -Clean -RequireClean
+```
+
+自己使用时可以去掉 `-RequireClean`，有未提交改动也能打包。
+
+FFmpeg 由 Scoop 安装时，脚本默认找到的是很小的转发程序，打进包里不能用，需要指定真正的文件：
+
+```powershell
+$ff = "$env:USERPROFILE\scoop\apps\ffmpeg\current\bin"
+powershell -ExecutionPolicy Bypass -File packaging/build_setup.ps1 -Clean -FfmpegExe "$ff\ffmpeg.exe" -FfprobeExe "$ff\ffprobe.exe"
 ```
 
 构建产物输出在 `dist/release-assets/release-<时间戳>-<编号>/` 目录下，包含 5 个文件（发版时需一并上传至 GitHub Release）：

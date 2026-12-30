@@ -3,7 +3,7 @@ jav-sub 安装与使用
 
 双击 jav-sub.exe 启动程序。首次运行会自动测速并询问是否开启国内镜像加速（输入 m）
 或配置本地代理（输入 y，自动保存到 config\config.json），随后自动装好运行环境
-（约 75 MB）并打开主窗口；中断后重新双击可续装。也可在控制台左侧「网络设置」随时开关。
+（约 75 MB）并打开主窗口；中断后重新双击可续装。也可在「高级设置 → 网络代理」随时开关。
 
 所需模型与本地推理运行库均按需自动下载到 models\（升级时全部保留）：
 * 推理运行库（llama.cpp）：NVIDIA 约 630 MB（CUDA），AMD / Intel Arc / 旧款 N 卡约 37 MB（Vulkan）
@@ -17,15 +17,11 @@ jav-sub 安装与使用
 升级到新版本
 ------------
 
-推荐方式（在线一键升级）：
-等待队列中未结束任务（含已暂停）完成或取消后，点击右上角高亮版本号中的「立即升级」，
-或在程序目录 PowerShell 运行：
+更新源码后重新打包，再手动覆盖。不要运行 jav-sub-cli.cmd --update，
+它会下载上游安装包并覆盖本分支。
 
-  jav-sub-cli.cmd --update
-
-手动覆盖方式（离线备用）：
 1. 关闭程序窗口。
-2. 打开新版压缩包，进入里面的 jav-sub 文件夹，全选内容复制到旧目录并替换同名文件。
+2. 打开新打的压缩包，进入里面的 jav-sub 文件夹，全选内容复制到旧目录并替换同名文件。
 3. 双击 jav-sub.exe（勿把 jav-sub 文件夹整层嵌套放进旧目录）。
 
 升级自动保留 .venv、.python\、models\、config\、outputs\、cache\ 与已导出字幕；
@@ -53,7 +49,6 @@ https://developer.microsoft.com/en-us/microsoft-edge/webview2/
 --------------
 
   jav-sub-cli.cmd                                 双击运行环境自检与修复
-  jav-sub-cli.cmd --update                        检查并在线覆盖升级到最新稳定版
   jav-sub-cli.cmd --doctor                        环境自检与依赖修复
   jav-sub-cli.cmd --keep-console                  打开窗口后保留控制台
   jav-sub-cli.cmd --no-window                     仅启动本地 HTTP + SSE 服务（不打开窗口）

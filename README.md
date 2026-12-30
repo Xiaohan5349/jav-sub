@@ -1,10 +1,10 @@
 # SubSakura / 樱轨
 
-> 基于 [jaykwok/jav-sub](https://github.com/jaykwok/jav-sub) 的增强分支，增加了日漫翻译、同一原文的译文对比和自动编号另存。下文保留上游说明，其中的 `jav-sub` 下载包、`jav-sub.exe` 和在线升级都属于上游，本分支不使用。要使用本分支的影视和 ACG 模式、作品词表及语音识别补救功能，请在 Windows 上用 uv 在仓库根目录运行 `uv sync --frozen`，然后双击「启动字幕工具.cmd」。模型准备、模式切换与复核步骤见 [SubSakura 使用说明](FORK.md)。
+> 基于 [jaykwok/jav-sub](https://github.com/jaykwok/jav-sub) 的增强分支，增加了日漫翻译、同一原文的译文对比和自动编号另存。本仓库只提供源码，可以直接运行，也可以自己打包成安装包。模型准备、模式切换与复核步骤见 [SubSakura 使用说明](FORK.md)。
 
 **为日语视频一键生成日文、中文或双语 SRT 字幕。** 在本机桌面窗口选好视频，自动完成日语识别、时间轴对齐、翻译（本地或 API）与字幕排版导出。
 
-[**⬇ 下载 Windows 发布包**](https://github.com/jaykwok/jav-sub/releases/latest/download/jav-sub-windows-x64.zip) · [版本说明](https://github.com/jaykwok/jav-sub/releases/latest) · [快速开始](#快速开始) · [翻译模式](#选择翻译模式) · [升级与模型更新](#升级与模型更新) · [常见问题](#常见问题)
+[快速开始](#快速开始) · [自己打包安装包](#自己打包安装包) · [版本说明](https://github.com/Xiaohan5349/subsakura/releases) · [翻译模式](#选择翻译模式) · [升级与模型更新](#升级与模型更新) · [常见问题](#常见问题)
 
 > **适用环境**：Windows 10/11 + NVIDIA（CUDA 13）、AMD（Vulkan）或 Intel Arc（Vulkan，实验性支持）独立显卡（需 ≥ 8 GB 显存）。字幕默认保存到视频所在目录。
 
@@ -22,7 +22,7 @@
 | --- | --- |
 | **系统** | Windows 10 / 11（64 位） |
 | **显卡** | NVIDIA 独立显卡（Turing 及以上支持 CUDA 13；不支持 CUDA 13 的旧款 N 卡如 GTX 10 系列自动回退 Vulkan，实验性）、AMD 独立显卡（Vulkan）或 Intel Arc 独立显卡（Vulkan，实验性支持），需 **≥ 8 GB 显存** |
-| **磁盘** | 解压到普通可写目录（勿放 `C:\Program Files`），预留约 **10 GB** 空间 |
+| **磁盘** | 放在普通可写目录（勿放 `C:\Program Files`），预留约 **10 GB** 空间 |
 | **网络** | 首次安装依赖与下载模型需联网（建议准备代理）；API 翻译全程需联网 |
 
 **速度参考**：在 RTX 4060 Ti 8 GB 上，语音识别与说话人时间轴（MOSS-Transcribe-Diarize BF16）约 0.05–0.08× 实时（1 小时视频约 3–5 分钟）；本地翻译（Hy-MT3-7B Q4）耗时主要取决于字幕条数，约每 1,000 条字幕 40–60 秒（不含首次下载）。
@@ -30,17 +30,17 @@
 <details>
 <summary><strong>首次运行会自动下载什么？占用多大空间？</strong></summary>
 
-发布包本身约 100 MB（含启动器、源码、依赖锁与 FFmpeg），其余组件按需自动准备：
+从源码运行时需要自己安装 FFmpeg 和 `uv`，其余组件按需准备：
 
 | 组件 | 准备方式 | 约占空间 |
 | --- | --- | --- |
-| FFmpeg / FFprobe | 已内置在发布包 `bin\` 目录，无需安装 | 已含 |
-| Python 与运行依赖 | 首次双击启动自动安装（`uv` 缺失时自动从 PyPI 获取） | ~75 MB |
+| FFmpeg / FFprobe | 从源码运行时自行安装；自己打的安装包已内置在 `bin\` | 视版本而定 |
+| Python 与运行依赖 | 运行 `uv sync --frozen` 安装；自己打的安装包首次启动时自动安装 | ~75 MB |
 | 本地推理运行库（`llama.cpp`） | 启动后按显卡自动下载到 `models\runtime\llama-cpp\`（语音识别与本地翻译共用） | NVIDIA ~630 MB / AMD·Intel ~37 MB |
 | 语音识别模型（MOSS-Transcribe-Diarize BF16） | 首次识别自动下载到 `models\` | ~1.8 GB |
 | 本地翻译模型（Hy-MT3-7B Q4） | 首次本地翻译自动下载到 `models\` | ~4.8 GB |
 
-下载进度与实时网速会在底部 **运行日志** 中持续刷新；下载或安装中途中断后，重新双击 `jav-sub.exe` 会自动续传或复用已完成部分。
+下载进度与实时网速会在底部 **运行日志** 中持续刷新；下载或安装中途中断后，重新启动程序会自动续传或复用已完成部分。
 
 </details>
 
@@ -48,10 +48,31 @@
 
 ## 快速开始
 
-1. **下载并启动**：下载 [`jav-sub-windows-x64.zip`](https://github.com/jaykwok/jav-sub/releases/latest/download/jav-sub-windows-x64.zip)，解压到普通文件夹后双击 `jav-sub.exe`。首次启动会测速并询问代理，随后自动装好依赖并打开窗口。
+1. **安装并启动**。需要 Git、[uv](https://docs.astral.sh/uv/) 和 FFmpeg。在 PowerShell 中运行下面的命令，之后双击「启动字幕工具.cmd」打开。
+
+   ```powershell
+   winget install --id Git.Git --exact
+   winget install --id astral-sh.uv --exact
+   winget install --id Gyan.FFmpeg --exact
+   # 装完后重新打开 PowerShell
+   git clone https://github.com/Xiaohan5349/subsakura.git
+   cd subsakura
+   uv sync --frozen
+   ```
+
 2. **添加文件**。SubSakura 支持视频、音频（MP3、WAV、FLAC、M4A、AAC、OGG、WMA），日文字幕 SRT、ASS、SSA、VTT，以及日文 TXT、EPUB、JSON、CSV、PDF。字幕和文档直接翻译，音视频先识别。扫描版 PDF 需先[安装日文 OCR 模型](FORK.md#pdf-与日文-ocr)。可多选，也可把文件拖到窗口任意位置。
 3. **选择翻译与输出**。在「翻译」里选择影视、ACG 或 API，设置目标语言，再选择仅译文、双语或仅原文。更多选项见「高级设置」。原格式保留、文件夹扫描和保存规则见 [使用说明](FORK.md)。
 4. **管理队列并复用字幕**：点击 **开始任务**，任务按「运行中 → 待处理/已暂停（按实际执行顺序）→ 已结束」分组展示；批量处理时可在列表顶部一键 **全部暂停 / 全部开始**，或在排队/已暂停任务上点 **下一个** 提前到队首，勾选多个任务可一起取消、重试、导出或删除记录。完成后可点 **播放**、**打开文件夹**，或点击 **`···`** 直接基于归档秒速导出译文 / 双语 / 日文字幕、另存到其他文件夹，或按新翻译设置 **重新翻译**（跳过语音识别）。
+
+### 自己打包安装包
+
+想要解压即用的版本，或者拷到另一台电脑，可以在仓库目录里打包：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File packaging/build_setup.ps1 -Clean
+```
+
+完成后在 `dist\release-assets\` 里找到 `jav-sub-windows-x64.zip`，解压到普通文件夹，双击 `jav-sub.exe`。首次启动会联网安装依赖。文件名沿用上游，里面是本仓库的程序。FFmpeg 由 Scoop 安装时要另外指定路径，见 [打包说明](packaging/README.md)。
 
 ---
 
@@ -117,27 +138,18 @@ flowchart TD
 
 ## 升级与模型更新
 
-### 方式一：在线一键升级（推荐）
-
-发布版启动时默认会在后台检查 GitHub 最新稳定版（可在右上角版本号弹窗关闭自动检测，不影响手动检查）：
-
-1. 检测到新版本后，右上角版本号会显示 **↑ 新版本**，点击可查看更新说明；若 GitHub API 触发频率限制，会自动回退至发布页跳转链接检测正式版，遇到其他检查失败可展开 **详细信息** 或点击 **查看发布页**。
-2. 等待队列中全部未结束任务（含已暂停）完成或取消，并关闭同目录的其他程序窗口后，点击 **立即升级**。
-3. 程序会自动下载更新包（本机 `bin/` 未变化时仅下载约 10 MB 的轻量更新包）、校验并覆盖安装，完成后自动重启进入新版本。
-
-也可在程序目录打开 PowerShell 执行命令行升级：
+先关闭程序窗口，再在仓库目录运行：
 
 ```powershell
-.\jav-sub-cli.cmd --update
+git pull
+uv sync --frozen
 ```
 
-### 方式二：手动下载 ZIP 覆盖
+使用自己打的安装包时，更新源码后重新打包，把新压缩包里 `jav-sub` 文件夹的全部内容复制到旧目录，选择 **替换同名文件**。
 
-1. 关闭程序窗口。
-2. 打开新版压缩包，进入里面的 `jav-sub` 文件夹，将全部内容复制到旧版程序目录并选择 **替换同名文件**（或直接解压到旧版 `jav-sub` 的上一级目录）。
-3. 双击 `jav-sub.exe`，若依赖有变化会自动增量同步。
-
-> **升级保留**：无论在线升级还是手动覆盖，`.venv`、`.python\`、`models\`、`config\`、`outputs\`、`cache\` 和已导出字幕均自动保留；从 `v1.0.x` 升级时不自动导入旧版界面队列历史（原文件与 `outputs\` 产物不受影响）。手动覆盖时请勿把压缩包里的 `jav-sub` 文件夹整层放进旧目录内部，以免形成嵌套目录。
+> **不要运行 `jav-sub-cli.cmd --update`**：它会下载上游 jav-sub 的安装包，覆盖本分支的界面和功能。
+>
+> **升级保留**：`.venv`、`.python\`、`models\`、`config\`、`outputs\`、`cache\` 和已导出字幕均自动保留。手动覆盖时不要把压缩包里的 `jav-sub` 文件夹整层放进旧目录，以免形成嵌套目录。
 
 ### 语音识别模型更新（可选）
 
@@ -152,8 +164,8 @@ flowchart TD
 
 | 现象 | 解决方法 |
 | --- | --- |
-| 程序打不开或环境异常 | 双击 `jav-sub-cli.cmd`（或在终端运行 `.\jav-sub-cli.cmd --doctor`）自检修复，见 [启动与下载](docs/ADVANCED.md#启动与下载) |
-| 下载慢或连接超时 | 在「高级设置 → 网络代理」填写代理并测试，或运行 `.\jav-sub-cli.cmd --proxy <地址>`，见 [启动与下载](docs/ADVANCED.md#启动与下载) |
+| 程序打不开或环境异常 | 在仓库目录运行 `uv sync --frozen`，再运行 `uv run --no-sync python launcher.py doctor` 自检。安装包用户双击 `jav-sub-cli.cmd`，见 [启动与下载](docs/ADVANCED.md#启动与下载) |
+| 下载慢或连接超时 | 在「高级设置 → 网络代理」填写代理并测试，安装包用户也可运行 `.\jav-sub-cli.cmd --proxy <地址>`，见 [启动与下载](docs/ADVANCED.md#启动与下载) |
 | 显卡不可用或显存不足 | 关闭占显存的程序、更新 NVIDIA（CUDA 13）、AMD（Adrenalin Vulkan）或 Intel Arc 驱动（需 ≥ 8 GB 显存），见 [显卡与取消](docs/ADVANCED.md#显卡与取消) |
 | API 报错或模型不可用 | 检查 Key、Base URL 与 `/chat/completions` 接口支持，见 [API 翻译](docs/ADVANCED.md#api-翻译) |
 | 译文有明显偏差 | 可切换翻译风格、微调默认部位译词或添加自定义术语表，或改用 [API 翻译](#api-翻译openai-兼容) |
@@ -166,7 +178,7 @@ flowchart TD
 
 ## 更多文档与开发
 
-使用 Windows 发布包时无需配置开发环境；开发者从源码运行（Git + `uv` + FFmpeg）见 [从源码运行](docs/ADVANCED.md#从源码运行)。
+源码运行和命令行用法见 [从源码运行](docs/ADVANCED.md#从源码运行)。
 
 - [进阶设置与排错](docs/ADVANCED.md) · [本地自动化与 API 对接](docs/API.md) · [配置说明](docs/ADVANCED.md#配置校验) · [反馈问题](docs/ADVANCED.md#反馈问题)
 - [模型目录说明](models/README.md) · [打包与发布说明](packaging/README.md)
