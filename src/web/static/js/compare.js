@@ -1,6 +1,6 @@
 // Comparison of the current translation of a job with an earlier or later one of the same source.
 
-import { byId } from './dom.js';
+import { byId, setOptions } from './dom.js';
 import { requestJson } from './api.js';
 import { DOCUMENTS, PROFILE_LABELS, fileExt } from './jobs.js';
 import { resolveStylePreset } from './settings.js';
@@ -255,12 +255,10 @@ export function initCompareDialog() {
     renderVersion(byId('compare-a'), versions[0]);
     byId('compare-card-b').hidden = !others.length;
     if (!others.length) return;
-    otherSel.replaceChildren(
-      ...others.map((version) => {
-        const { created, model, style } = describeVersion(version);
-        return new Option(`${created} · ${style} · ${version.output_name || version.id} · ${model}`, version.id);
-      })
-    );
+    setOptions(otherSel, others.map((version) => {
+      const { created, model, style } = describeVersion(version);
+      return new Option(`${created} · ${style} · ${version.output_name || version.id} · ${model}`, version.id);
+    }));
     otherSel.value = otherId;
     renderVersion(byId('compare-b'), others.find((version) => version.id === otherId) || others[0]);
   }

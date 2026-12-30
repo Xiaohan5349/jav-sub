@@ -222,7 +222,12 @@ def main(argv: list[str] | None = None) -> int:
                 win.events.loaded += _bind_native_drop
                 window_ref.append(win)
                 _hide_console_window_if_requested(keep_console)
-                webview.start(icon=str(icon_path) if icon_path.is_file() else None)
+                # Private windows forget everything the page keeps: theme, picture, output choices, folded parts.
+                webview.start(
+                    icon=str(icon_path) if icon_path.is_file() else None,
+                    private_mode=False,
+                    storage_path=str(paths.window_data_dir),
+                )
             except Exception as exc:
                 logging.getLogger(__name__).warning("pywebview unavailable (%s); opening browser", exc)
                 webbrowser.open(url)

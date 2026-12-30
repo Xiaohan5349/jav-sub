@@ -284,6 +284,7 @@ def scan_video_folder_with_status(
 # Explorer remembers the last folder per id, so choosing where to save does not move where files are picked from.
 SOURCE_DIALOG_ID = "5d7458fe-3288-4e91-b439-704160046ea4"
 TARGET_DIALOG_ID = "a9449332-c502-443c-99dd-6fe703d50dab"
+PICTURE_DIALOG_ID = "b1f0c0de-6d0b-4e0e-9a57-3c1d7be2f845"
 
 
 def _win_open_dialog(title: str, dialog_id: str, file_types: list[tuple[str, str]] | None = None) -> list[str]:

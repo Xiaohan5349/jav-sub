@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pytest
+
 from core.events import compute_overall_percent
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -29,13 +31,14 @@ def _contrast_ratio(fg: str, bg: str) -> float:
     return (hi + 0.05) / (lo + 0.05)
 
 
-def test_every_js_import_resolves_to_an_existing_module_and_export() -> None:
+@pytest.mark.parametrize(("folder", "count"), [(STATIC_DIR, 10), (STATIC_DIR / "v1", 6)])
+def test_every_js_import_resolves_to_an_existing_module_and_export(folder: Path, count: int) -> None:
     export_re = re.compile(r"export\s+(?:async\s+)?(?:function|const|let|class)\s+([A-Za-z0-9_$]+)")
     import_re = re.compile(r"import\s*\{([^}]+)\}\s*from\s*['\"](\./[^'\"]+)['\"]")
 
     exports_by_file: dict[Path, set[str]] = {}
-    js_files = sorted(JS_DIR.glob("*.js"))
-    assert len(js_files) == 6
+    js_files = sorted((folder / "js").glob("*.js"))
+    assert len(js_files) == count
 
     for jf in js_files:
         text = jf.read_text(encoding="utf-8")
@@ -53,12 +56,13 @@ def test_every_js_import_resolves_to_an_existing_module_and_export() -> None:
                 assert sym in exports_by_file[target], f"{jf.name} imports missing export {sym} from {target.name}"
 
 
-def test_every_byId_lookup_in_js_exists_in_index_html_and_no_emojis() -> None:
-    html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+@pytest.mark.parametrize("folder", [STATIC_DIR, STATIC_DIR / "v1"])
+def test_every_byId_lookup_in_js_exists_in_index_html_and_no_emojis(folder: Path) -> None:
+    html = (folder / "index.html").read_text(encoding="utf-8")
     html_ids = set(re.findall(r'\bid="([^"]+)"', html))
     byid_re = re.compile(r"byId\(\s*['\"]([^'\"]+)['\"]\s*\)")
 
-    for jf in JS_DIR.glob("*.js"):
+    for jf in (folder / "js").glob("*.js"):
         text = jf.read_text(encoding="utf-8")
         for ref_id in byid_re.findall(text):
             assert ref_id in html_ids, f"{jf.name} references #${ref_id} which is missing in index.html"
@@ -67,22 +71,32 @@ def test_every_byId_lookup_in_js_exists_in_index_html_and_no_emojis() -> None:
         assert banned_emoji not in html
 
 
+def _over(behind: int, tone: list[int], share: float) -> str:
+    """The colour of glass with this tone in front of black (0) or white (255)."""
+    return "#" + "".join(f"{round(c * share + behind * (1 - share)):02x}" for c in tone)
+
+
 def test_css_theme_tokens_meet_wcag_aa_contrast_and_cover_required_states() -> None:
     css = (STATIC_DIR / "style.css").read_text(encoding="utf-8")
     light, dark = (
-        dict(re.findall(r"--([a-z0-9-]+)\s*:\s*(#[0-9a-fA-F]{6})", css[css.index(theme) :].split("}", 1)[0]))
+        dict(re.findall(r"--([a-z0-9-]+)\s*:\s*([^;]+);", css[css.index(theme) :].split("}", 1)[0]))
         for theme in (":root {", '[data-theme="dark"] {')
     )
-    for tokens in (light, dark):
-        for surface in ("bg-canvas", "bg-surface", "bg-grouped", "bg-input"):
-            assert _contrast_ratio(tokens["text-primary"], tokens[surface]) >= 7.0
-            for ink in ("text-secondary", "text-muted", "accent", "success-ink", "warn-ink", "danger-ink"):
-                assert _contrast_ratio(tokens[ink], tokens[surface]) >= 4.5, (ink, surface)
-        for fill in ("accent", "danger-ink"):
-            assert _contrast_ratio(tokens["on-accent"], tokens[fill]) >= 4.5
-        assert _contrast_ratio(tokens["on-cta"], tokens["cta"]) >= 4.5
+    dark = {**light, **dark}
+    for tokens, worst in ((light, 0), (dark, 255)):
+        tone = [int(v) for v in tokens["tone"].split()]
+        # Panels get their tint from the picture (scene.js). Dialogs have to be legible in front of anything.
+        dialog = _over(worst, tone, float(tokens["ad"]))
+        for ink, least in (("fg", 7.0), ("fg2", 4.5), ("bad-t", 4.5), ("warn-t", 4.5), ("ok-t", 4.5)):
+            assert _contrast_ratio(tokens[ink], dialog) >= least, ink
+        for fill in ("act", "act2"):
+            assert _contrast_ratio(tokens["on-act"], tokens[fill]) >= 4.5, fill
+        for fill in ("audio", "ja", "cut", "zh", "file", "go", "red"):
+            assert _contrast_ratio(tokens["ink"], tokens[fill]) >= 4.5, fill
+    rules = css.split("}", 2)[2]
+    assert not re.findall(r"#[0-9a-fA-F]{3,8}\b(?=[^{}]*;)", rules), "colours are defined in the tokens"
 
-    for required_selector in (".drop-zone.picking", ".log-line.info", ".log-line.warn", ".log-line.stage-error"):
+    for required_selector in (".drop.picking", ".log-line.warn", ".log-line.stage-error"):
         assert required_selector in css, f"Missing required CSS selector: {required_selector}"
 
 

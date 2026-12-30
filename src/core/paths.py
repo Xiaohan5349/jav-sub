@@ -179,6 +179,10 @@ class WorkspacePaths:
         return self.cache_dir / "web"
 
     @property
+    def window_data_dir(self) -> Path:
+        return self.web_cache_dir / "window"
+
+    @property
     def uv_cache_dir(self) -> Path:
         return self.cache_dir / "uv"
 

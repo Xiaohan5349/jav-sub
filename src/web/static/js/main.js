@@ -1,13 +1,13 @@
 // Application entrypoint: file queue, job submission, SSE sync, and update/storage/re-export modals.
 
-import { appendLogLine, byId, initInputPasteContextMenu, initLogControls, initThemeToggle, showToast } from './dom.js';
+import { appendLogLine, byId, initFocusLoop, initInputPasteContextMenu, initLogControls, showToast } from './dom.js';
 import { connectEventStream, requestJson } from './api.js';
 import {
   applyJobEvent,
   applyJobsSnapshot,
+  closeClearQuestion,
   createJobsState,
   exportFormat,
-  fileExt,
   hasUnfinishedJobs,
   isTextSource,
   renderGpuBanner,
@@ -19,6 +19,10 @@ import {
   syncModelUpdatePanel,
 } from './settings.js';
 import { initCompareDialog } from './compare.js';
+import { initBatch, retryJobs, syncBatch } from './batch.js';
+import { initFinish, watchFinish } from './finish.js';
+import { initFlow, sendGirl, setGirl } from './flow.js';
+import { initScene } from './scene.js';
 
 const MAX_PENDING_VIDEO_PATHS = 2000;
 const PREVIEW_LIST_LIMIT = 200;
@@ -31,6 +35,7 @@ let latestUpdateStatus = null;
 let latestModelUpdateStatus = null;
 let appVersionText = '--';
 let jobViewHandlers = {};
+let failedJobs = [];
 let settingsCtrl = null;
 
 const AUDIO_EXTENSIONS = ['.mp3', '.wav', '.flac', '.m4a', '.aac', '.ogg', '.wma'];
@@ -46,13 +51,15 @@ function renderPendingQueue() {
   const btnSubmit = byId('btn-submit');
 
   btnSubmit.disabled = submittingJobs || pendingVideoPaths.length === 0;
-  btnSubmit.textContent = submittingJobs
-    ? '正在提交...'
-    : (pendingVideoPaths.length > 0 ? `开始任务 (${pendingVideoPaths.length})` : '开始任务');
+  const count = pendingVideoPaths.length;
+  byId('submit-text').textContent = submittingJobs ? '正在提交...' : count > 0 ? `开始任务 (${count})` : '先添加文件';
+  const girl = byId('start-girl');
+  if (!girl.classList.contains('leave')) setGirl(girl, count > 0 ? 'ready' : 'wait');
 
   settingsCtrl.setSources(pendingVideoPaths);
 
-  countEl.textContent = pendingVideoPaths.length ? `待提交 · ${pendingVideoPaths.length}` : '添加文件';
+  countEl.textContent = count ? `${count} 个` : '';
+  byId('brief-in').textContent = count ? `${count} 个待提交` : '点加号添加';
   byId('btn-clear-pending').hidden = !pendingVideoPaths.length;
   listEl.textContent = '';
 
@@ -69,30 +76,25 @@ function renderPendingQueue() {
 
     const parts = p.split(/[\\/]/).filter(Boolean);
     const name = parts.pop() || p;
-    const parent = parts.pop() || '';
-
-    const textWrap = document.createElement('span');
-    textWrap.className = 'pending-name-wrap';
-    const extTag = document.createElement('span');
-    extTag.className = 'pending-ext-tag';
-    extTag.textContent = fileExt(name).toUpperCase();
+    const dot = document.createElement('i');
+    dot.className = `dot k-${isTextSource(name) ? 'ja' : 'audio'}`;
     const nameEl = document.createElement('span');
     nameEl.className = 'pending-name';
+    nameEl.lang = 'ja';
     nameEl.textContent = name;
-    textWrap.append(extTag, nameEl);
-    if (parent) {
-      const parentEl = document.createElement('span');
-      parentEl.className = 'pending-parent';
-      parentEl.textContent = parent;
-      textWrap.appendChild(parentEl);
-    }
+    const dirEl = document.createElement('small');
+    dirEl.lang = 'ja';
+    dirEl.textContent = parts.pop() || '';
+    const textEl = document.createElement('span');
+    textEl.className = 'pending-text';
+    textEl.append(nameEl, dirEl);
 
     const rmBtn = document.createElement('button');
     rmBtn.type = 'button';
     rmBtn.className = 'pending-remove-btn';
     rmBtn.title = `移除 ${name}`;
     rmBtn.setAttribute('aria-label', `移除 ${name}`);
-    rmBtn.textContent = '×';
+    rmBtn.innerHTML = '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>';
     rmBtn.disabled = submittingJobs;
     rmBtn.addEventListener('click', () => {
       if (submittingJobs) return;
@@ -100,7 +102,7 @@ function renderPendingQueue() {
       renderPendingQueue();
     });
 
-    li.append(textWrap, rmBtn);
+    li.append(dot, textEl, rmBtn);
     frag.appendChild(li);
   }
   if (pendingVideoPaths.length > visibleCount) {
@@ -157,7 +159,27 @@ function addVideoPaths(paths, { truncated = false, limit = MAX_PENDING_VIDEO_PAT
   }
 }
 
-async function fetchFullJobsSnapshot() {
+function showJobs() {
+  renderJobsView(jobsState, fetchFullJobsSnapshot, jobViewHandlers);
+}
+
+let refreshing = null;
+let refreshingAgain = null;
+
+/** A reply that is already under way can be older than the change behind this call, so one more follows it. */
+function fetchFullJobsSnapshot() {
+  if (!refreshing) {
+    refreshing = loadJobs().finally(() => { refreshing = null; });
+    return refreshing;
+  }
+  refreshingAgain ||= refreshing.then(() => {
+    refreshingAgain = null;
+    return fetchFullJobsSnapshot();
+  });
+  return refreshingAgain;
+}
+
+async function loadJobs() {
   try {
     const { data, epoch, revision } = await requestJson('/api/jobs');
     const changed = applyJobsSnapshot(
@@ -168,7 +190,7 @@ async function fetchFullJobsSnapshot() {
       Boolean(data.pausing)
     );
     if (changed) {
-      renderJobsView(jobsState, fetchFullJobsSnapshot, jobViewHandlers);
+      showJobs();
     }
   } catch {
     // Will retry on next SSE or background poll
@@ -604,6 +626,7 @@ function initMuxModal() {
 function initFilePickerAndSubmit(conflictModal) {
   const dropZone = byId('drop-zone');
   const btnFolder = byId('btn-add-folder');
+  const btnAdd = byId('btn-add-files');
   const btnBrowseOutDir = byId('btn-browse-output-dir');
   const btnClearPending = byId('btn-clear-pending');
   const btnSubmit = byId('btn-submit');
@@ -616,12 +639,12 @@ function initFilePickerAndSubmit(conflictModal) {
     dropZone.classList.toggle('picking', locked);
     dropZone.setAttribute('aria-busy', locked ? 'true' : 'false');
     btnFolder.disabled = locked;
+    btnAdd.disabled = locked;
     if (btnClearPending) btnClearPending.disabled = submittingJobs;
     if (btnBrowseOutDir) btnBrowseOutDir.disabled = locked;
   };
 
   window.__javSubHandleNativeDrop = async (rawPaths) => {
-    dropZone.classList.remove('dragover');
     if (submittingJobs) {
       showToast('正在提交任务，请稍候再拖入文件', 'info');
       return;
@@ -645,7 +668,7 @@ function initFilePickerAndSubmit(conflictModal) {
     }
   };
 
-  dropZone.addEventListener('click', async () => {
+  const pickFiles = async () => {
     if (picking || submittingJobs) return;
     setPicking(true);
     try {
@@ -659,41 +682,9 @@ function initFilePickerAndSubmit(conflictModal) {
     } finally {
       setPicking(false);
     }
-  });
-
-  dropZone.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Enter' || ev.key === ' ') {
-      ev.preventDefault();
-      dropZone.click();
-    }
-  });
-
-  dropZone.addEventListener('dragover', (ev) => {
-    ev.preventDefault();
-    dropZone.classList.add('dragover');
-  });
-  dropZone.addEventListener('dragleave', () => {
-    dropZone.classList.remove('dragover');
-  });
-  dropZone.addEventListener('drop', (ev) => {
-    ev.preventDefault();
-    dropZone.classList.remove('dragover');
-    if (submittingJobs) {
-      showToast('正在提交任务，请稍候再拖入文件', 'info');
-      return;
-    }
-    if (window.pywebview) {
-      // Desktop WebView2 handles file/folder paths via pywebview DOM drop hook.
-      return;
-    }
-    const files = Array.from(ev.dataTransfer?.files || []);
-    const paths = files.map((f) => f.path || '').filter(Boolean);
-    if (!paths.length) {
-      showToast('浏览器环境无法直接读取拖入文件的本机路径，请点击选择文件', 'warn');
-      return;
-    }
-    addVideoPaths(paths);
-  });
+  };
+  dropZone.addEventListener('click', pickFiles);
+  btnAdd.addEventListener('click', pickFiles);
 
   if (btnBrowseOutDir) {
     btnBrowseOutDir.addEventListener('click', async () => {
@@ -778,6 +769,7 @@ function initFilePickerAndSubmit(conflictModal) {
         },
       });
       pendingVideoPaths = [];
+      sendGirl();
       const skippedCount = Number(created?.skipped_count || 0);
       const createdCount = Array.isArray(created?.ids) ? created.ids.length : 0;
       if (skippedCount > 0) {
@@ -812,26 +804,42 @@ function initFilePickerAndSubmit(conflictModal) {
   }
 
   const clearConfirm = byId('clear-confirm');
+  const btnClearDone = byId('btn-clear-done');
+  const btnRetryFailed = byId('btn-retry-failed');
+  let askedAt = 0;
   const keepFinished = () => {
-    clearConfirm.hidden = true;
-    byId('btn-clear-done').focus();
+    closeClearQuestion();
+    showJobs();
+    btnClearDone.focus();
   };
-  byId('btn-clear-done').addEventListener('click', () => {
+  btnClearDone.addEventListener('click', () => {
+    askedAt = performance.now();
     clearConfirm.hidden = false;
+    btnClearDone.classList.add('is-asking');
+    btnRetryFailed.hidden = true;
     byId('btn-clear-no').focus();
   });
   byId('btn-clear-no').addEventListener('click', keepFinished);
   clearConfirm.addEventListener('keydown', (ev) => {
     if (ev.key === 'Escape') keepFinished();
   });
+  // The second click of a double click lands on the empty line, which must not take the focus from the answer.
+  clearConfirm.parentElement.addEventListener('mousedown', (ev) => {
+    if (!clearConfirm.hidden && !ev.target.closest('button, label')) ev.preventDefault();
+  });
   byId('btn-clear-yes').addEventListener('click', async () => {
+    // The second click of a double click is not an answer.
+    if (performance.now() - askedAt < 500) return;
     try {
-      await requestJson('/api/jobs', { method: 'DELETE' });
+      await requestJson('/api/jobs?keep_failed=true', { method: 'DELETE' });
+      closeClearQuestion();
       await fetchFullJobsSnapshot();
+      showJobs();
     } catch (err) {
       showToast(err.message, 'error');
     }
   });
+  btnRetryFailed.addEventListener('click', () => retryJobs(failedJobs));
 }
 
 function renderVersionTrigger() {
@@ -839,12 +847,12 @@ function renderVersionTrigger() {
   if (!trigger) return;
   const curVer = (latestUpdateStatus && latestUpdateStatus.current_version) || appVersionText || '--';
   if (latestUpdateStatus && latestUpdateStatus.update_available && latestUpdateStatus.latest_version) {
-    trigger.textContent = `v${curVer} · ↑ v${latestUpdateStatus.latest_version}`;
+    trigger.textContent = `v${curVer}，有新版 v${latestUpdateStatus.latest_version}`;
     trigger.classList.add('has-update');
     return;
   }
   if (latestModelUpdateStatus && latestModelUpdateStatus.show_sidebar_notice) {
-    trigger.textContent = `v${curVer} · 模型可更新`;
+    trigger.textContent = `v${curVer}，模型可更新`;
     trigger.classList.add('has-update');
     return;
   }
@@ -886,7 +894,7 @@ function renderUpdateStatus(status) {
 
   const curVer = status.current_version || appVersionText || '--';
   if (status.update_available && status.latest_version) {
-    verInfo.textContent = `当前版本：v${curVer}  →  最新版本：v${status.latest_version}`;
+    verInfo.textContent = `当前版本 v${curVer}，最新版本 v${status.latest_version}`;
   } else {
     verInfo.textContent = `当前版本：v${curVer}`;
   }
@@ -1539,8 +1547,11 @@ function createStorageController() {
 }
 
 async function bootstrapApp() {
-  initThemeToggle();
+  initFlow();
+  initScene();
+  initFinish();
   initLogControls();
+  initFocusLoop();
   initInputPasteContextMenu();
   initUpdateModal();
   const storageCtrl = createStorageController();
@@ -1552,7 +1563,17 @@ async function bootstrapApp() {
   const compareDialog = initCompareDialog();
 
   settingsCtrl = initSettingsController();
+  initBatch({
+    getJob: (id) => jobsState.byId.get(id),
+    refresh: fetchFullJobsSnapshot,
+    flushSettings: settingsCtrl.flushIfDirty,
+  });
   jobViewHandlers = {
+    onRendered(shown) {
+      failedJobs = shown.failed;
+      syncBatch(shown);
+      watchFinish(shown.jobs);
+    },
     onOpenSaveAs(job) {
       reexportModal.open(job);
     },
@@ -1613,7 +1634,7 @@ async function bootstrapApp() {
     onEvent(ev) {
       if (ev.kind === 'init') {
         applyJobsSnapshot(jobsState, ev.jobs || [], ev.epoch || 0, ev.revision || 0, Boolean(ev.pausing));
-        renderJobsView(jobsState, fetchFullJobsSnapshot, jobViewHandlers);
+        showJobs();
         renderGpuBanner(ev.gpu, fetchFullJobsSnapshot);
         if (ev.update) renderUpdateStatus(ev.update);
         if (ev.model_update) renderModelUpdateStatus(ev.model_update);
@@ -1648,7 +1669,7 @@ async function bootstrapApp() {
       if (ev.kind === 'job') {
         const outcome = applyJobEvent(jobsState, ev);
         if (outcome === 'updated') {
-          renderJobsView(jobsState, fetchFullJobsSnapshot, jobViewHandlers);
+          showJobs();
         } else if (outcome === 'resync') {
           fetchFullJobsSnapshot();
         }

@@ -667,16 +667,29 @@ def test_a_notice_moves_nothing_under_the_pointer_and_can_be_seen_once_it_has_le
     page.mouse(900, 5, "mouseMoved")
     model_update("null")
     page.js(f"{_el('panel-model-requirements')}.hidden = true")
-    parts = ("preset-anime", "output-dest")
-    page.mouse(*page.find("preset-anime"), "mouseMoved")
+    page.js(
+        "import('/js/jobs.js').then((m) => { const state = m.createJobsState();"
+        " m.applyJobsSnapshot(state, Array.from({ length: 40 }, (_, i) => ({ id: `j${i}`, status: 'done', mode: 'zh' })), 1, 1);"
+        " m.renderJobsView(state, () => {}, {}); })"
+    )
+    parts = ("preset-anime", "output-dest", "btn-clear-done", "log-pane")
+    page.mouse(*page.find("[data-job-id=j2] .job-title"), "mouseMoved")
     before = [top(part) for part in parts]
     model_update("{show_sidebar_notice: true}")
     assert [top(part) for part in parts] == before
-    assert top("panel-model-requirements") > before[1]
 
     page.mouse(900, 5, "mouseMoved")
-    side = "document.querySelector('.sidebar-scroll').getBoundingClientRect()"
-    page.wait(f"{_el('panel-model-requirements')}.getBoundingClientRect().top + 60 < {side}.bottom")
+    page.wait(f"{_el('panel-model-requirements')}.checkVisibility()")
+    assert [top(part) for part in parts] == before, "it takes its room from the end of the list"
+    assert before[2] < top("panel-model-requirements") < before[3]
+
+    # Also when it is there already and gets another line.
+    page.mouse(*page.find("[data-job-id=j2] .job-title"), "mouseMoved")
+    before = top("panel-model-requirements")
+    model_update("{show_sidebar_notice: true, can_update: true, notice_summary: '新版本。'.repeat(60)}")
+    assert top("panel-model-requirements") == before
+    page.mouse(900, 5, "mouseMoved")
+    page.wait(f"{_el('panel-model-requirements')}.getBoundingClientRect().top < {before}")
 
 
 @pytest.mark.e2e
@@ -805,7 +818,7 @@ def test_every_mode_remembers_its_own_filter_and_model(site: Site, page: Page) -
     page.wait(f"{_el('settings-modal')}.hidden")
     mode(original, filtered=False)
     assert page.js(f"{_el('translate-rows')}.hidden && {_el('btn-open-translation')}.hidden")
-    assert page.text("translation-heading") == "语音识别"
+    assert page.text("brief-tr") == "只要原文，跳过" and page.js(f"{_el('original-filter')}.checkVisibility()")
     page.click("btn-open-settings")
     assert page.pages() == ["[语音识别]", "语音识别", "字幕处理", "网络代理", "模型管理", "存储与缓存"]
     page.click("btn-settings-cancel")
@@ -816,7 +829,7 @@ def test_every_mode_remembers_its_own_filter_and_model(site: Site, page: Page) -
 
     # Kept over a restart of the window, also the one switched in the sidebar.
     mode(original, filtered=False)
-    page.click("original-filter")
+    page.click("label:has(> #original-filter)")
     page.wait_for_setting("filter_vocalisations", True)
     page.load(with_notice=True)
     assert page.js(f"{_el('r-mode')}.value === 'ja_only' && {_el('original-filter')}.checked")
@@ -867,7 +880,8 @@ def test_the_chosen_files_decide_what_can_be_set(page: Page, monkeypatch: pytest
 
     def formats() -> list[str] | str:
         return page.js(
-            f"(s => s.hidden ? {_el('output-format-info')}.textContent : [...s.options].map(o => o.textContent))({_el('output-format')})"
+            f"(s => s.checkVisibility() ? [...s.options].map(o => o.textContent) : {_el('output-format-info')}.textContent)"
+            f"({_el('output-format')})"
         )
 
     page.click(bilingual)
@@ -903,7 +917,7 @@ def test_the_chosen_files_decide_what_can_be_set(page: Page, monkeypatch: pytest
     page.enter("f-output-dir", "D:\\out", "change")
     assert submit() == {"mode": "zh", "output_dir": "D:\\out", "output_subfolder": False, "output_format": "srt"}
 
-    # Plain text has neither subtitle settings nor a choice of formats. The next files start with their own format.
+    # Plain text has neither subtitle settings nor a choice of formats. The next subtitles get the format chosen before.
     choose("a.txt")
     assert formats() == "TXT 纯文本" and page.js(f"{_el('btn-open-subtitle')}.hidden")
     page.click("btn-open-settings")
@@ -911,7 +925,7 @@ def test_the_chosen_files_decide_what_can_be_set(page: Page, monkeypatch: pytest
     page.click("btn-settings-cancel")
     assert "output_format" not in submit()
     choose("a.ass")
-    assert page.value("output-format") == "source"
+    assert page.value("output-format") == "srt"
     page.click("btn-clear-pending")
 
     # The keyboard opens the file dialog too.
@@ -944,7 +958,7 @@ def test_exporting_again_offers_the_format_of_the_job(page: Page) -> None:
     assert menus == {"v": [".srt", ".srt", ".ja.srt", ".mkv"], "a": [".ass", ".ass", ".ja.ass"], "t": [".txt", ".txt", ".ja.txt"]}
     play = "[...document.querySelectorAll('[aria-label=播放]')].map(b => b.closest('.job-card').dataset.jobId)"
     assert page.js(play) == ["v"]
-    assert page.js(f"{_el('[data-job-id=t] .job-line')}.innerText").count("3 段文本") == 1
+    assert page.js(f"{_el('[data-job-id=t]')}.innerText").count("3 段文本") == 1
 
 
 @pytest.mark.e2e
@@ -973,9 +987,13 @@ def test_every_job_can_be_read_and_used(page: Page, size: tuple[int, int], log_o
         " m.renderGpuBanner({ stuck: true, message: '上一个 GPU 进程尚未释放显存，请点击「重试清理」后重试。' }, () => {}); })"
     )
     page.js(f"window.show({json.dumps(jobs)})")
+    failed = {j["id"] for j in jobs if "error" in j}
     for card, (tag, _) in page.cards().items():
-        assert tag == "简体中文 · 本地影视", f"{card} has no room for its mode"
-    line = {j["id"]: page.js(f"{_el(f'''[data-job-id={j['id']}] .job-line''')}?.innerText") for j in jobs[1:]}
+        assert tag == "简体中文 · 本地影视" or card in failed, f"{card} has no room for its mode"
+    for card in failed:  # The reason takes that place, and the hint has both.
+        shown, hint = page.js(f"(r => [r.querySelector('.job-error').innerText, r.querySelector('.job-line').title])({_el(f'[data-job-id={card}]')})")
+        assert shown and shown in hint and "简体中文，本地影视" in hint
+    line = {j["id"]: page.js(f"{_el(f'''[data-job-id={j['id']}] .job-detail''')}?.innerText") for j in jobs[1:]}
     assert [f"{j['progress']}%" in line[j["id"]] for j in jobs[1:]] == [True] * 6, line
     assert "翻译 7/9" in line["b"]
     for wanted in "bcdefg":
@@ -983,7 +1001,7 @@ def test_every_job_can_be_read_and_used(page: Page, size: tuple[int, int], log_o
     assert page.js("document.documentElement.scrollHeight <= innerHeight && scrollY === 0")
 
     # A menu does not outlive the state it was opened for.
-    if size[0] < 1090:
+    if page.js(f"!{_el('[data-job-id=e] .job-retry-current')}.checkVisibility()"):
         page.open_job_menu("[data-job-id=e] .job-more-btn")
         page.js(f"window.show({json.dumps([{**j, 'revision': 2, 'status': 'queued'} if j['id'] == 'e' else j for j in jobs])})")
         assert page.js(f"!{_el('.job-more-menu')}")
@@ -993,17 +1011,6 @@ def test_every_job_can_be_read_and_used(page: Page, size: tuple[int, int], log_o
     else:
         page.click("[data-job-id=e] .job-retry-current")
     assert page.js("window.retried") == "e"
-
-    # The overview never runs into the counts next to it, however many jobs there are.
-    many = [{**job, "id": f"j{i}", "status": ("done", "failed")[i % 2]} for i in range(120)]
-    for shown in (many, [*many, {**job, "id": "a", "status": "running"}], [jobs[0], *({**job, "id": str(i), "status": "queued"} for i in range(39))]):
-        page.js(f"window.show({json.dumps([{**j, 'revision': 9} for j in shown])})")
-        assert page.js(
-            "(() => { const right = document.getElementById('job-bars').getBoundingClientRect().right;"
-            " return [...document.querySelectorAll('#job-bars i')].every(b => !b.offsetWidth"
-            " || b.getBoundingClientRect().right <= right + 1) || !document.getElementById('job-bars').clientWidth; })()"
-        ), f"{len(shown)} jobs"
-
 
 @pytest.mark.e2e
 def test_the_log_keeps_following_while_it_is_collapsed(page: Page) -> None:
@@ -1075,7 +1082,7 @@ def test_finished_jobs_are_cleared_only_after_a_question(site: Site, page: Page,
     # A double click only asks: the button stays where it is and the answer is somewhere else.
     page.mouse(*page.find("btn-clear-done"), *("mousePressed", "mouseReleased") * 2)
     assert page.js(asked) == [True, "btn-clear-no"]
-    assert page.text("clear-confirm-text").startswith("清空 2 条记录（含 1 条未成功）？")
+    assert page.text("clear-confirm-text").startswith("清空 1 条记录？") and "失败的 1 条会留下" in page.text("clear-confirm-text")
     page.press("Escape", 27)
     assert page.js(asked) == [False, "btn-clear-done"]
     page.click("btn-clear-done")
@@ -1086,38 +1093,15 @@ def test_finished_jobs_are_cleared_only_after_a_question(site: Site, page: Page,
     page.click("btn-clear-done")
     site.reply = lambda _prompt: "译文。"
     site.submit(site.rt, "第3话.srt")
-    page.wait(f"{_el('clear-confirm-text')}.textContent.startsWith('清空 3 条记录（含 1 条')")
+    page.wait(f"{_el('clear-confirm-text')}.textContent.startsWith('清空 2 条记录？')")
+    time.sleep(0.5)  # Half a second after the question a click may still belong to it.
     page.click("btn-clear-yes")
-    page.wait("!document.querySelector('.job-card')")
-    assert site.rt.store.list_jobs()[0] == [] and exported.is_file()
+    page.wait("document.querySelectorAll('.job-card').length === 1")
+    assert [j["status"] for j in site.rt.store.list_jobs()[0]] == ["failed"] and exported.is_file()
     site.submit(site.rt, "第4话.srt")
     page.wait(f"{_el('btn-clear-done')}.checkVisibility()")
     assert page.js(asked)[0] is False, "it has to ask again"
     assert page.problems == []
-
-
-@pytest.mark.e2e
-@pytest.mark.parametrize(
-    ("size", "log_open"),
-    [((735, 463), False), ((924, 580), False), ((1164, 741), False), ((1920, 1080), False), ((1920, 1080), True)],
-)
-def test_finished_jobs_get_the_room_while_nothing_waits(page: Page, size: tuple[int, int], log_open: bool) -> None:
-    page.resize(*size)
-    if log_open:
-        page.click("btn-log-toggle")
-    page.js(
-        "import('/js/jobs.js').then((m) => { const state = m.createJobsState(); let revision = 1; window.show = (...all) => {"
-        " m.applyJobsSnapshot(state, all.map((status) => ({ id: status, status, mode: 'zh', target_lang: '简体中文' })), 1, ++revision);"
-        " m.renderJobsView(state, () => {}, {}); return ['.waiting-tile', '.finished-tile', '#job-finished button:last-child']"
-        ".map((s) => document.querySelector(s)).map((e) => { const b = e.getBoundingClientRect();"
-        " return e.checkVisibility() && [b.left, b.right, b.top, b.bottom].map(Math.round); }); }; })"
-    )
-    waiting, finished, button = page.js("window.show('running', 'queued', 'done')")
-    alone = page.js("window.show('running', 'done')")
-    if size[0] > 800:
-        assert alone == [False, [waiting[0], *finished[1:]], button], "wider to the left, the buttons stay where they are"
-    else:
-        assert alone == [waiting, finished, button]
 
 
 @pytest.mark.e2e
@@ -1162,7 +1146,7 @@ def test_queued_cards_keep_their_mode_and_work_when_the_page_switches(
     site.reply = broken
     submit("第2话.srt")
     page.wait("document.querySelector('.status-pill.failed')")
-    assert "本地影视" in page.cards()["第2话.srt"][0]
+    assert "本地影视" in page.js(f"{_el('.row[data-status=failed] .job-line')}.title")
     page.click("preset-anime")
     site.reply = lambda _prompt: "译文。"
     page.open_job_menu(".job-retry-more")

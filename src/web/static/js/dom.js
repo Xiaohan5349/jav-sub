@@ -1,7 +1,20 @@
-// DOM helpers, non-blocking Toast notifications, searchable combobox, and paste menu.
+// DOM helpers, non-blocking Toast notifications, the log, searchable combobox, and paste menu.
 
 export function byId(id) {
   return document.getElementById(id);
+}
+
+export function el(tag, className, ...children) {
+  const node = document.createElement(tag);
+  node.className = className;
+  node.append(...children);
+  return node;
+}
+
+/** Replaces the options only: the button inside a select shows the chosen one and has to stay. */
+export function setOptions(select, options) {
+  for (const option of [...select.options]) option.remove();
+  select.append(...options);
 }
 
 export function showToast(message, kind = 'info', durationMs = 3400) {
@@ -111,53 +124,50 @@ export function initLogControls() {
   }
 }
 
-export function initThemeToggle() {
-  const btn = byId('btn-theme-toggle');
-  const iconSun = byId('icon-theme-sun');
-  const iconMoon = byId('icon-theme-moon');
-  const applyTheme = (theme) => {
-    const isDark = theme === 'dark';
-    if (isDark) {
-      document.documentElement.dataset.theme = 'dark';
-    } else {
-      delete document.documentElement.dataset.theme;
-    }
-    if (iconSun) iconSun.toggleAttribute('hidden', !isDark);
-    if (iconMoon) iconMoon.toggleAttribute('hidden', isDark);
-  };
-  let initial = 'light';
-  try {
-    const saved = localStorage.getItem('jav_sub.theme');
-    if (saved === 'dark' || saved === 'light') {
-      initial = saved;
-    } else if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
-      initial = 'dark';
-    }
-  } catch {
-    // Ignore storage access errors
-  }
-  applyTheme(initial);
-  if (!btn) return;
-  btn.addEventListener('click', () => {
-    const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
-    applyTheme(next);
-    try {
-      localStorage.setItem('jav_sub.theme', next);
-    } catch {
-      // Ignore storage access errors
-    }
+/** Tab stays in the dialog on top instead of reaching the buttons behind it. */
+export function initFocusLoop() {
+  document.addEventListener('keydown', (ev) => {
+    const dialog = ev.key === 'Tab' && [...document.querySelectorAll('.modal-backdrop:not([hidden])')].at(-1);
+    if (!dialog) return;
+    const stops = [...dialog.querySelectorAll('button, input, select, textarea, summary, a[href], [tabindex]')]
+      .filter((e) => e.tabIndex >= 0 && !e.disabled && e.checkVisibility() && !e.parentElement.closest('select'));
+    if (!stops.length) return;
+    const [first, last] = [stops[0], stops.at(-1)];
+    const inside = dialog.contains(document.activeElement);
+    if (inside && document.activeElement !== (ev.shiftKey ? first : last)) return;
+    ev.preventDefault();
+    (ev.shiftKey ? last : first).focus();
   });
 }
 
 export function createModelCombobox(inputEl, listEl) {
   let allModels = [];
 
+  // On top of everything: the board it belongs to is too low for a list.
+  const open = () => {
+    const box = inputEl.getBoundingClientRect();
+    listEl.hidden = false;
+    if (!listEl.matches(':popover-open')) listEl.showPopover();
+    listEl.style.left = `${box.left}px`;
+    listEl.style.top = `${box.bottom + 4}px`;
+    listEl.style.width = `${box.width}px`;
+    listEl.style.maxHeight = `${Math.max(80, Math.min(240, innerHeight - box.bottom - 16))}px`;
+  };
+  const close = () => {
+    if (listEl.matches(':popover-open')) listEl.hidePopover();
+    listEl.hidden = true;
+  };
+  addEventListener('resize', close);
+  addEventListener('scroll', (ev) => {
+    if (ev.target !== inputEl && ev.target.contains(inputEl)) close();
+  }, true);
+
   function renderFiltered(filterText) {
     const q = (filterText || '').trim().toLowerCase();
     const matched = q ? allModels.filter((m) => m.toLowerCase().includes(q)) : allModels;
     listEl.textContent = '';
     if (!matched.length) {
-      listEl.hidden = true;
+      close();
       return;
     }
     for (const modelId of matched.slice(0, 120)) {
@@ -168,11 +178,11 @@ export function createModelCombobox(inputEl, listEl) {
         inputEl.value = modelId;
         inputEl.dispatchEvent(new Event('input', { bubbles: true }));
         inputEl.dispatchEvent(new Event('change', { bubbles: true }));
-        listEl.hidden = true;
+        close();
       });
       listEl.appendChild(li);
     }
-    listEl.hidden = false;
+    open();
   }
 
   inputEl.addEventListener('focus', () => {
@@ -182,12 +192,10 @@ export function createModelCombobox(inputEl, listEl) {
     renderFiltered(inputEl.value);
   });
   inputEl.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Escape') listEl.hidden = true;
+    if (ev.key === 'Escape') close();
   });
   inputEl.addEventListener('blur', () => {
-    window.setTimeout(() => {
-      listEl.hidden = true;
-    }, 150);
+    window.setTimeout(close, 150);
   });
 
   return {

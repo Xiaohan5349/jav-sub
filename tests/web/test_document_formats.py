@@ -213,7 +213,7 @@ def test_submit_mixed_documents_from_browser(site: Site, page: ui.Page, monkeypa
     page.enter("output-format", "srt", "change")
     page.click("btn-submit")
     page.wait("document.querySelectorAll('.status-pill.done').length === 2")
-    assert "2 段文本" in page.js("[...document.querySelectorAll('.job-line')].map(row => row.innerText).join(' ')")
+    assert "2 段文本" in page.js("[...document.querySelectorAll('.job-detail')].map(row => row.innerText).join(' ')")
     dest = site.root / "译文"
     srt = (dest / "episode.srt").read_text("utf-8-sig")
     assert "00:00:01,200 --> 00:00:03,500" in srt and "译文" in srt and "。" not in srt

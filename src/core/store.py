@@ -1275,10 +1275,11 @@ class JobStore:
             self._tombstone_ids([job_id], rev, time.time())
             return (True, rev)
 
-    def clear_finished_jobs(self) -> tuple[list[str], int]:
+    def clear_finished_jobs(self, *, keep_failed: bool = False) -> tuple[list[str], int]:
+        cleared = ("done", "cancelled") if keep_failed else ("done", "cancelled", "failed", "export_failed")
         with self._tx():
             rows = self._conn.execute(
-                "SELECT job_id FROM jobs WHERE status IN ('done', 'failed', 'cancelled', 'export_failed')"
+                f"SELECT job_id FROM jobs WHERE status IN ({','.join('?' * len(cleared))})", cleared
             ).fetchall()
             if not rows:
                 return ([], self.current_revision())

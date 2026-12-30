@@ -1,8 +1,9 @@
-// Sidebar choices, the settings dialog, model readiness, and what this window remembers.
+// Choices on the boards, the settings dialog, model readiness, and what this window remembers.
 
-import { byId, createModelCombobox, showToast } from './dom.js';
+import { byId, createModelCombobox, setOptions, showToast } from './dom.js';
 import { requestJson } from './api.js';
-import { DOCUMENTS, fileExt, isTextSource } from './jobs.js';
+import { unfold } from './flow.js';
+import { DOCUMENTS, PROFILE_LABELS, fileExt, isTextSource } from './jobs.js';
 
 const UI_MEMORY_KEY = 'jav_sub.ui_prefs.v2';
 
@@ -118,6 +119,7 @@ function initOutputControls(onChange) {
   const formatInfo = byId('output-format-info');
   const destSel = byId('output-dest');
   const dirInput = byId('f-output-dir');
+  const pdfOcr = byId('pdf-ocr');
   let sources = describeSources([]);
   let translatedMode = 'zh';
 
@@ -131,8 +133,12 @@ function initOutputControls(onChange) {
     byId('mode-note').hidden = !sources.hasText;
 
     const [first, ...others] = sources.formats;
-    if (!sources.convertible) formatSel.value = 'source';
-    formatSel.hidden = !sources.convertible;
+    byId('output-format-row').hidden = !sources.convertible;
+    setOptions(formatSel, [
+      new Option(others.length ? '按文件类型分别导出' : `${first.toUpperCase()}（原格式）`, 'source'),
+      new Option(others.length ? '字幕都导出为 SRT' : 'SRT', 'srt'),
+    ]);
+    formatSel.value = sources.convertible && prefs.format === 'srt' ? 'srt' : 'source';
     formatInfo.hidden = sources.convertible;
     formatInfo.textContent = others.length ? '按文件类型分别导出' : first === 'txt' ? 'TXT 纯文本' : first === 'srt' ? 'SRT 字幕' : first.toUpperCase();
     const has = (ext) => sources.formats.includes(ext);
@@ -141,8 +147,6 @@ function initOutputControls(onChange) {
     byId('fields-note').hidden = !has('json') && !has('csv');
     byId('pdf-ocr-row').hidden = !has('pdf');
     byId('pdf-note').hidden = !has('pdf');
-    formatSel.options[0].textContent = others.length ? '按文件类型分别导出' : `${first.toUpperCase()}（原格式）`;
-    formatSel.options[1].textContent = others.length ? '字幕都导出为 SRT' : 'SRT';
     byId('output-dir-row').hidden = destSel.value !== 'custom';
     onChange();
   }
@@ -162,7 +166,11 @@ function initOutputControls(onChange) {
     const btn = ev.target.closest('.seg-btn');
     if (btn) setMode(btn.dataset.mode);
   });
-  formatSel.addEventListener('change', sync);
+  formatSel.addEventListener('change', () => {
+    savePrefs({ format: formatSel.value });
+    sync();
+  });
+  pdfOcr.addEventListener('change', () => savePrefs({ pdfOcr: pdfOcr.value }));
   dirInput.addEventListener('change', saveDir);
   destSel.addEventListener('change', () => {
     saveDir();
@@ -176,6 +184,7 @@ function initOutputControls(onChange) {
       dirInput.value = prefs.outputDir || '';
       // Before there was a choice, any folder in the field was the one to use.
       destSel.value = prefs.dest || (prefs.outputDir ? 'custom' : 'source');
+      if ([...pdfOcr.options].some((option) => option.value === prefs.pdfOcr)) pdfOcr.value = prefs.pdfOcr;
       setMode(['zh', 'bilingual', 'ja_only'].includes(prefs.mode) ? prefs.mode : 'zh');
     },
     setSources(paths) {
@@ -190,11 +199,13 @@ function initOutputControls(onChange) {
     sources: () => sources,
     isOriginal: () => modeInput.value === 'ja_only',
     modeLabel: () => seg.querySelector('.is-active').textContent,
+    destLabel: () => destSel.selectedOptions[0].textContent.replace('…', ''),
     toSrt: () => formatSel.value === 'srt',
     /** The part of a submission that is decided here. */
     read() {
       const custom = destSel.value === 'custom';
       if (custom && !dirInput.value.trim()) {
+        unfold();
         dirInput.focus();
         throw new Error('请填写或浏览选择保存目录，或改为「源文件所在目录」');
       }
@@ -204,16 +215,24 @@ function initOutputControls(onChange) {
         output_subfolder: destSel.value === 'subfolder',
         ...(sources.formats.includes('json') && { json_fields: byId('json-fields').value.trim() }),
         ...(sources.formats.includes('csv') && { csv_columns: byId('csv-columns').value.trim() }),
-        ...(sources.formats.includes('pdf') && { pdf_ocr: byId('pdf-ocr').value }),
+        ...(sources.formats.includes('pdf') && { pdf_ocr: pdfOcr.value }),
         ...(sources.convertible && { output_format: formatSel.value }),
       };
     },
   };
 }
 
-let readinessHasWarnings = false;
+let readinessNotes = []; // [text, class] of each line.
 let latestSidebarModelUpdate = null;
 let modelUpdateSeq = 0;
+
+let shownNotice = '';
+
+/** Everything about the notice that takes room. The progress of a download is not part of it. */
+function noticeShape() {
+  const st = latestSidebarModelUpdate;
+  return JSON.stringify([readinessNotes, st && [st.state, st.show_sidebar_notice, st.can_update, st.notice_summary]]);
+}
 
 function updateReadinessPanelVisibility() {
   const panel = byId('panel-model-requirements');
@@ -226,6 +245,18 @@ function updateReadinessPanelVisibility() {
   const btnCancel = byId('btn-sidebar-model-cancel');
   const btnDismiss = byId('btn-sidebar-model-dismiss');
   if (!panel) return;
+
+  // The notice takes its place from the task list, whose lowest rows would turn into its buttons under the pointer.
+  // So it changes its size only while the pointer is somewhere else.
+  const tasks = document.querySelector('.tasks');
+  const shape = noticeShape();
+  if (shape !== shownNotice && tasks.matches(':hover')) {
+    tasks.removeEventListener('pointerleave', updateReadinessPanelVisibility);
+    tasks.addEventListener('pointerleave', updateReadinessPanelVisibility, { once: true });
+    return;
+  }
+  shownNotice = shape;
+  byId('model-requirements-notice').replaceChildren(...readinessNotes.map(([textContent, className]) => el('div', { textContent, className })));
 
   const st = latestSidebarModelUpdate;
   const isBusy = Boolean(st && (st.state === 'downloading' || st.state === 'verifying'));
@@ -255,47 +286,16 @@ function updateReadinessPanelVisibility() {
     if (btnDismiss) btnDismiss.hidden = isBusy;
   }
 
-  panel.hidden = !readinessHasWarnings && !showModel;
-}
-
-/**
- * The notice card can come, change or go at any moment, even while the mouse button is down, and the file tile gives up
- * spare height for it. Call this before the change: under a pointer the sidebar keeps its layout until the pointer
- * leaves. The card is the last in the sidebar. One that is there keeps its height, so nothing scrolls up either.
- */
-function keepSidebarStill() {
-  const sidebar = document.querySelector('.sidebar-scroll');
-  if (!sidebar.matches(':hover') || sidebar.classList.contains('is-held')) return;
-  const files = byId('section-source');
-  files.style.minHeight = `${files.getBoundingClientRect().height}px`;
-  sidebar.classList.add('is-held');
-  const notice = byId('panel-model-requirements');
-  if (!notice.hidden) {
-    sidebar.classList.add('has-fixed-notice');
-    notice.style.height = `${notice.getBoundingClientRect().height}px`;
-  }
-  sidebar.addEventListener(
-    'pointerleave',
-    () => {
-      files.style.minHeight = '';
-      notice.style.height = '';
-      sidebar.classList.remove('is-held', 'has-fixed-notice');
-    },
-    { once: true }
-  );
+  panel.hidden = !readinessNotes.length && !showModel;
 }
 
 export function syncModelUpdatePanel(modelUpdateState) {
-  keepSidebarStill();
   modelUpdateSeq += 1;
   latestSidebarModelUpdate = modelUpdateState || null;
   updateReadinessPanelVisibility();
 }
 
 export async function refreshModelRequirements(probeCuda = false) {
-  const panel = byId('panel-model-requirements');
-  const notice = byId('model-requirements-notice');
-  if (!panel || !notice) return;
   const startSeq = modelUpdateSeq;
   try {
     const { data } = await requestJson(`/api/model-requirements?probe_cuda=${probeCuda ? 'true' : 'false'}`);
@@ -304,30 +304,20 @@ export async function refreshModelRequirements(probeCuda = false) {
       ...(data.items || []).map((it) =>
         el('li', {}, el('span', { textContent: it.label }), el('span', {
           className: it.ready ? 'component-ready' : 'component-missing',
-          textContent: it.ready ? '已就绪' : `未就绪 · ${it.size_hint}`,
+          textContent: it.ready ? '已就绪' : `未就绪，${it.size_hint}`,
         }))
       )
     );
     const cudaWarn = (data.cuda && data.cuda.warning) || '';
-    keepSidebarStill();
-    notice.textContent = '';
-    if (cudaWarn) {
-      const warnDiv = document.createElement('div');
-      warnDiv.className = 'readiness-warn';
-      warnDiv.textContent = cudaWarn;
-      notice.appendChild(warnDiv);
-    }
+    readinessNotes = cudaWarn ? [[cudaWarn, 'readiness-warn']] : [];
     if (missing.length) {
-      const infoDiv = document.createElement('div');
       const labels = missing.map((m) => `${m.label} (${m.size_hint})`).join('、');
-      infoDiv.textContent = missing.some(m => m.manual)
+      readinessNotes.push([missing.some(m => m.manual)
         ? '缺少组件，请检查指定的本地模型文件：' + labels
         : data.auto_download
         ? `首次运行相应阶段时将自动下载：${labels}`
-        : `缺少本地组件（已关闭自动下载）：${labels}`;
-      notice.appendChild(infoDiv);
+        : `缺少本地组件（已关闭自动下载）：${labels}`, '']);
     }
-    readinessHasWarnings = Boolean(missing.length || cudaWarn);
     if (data.asr_model_update && startSeq === modelUpdateSeq) {
       latestSidebarModelUpdate = data.asr_model_update;
     }
@@ -553,7 +543,7 @@ function initWorkDialog({ review, sidebarSel, canDraft, listWorks, reloadSetting
   /** Point the editor at a stored work (or a blank one) without touching the typed text. */
   function setSaved(work) {
     saved = work;
-    workSel.replaceChildren(...listWorks().map((w) => new Option(w.name, w.id)));
+    setOptions(workSel, listWorks().map((w) => new Option(w.name, w.id)));
     if (!saved.id) workSel.add(new Option('（新作品）', ''), 0);
     workSel.value = saved.id;
     syncState();
@@ -674,7 +664,8 @@ function initWorkDialog({ review, sidebarSel, canDraft, listWorks, reloadSetting
       show(data);
       await reloadSettings();
       setSaved(data);
-      if (isNew && !sidebarSel().value) {
+      // With an API there is no choice to see, so none is made.
+      if (isNew && !byId('work-field').hidden && !sidebarSel().value) {
         sidebarSel().value = data.id;
         sidebarSel().dispatchEvent(new Event('change'));
       }
@@ -756,7 +747,7 @@ function initWorkDialog({ review, sidebarSel, canDraft, listWorks, reloadSetting
       if (!opening) return;
       const { data } = await requestJson('/api/jobs');
       const done = data.jobs.filter((j) => j.status === 'done' && j.archive_available);
-      jobSel.replaceChildren(...done.map((j) => new Option(j.video_name, j.id)));
+      setOptions(jobSel, done.map((j) => new Option(j.video_name, j.id)));
       if (!done.length) jobSel.add(new Option('还没有已完成的任务', ''));
       btnExtractJob.disabled = !done.length;
       extractPanel.scrollIntoView({ block: 'nearest' });
@@ -905,7 +896,7 @@ const ENGINE_LABELS = { jav: '影视', anime: 'ACG', api: 'API' };
 const DEFAULT_FILTER = { original: false, jav: true, anime: false, api: false };
 
 /**
- * Choices in the sidebar are saved as soon as they are made, those in the settings dialog with 保存设置.
+ * Choices on the boards are saved as soon as they are made, those in the settings dialog with 保存设置.
  * `dirty` holds the fields whose value the server does not have yet.
  */
 export function initSettingsController() {
@@ -951,7 +942,7 @@ export function initSettingsController() {
   let englishElsewhere = false; // ACG has no English. The other modes get it back.
   let testingProxy = false;
   let beforeEditing = new Map();
-  let unsavedBefore = new Set(); // A save from the sidebar that failed or is still running.
+  let unsavedBefore = new Set(); // A save from the boards that failed or is still running.
 
   const bindings = [
     { el: byId('cn-mirror-enabled'), key: 'CN_MIRROR_ENABLED', load: (d) => Boolean(d.cn_mirror_enabled) },
@@ -984,7 +975,7 @@ export function initSettingsController() {
     dirty.add(el);
   }
 
-  /** Changed since the dialog was opened. A sidebar choice that is still being saved is not. */
+  /** Changed since the dialog was opened. A choice on a board that is still being saved is not. */
   const isDraft = (el) => dirty.has(el) && dialog.holds(el) && read(el) !== beforeEditing.get(el);
 
   function getMaxWorkers() {
@@ -1086,9 +1077,9 @@ export function initSettingsController() {
   }
 
   function showModels(selected) {
-    localGguf.replaceChildren(
-      ...modelsOf(engine).map((path) => new Option(path ? path.split(/[\\/]/).pop() : defaultModelFile || '默认模型', path))
-    );
+    setOptions(localGguf, modelsOf(engine).map(
+      (path) => new Option(path ? path.split(/[\\/]/).pop() : defaultModelFile || '默认模型', path)
+    ));
     localGguf.value = selected;
   }
 
@@ -1126,13 +1117,12 @@ export function initSettingsController() {
     worksError = data.works_error || '';
     for (const [sel, id] of [[workSel, data.work_id], [hymtWorkSel, data.hymt_work_id]]) {
       const keep = dirty.has(sel) ? sel.value : id || '';
-      sel.replaceChildren(new Option('不使用作品词表', ''));
+      setOptions(sel, [new Option('不使用作品词表', '')]);
       for (const w of works) sel.add(new Option(`${w.name}（${w.count} 条）`, w.id));
       if (keep && !works.some((w) => w.id === keep)) sel.add(new Option('（找不到所选作品）', keep));
       sel.value = keep;
     }
-    byId('btn-manage-works').disabled = Boolean(worksError);
-    byId('btn-settings-works').disabled = Boolean(worksError);
+    for (const id of ['btn-manage-works', 'btn-settings-works', 'btn-open-works']) byId(id).disabled = Boolean(worksError);
   }
 
   function syncWorkNotes() {
@@ -1176,8 +1166,10 @@ export function initSettingsController() {
       btn.disabled = !loaded || (btn.dataset.engine === 'anime' && !sakuraModels.length);
     }
     byId('preset-anime').title = sakuraModels.length ? '' : '请将 Sakura-14B-Qwen3 v2 GGUF 放入 models/local 后刷新。';
-    byId('translation-heading').textContent = original ? '语音识别' : '翻译设置';
     byId('btn-open-translation').hidden = original;
+    byId('btn-manage-works').hidden = original || api;
+    byId('engine-short').hidden = original;
+    byId('engine-short').textContent = PROFILE_LABELS[engine];
     byId('translate-rows').hidden = original;
     byId('original-rows').hidden = !original;
     byId('local-model-field').hidden = api;
@@ -1190,6 +1182,15 @@ export function initSettingsController() {
     byId('btn-open-subtitle').hidden = !output.sources().hasSubtitles;
     englishOption.disabled = anime;
     originalFilter.checked = filterBox.checked;
+    const { hasVideo } = output.sources();
+    byId('asr-rows').hidden = !hasVideo;
+    byId('asr-pass').hidden = hasVideo;
+    // What a folded board says.
+    byId('brief-asr').textContent = !hasVideo ? '全是文本，跳过' : filterBox.checked ? '过滤密集语气词' : '保留语气词';
+    byId('brief-tr').textContent = original
+      ? '只要原文，跳过'
+      : [PROFILE_LABELS[engine], targetLangSel.value, !api && works.find((w) => w.id === activeWork().value)?.name].filter(Boolean).join('，');
+    byId('brief-out').textContent = `${output.modeLabel()}，${output.destLabel()}`;
 
     const model = api ? modelInput.value.trim() || '未选择模型' : localGguf.selectedOptions[0]?.textContent;
     byId('engine-summary').textContent = `${ENGINE_LABELS[engine]} · ${model} → ${targetLangSel.value}`;
@@ -1241,7 +1242,7 @@ export function initSettingsController() {
     syncUi();
   }
 
-  // --- Sidebar ---
+  // --- Boards ---
 
   byId('engine-segmented').addEventListener('click', (ev) => {
     const btn = ev.target.closest('.seg-btn');
@@ -1259,6 +1260,7 @@ export function initSettingsController() {
   originalFilter.addEventListener('change', () => {
     change(filterBox, originalFilter.checked);
     rememberFilter();
+    syncUi();
     autosave();
   });
   stylePresetSel.addEventListener('change', () => {
@@ -1330,6 +1332,7 @@ export function initSettingsController() {
   });
   byId('btn-manage-works').addEventListener('click', () => workDialog.open());
   byId('btn-settings-works').addEventListener('click', () => workDialog.open());
+  byId('btn-open-works').addEventListener('click', () => workDialog.open());
 
   byId('btn-jav-candidates').addEventListener('click', async () => {
     try {

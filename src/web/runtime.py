@@ -1100,12 +1100,19 @@ class WebRuntime:
         self._publish_queue_resync(rev, stage="reordered")
         return updated
 
-    def cancel_or_delete_job(self, job_id: str) -> dict[str, Any]:
+    def cancel_or_delete_job(self, job_id: str, *, intent: str = "", run_id: str = "") -> dict[str, Any]:
+        """Cancel what is unfinished, delete what has ended. With an intent, a task that has changed meanwhile is left alone."""
         with self._queue_cv:
             job, is_tomb, epoch, rev = self.store.get_job(job_id)
             if job is None:
                 return {"action": "gone" if is_tomb else "missing", "epoch": epoch, "revision": rev}
             status = str(job["status"])
+            if intent == "cancel" and status not in ACTIVE_STATUSES:
+                raise ValueError("任务已经结束，没有取消")
+            if intent == "delete" and status in ACTIVE_STATUSES:
+                raise ValueError("任务又开始了，没有删除记录")
+            if run_id and run_id != str(job["run_id"]):
+                raise ValueError("任务已经重新开始过，没有改动")
             if status in ACTIVE_STATUSES:
                 # Single-job cancel always overrides any pending pause intent.
                 self._pausing_job_ids.discard(job_id)
@@ -1291,8 +1298,22 @@ class WebRuntime:
                 except Exception:
                     logger.debug("Refresh model status after storage cleanup skipped", exc_info=True)
 
-    def clear_finished(self) -> tuple[list[str], int]:
-        removed, rev = self.store.clear_finished_jobs()
+    def when_idle(self, action: Callable[[], None]) -> bool:
+        """Do what ends all work, sleep or shutdown, unless something runs, waits or is being written.
+
+        The lock is held meanwhile, so nothing can be started between the look and the action.
+        """
+        with self._queue_cv:
+            # The same reasons that hold up a cleanup, and also paused tasks.
+            idle, _ = self._can_start_storage_cleanup_locked()
+            jobs, _, _ = self.store.list_jobs()
+            if not idle or any(job["status"] in ACTIVE_STATUSES for job in jobs):
+                return False
+            action()
+            return True
+
+    def clear_finished(self, *, keep_failed: bool = False) -> tuple[list[str], int]:
+        removed, rev = self.store.clear_finished_jobs(keep_failed=keep_failed)
         for jid in removed:
             shutil.rmtree(self.paths.jobs_tmp_dir / jid, ignore_errors=True)
         if removed:

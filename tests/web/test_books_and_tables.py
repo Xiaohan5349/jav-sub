@@ -681,7 +681,7 @@ def test_browser_shows_the_choices_for_the_pending_files(
     site.rt.settings.save(ANIME)
     page.resize(924, 580)  # The smallest desktop window.
     page.load(with_notice=True)
-    rows = ("json-fields-row", "csv-columns-row", "fields-note", "pdf-ocr-row", "pdf-note", "output-format")
+    rows = ("json-fields-row", "csv-columns-row", "fields-note", "pdf-ocr-row", "pdf-note", "output-format-row")
     page.click("drop-zone")
     page.wait("document.querySelectorAll('.pending-item').length === 1")
     assert all(page.js(f"document.getElementById('{row}').hidden") for row in rows)
@@ -692,7 +692,7 @@ def test_browser_shows_the_choices_for_the_pending_files(
     for field in ("json-fields", "csv-columns", "pdf-ocr"):
         page.click(field)
         page.press("Escape", 27)
-        inside = "(e => { const b = e.getBoundingClientRect(), s = e.closest('.config-line').getBoundingClientRect();"
+        inside = "(e => { const b = e.getBoundingClientRect(), s = e.closest('.mb').getBoundingClientRect();"
         assert page.js(inside + f" return b.width > 80 && b.right <= s.right + 1; }})(document.getElementById('{field}'))")
     page.enter("json-fields", "text2")
     page.enter("csv-columns", "備考")

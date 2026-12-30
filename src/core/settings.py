@@ -53,6 +53,7 @@ CN_DEFAULT_HF_ENDPOINT = "https://hf-mirror.com"
 
 SETTINGS_SPECS: tuple[SettingSpec, ...] = (
     # Network & Hub
+    SettingSpec("UI_PICTURE_FOLDER", "text", ""),
     SettingSpec("CN_MIRROR_ENABLED", "bool", "0", ui_writable=True),
     SettingSpec("HF_ENDPOINT", "text", "", ui_writable=True),
     SettingSpec(

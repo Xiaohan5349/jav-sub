@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import subprocess
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Callable, Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -38,9 +39,11 @@ from llm.transport import fetch_available_models
 from llm.vram import inspect_gguf_geometry
 from subtitles.srt import parse_srt_bytes
 from subtitles.term_candidates import extract_term_candidates
+from web.desktop import find_picture, list_pictures, remind, shut_down_computer, suspend_computer
 from web.runtime import WebRuntime
 from web.security import (
     MAX_BATCH_VIDEO_PATHS,
+    PICTURE_DIALOG_ID,
     LocalOriginSecurityMiddleware,
     open_video_with_subtitle,
     pick_native_directory,
@@ -164,6 +167,10 @@ class JobActionBody(BaseModel):
     job_id: str
 
 
+class AllDoneBody(BaseModel):
+    action: Literal["remind", "sleep", "shutdown"]
+
+
 class DroppedPathsBody(BaseModel):
     paths: list[str] = Field(default_factory=list)
 
@@ -177,6 +184,15 @@ class StorageCleanBody(BaseModel):
 
     categories: list[str] = Field(default_factory=list)
     model_item_ids: list[str] = Field(default_factory=list)
+
+
+class PageFiles(StaticFiles):
+    """The window keeps its cache between starts. It has to ask every time, or an update would show old files."""
+
+    def file_response(self, *args: Any, **kwargs: Any) -> Response:
+        response = super().file_response(*args, **kwargs)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
 
 
 def _state_headers(epoch: int, revision: int) -> dict[str, str]:
@@ -725,9 +741,11 @@ def create_app(
         raise HTTPException(status_code=404, detail="找不到该任务")
 
     @app.delete("/api/jobs/{job_id}")
-    async def remove_or_cancel_job(job_id: str, response: Response) -> dict[str, Any]:
+    async def remove_or_cancel_job(
+        job_id: str, response: Response, intent: Literal["", "cancel", "delete"] = "", run_id: str = ""
+    ) -> dict[str, Any]:
         try:
-            res = await asyncio.to_thread(rt().cancel_or_delete_job, job_id)
+            res = await asyncio.to_thread(rt().cancel_or_delete_job, job_id, intent=intent, run_id=run_id)
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
         for k, v in _state_headers(res["epoch"], res["revision"]).items():
@@ -737,9 +755,9 @@ def create_app(
         return res
 
     @app.delete("/api/jobs")
-    async def clear_finished_jobs(response: Response) -> dict[str, Any]:
+    async def clear_finished_jobs(response: Response, keep_failed: bool = False) -> dict[str, Any]:
         r = rt()
-        removed, rev = await asyncio.to_thread(r.clear_finished)
+        removed, rev = await asyncio.to_thread(r.clear_finished, keep_failed=keep_failed)
         for k, v in _state_headers(r.store.epoch, rev).items():
             response.headers[k] = v
         return {"removed": removed, "epoch": r.store.epoch, "revision": rev}
@@ -857,6 +875,46 @@ def create_app(
     async def api_pick_output_dir() -> dict[str, Any]:
         selected = await asyncio.to_thread(pick_native_directory, "选择输出目录")
         return {"path": selected}
+
+    # --- Background Picture, Reminder, Sleep & Shutdown Routes ---------------
+
+    def _pictures() -> dict[str, Any]:
+        folder = rt().settings.current().raw("UI_PICTURE_FOLDER")
+        return {"folder": folder, "names": list_pictures(folder)}
+
+    @app.get("/api/pictures")
+    async def api_pictures() -> dict[str, Any]:
+        return await asyncio.to_thread(_pictures)
+
+    @app.post("/api/pictures/pick-folder")
+    async def api_pick_picture_folder() -> dict[str, Any]:
+        selected = await asyncio.to_thread(pick_native_directory, "选择放背景图片的文件夹", PICTURE_DIALOG_ID)
+        if selected:
+            try:
+                await asyncio.to_thread(rt().save_settings_guarded, {"UI_PICTURE_FOLDER": selected})
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+        return {"picked": bool(selected), **await asyncio.to_thread(_pictures)}
+
+    @app.get("/api/pictures/file")
+    async def api_picture_file(name: str) -> FileResponse:
+        path = await asyncio.to_thread(find_picture, rt().settings.current().raw("UI_PICTURE_FOLDER"), name)
+        if path is None:
+            raise HTTPException(404, "找不到这张图片")
+        return FileResponse(path, headers={"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"})
+
+    @app.post("/api/all-done")
+    async def api_all_done(body: AllDoneBody) -> dict[str, Any]:
+        if body.action == "remind":
+            await asyncio.to_thread(remind)
+            return {"ok": True}
+        try:
+            done = await asyncio.to_thread(rt().when_idle, suspend_computer if body.action == "sleep" else shut_down_computer)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise HTTPException(500, f"系统没有接受这个操作：{exc}") from exc
+        if not done:
+            raise HTTPException(409, "还有工作没有结束，或者开着另一个 SubSakura 窗口，没有让电脑睡眠或关机")
+        return {"ok": True}
 
     @app.post("/api/resolve-dropped")
     async def api_resolve_dropped(body: DroppedPathsBody) -> dict[str, Any]:
@@ -1028,9 +1086,9 @@ def create_app(
 
     assets_dir = ws.root / "src" / "assets"
     if assets_dir.is_dir():
-        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+        app.mount("/assets", PageFiles(directory=str(assets_dir)), name="assets")
 
     static_dir = Path(__file__).resolve().parent / "static"
-    app.mount("/", StaticFiles(directory=str(static_dir), html=True), name="static")
+    app.mount("/", PageFiles(directory=str(static_dir), html=True), name="static")
 
     return app

@@ -154,3 +154,21 @@ assert.deepEqual(exportFormat(text('a.txt', 'a.zh.txt')), { ext: 'txt', noun: '�
 assert.deepEqual(exportFormat(text('a.pdf', 'a.zh.pdf')), { ext: 'pdf', noun: '文本' });
 assert.deepEqual(exportFormat({ video_path: 'a.mkv', output_path: 'a.srt' }), { ext: 'srt', noun: '字幕' });
 console.log('ok - jobs_state.mjs reducer verified');
+
+// A late deletion of an earlier run does not remove the task that was started again.
+const late = createJobsState();
+applyJobsSnapshot(late, [{ id: 'r', status: 'running', revision: 10 }], 5, 10);
+assert.equal(applyJobEvent(late, { epoch: 5, revision: 8, job_id: 'r', deleted: true }), 'ignore');
+applyJobEvent(late, { epoch: 5, revision: 8, stage: 'cleared_finished', deleted_ids: ['r'] });
+assert.equal(late.byId.has('r'), true);
+
+// Only a queue whose last task ended by itself may be followed by sleep or shutdown.
+const { howItEnded } = await import('../../../src/web/static/js/finish.js');
+const at = (id, status, updated_at) => ({ id, status, updated_at });
+const was = (...ids) => new Set(ids);
+assert.equal(howItEnded(was(), [at('old', 'done', 1)]), '');
+assert.equal(howItEnded(was('a'), [at('a', 'done', 2), at('b', 'queued', 1)]), '');
+assert.equal(howItEnded(was('a'), [at('a', 'failed', 2), at('old', 'cancelled', 1)]), 'done');
+assert.equal(howItEnded(was('a'), [at('a', 'cancelled', 2), at('old', 'done', 3)]), 'emptied');
+assert.equal(howItEnded(was('a'), [at('old', 'done', 1)]), 'emptied');
+assert.equal(howItEnded(was('a', 'b'), [at('a', 'done', 2), at('b', 'cancelled', 3)]), 'emptied');
