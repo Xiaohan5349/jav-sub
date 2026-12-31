@@ -1675,8 +1675,10 @@ function initDegradedModal() {
   const titleEl = byId('degraded-job-title');
   const listEl = byId('degraded-range-list');
   let copyText = '';
+  let openSeq = 0;
 
   function close() {
+    openSeq += 1;
     modal.hidden = true;
   }
 
@@ -1694,22 +1696,34 @@ function initDegradedModal() {
 
   return {
     async open(job) {
+      const seq = (openSeq += 1);
       let ranges = [];
       try {
         const { data } = await requestJson(`/api/jobs/${encodeURIComponent(job.id)}/subtitles`);
+        if (seq !== openSeq) return;
         ranges = Array.isArray(data.asr_degraded_ranges) ? data.asr_degraded_ranges : [];
       } catch (err) {
+        if (seq !== openSeq) return;
         showToast(err.message, 'error');
         return;
       }
       titleEl.textContent = `《${job.video_name || job.id}》`;
       listEl.textContent = '';
-      for (const range of ranges) {
+      if (ranges.length === 0) {
         const li = document.createElement('li');
-        li.textContent = formatDegradedRangeLine(range);
+        li.textContent = '未在归档中找到降级区间明细。';
         listEl.appendChild(li);
+        copyText = '';
+        btnCopy.disabled = true;
+      } else {
+        for (const range of ranges) {
+          const li = document.createElement('li');
+          li.textContent = formatDegradedRangeLine(range);
+          listEl.appendChild(li);
+        }
+        copyText = buildDegradedReportText(job, ranges);
+        btnCopy.disabled = false;
       }
-      copyText = buildDegradedReportText(job, ranges);
       modal.hidden = false;
     },
   };

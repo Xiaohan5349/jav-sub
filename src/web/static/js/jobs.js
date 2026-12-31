@@ -780,13 +780,27 @@ export function renderJobsView(state, onRefreshNeeded, handlers = {}) {
       Number(job.subtitle_cue_count) === 0
         ? '0'
         : '1';
+    const degraded = computeDegradedBadge(job);
+    const degradedKey = degraded ? `${degraded.tone}:${degraded.text}` : '';
     const actionKey = `${job.status}:${isFirstPending ? '1' : '0'}:${job.mode || ''}:${job.target_lang || ''}:${job.archive_available ? '1' : '0'}:${job.archive_has_translation ? '1' : '0'}:${job.archive_has_source ? '1' : '0'}:${job.generation_id ? '1' : '0'}:${srtSrc ? '1' : '0'}:${audioSrc ? '1' : '0'}:${zeroCuesFlag}`;
-    const renderKey = `${titlePath}\u0000${titleText}\u0000${metaLabel}\u0000${job.status}\u0000${pct}\u0000${isIndeterminate ? '1' : '0'}\u0000${barTone}\u0000${isError ? '1' : '0'}\u0000${detailText}\u0000${actionKey}`;
+    const renderKey = `${titlePath}\u0000${titleText}\u0000${metaLabel}\u0000${job.status}\u0000${pct}\u0000${isIndeterminate ? '1' : '0'}\u0000${barTone}\u0000${isError ? '1' : '0'}\u0000${detailText}\u0000${actionKey}\u0000${degradedKey}`;
 
     if (card.dataset.renderKey !== renderKey) {
       title.title = titlePath;
       title.textContent = titleText;
       metaTag.textContent = metaLabel;
+
+      degradedBadge.hidden = !degraded;
+      degradedBadge.className = `job-degraded-badge${degraded ? ` ${degraded.tone}` : ''}`;
+      degradedBadge.textContent = degraded ? degraded.text : '';
+      degradedBadge.title = degraded ? '查看可能缺失或未完整识别的区间' : '';
+      degradedBadge.onclick =
+        degraded && typeof handlers.onShowDegraded === 'function'
+          ? (ev) => {
+              ev.stopPropagation();
+              handlers.onShowDegraded(job);
+            }
+          : null;
 
       pill.className = `status-pill ${job.status}`;
       pill.textContent = pillText;
@@ -808,19 +822,6 @@ export function renderJobsView(state, onRefreshNeeded, handlers = {}) {
       }
       card.dataset.renderKey = renderKey;
     }
-
-    const degraded = computeDegradedBadge(job);
-    degradedBadge.hidden = !degraded;
-    degradedBadge.className = `job-degraded-badge${degraded ? ` ${degraded.tone}` : ''}`;
-    degradedBadge.textContent = degraded ? degraded.text : '';
-    degradedBadge.title = degraded ? '查看可能缺失或未完整识别的区间' : '';
-    degradedBadge.onclick =
-      degraded && typeof handlers.onShowDegraded === 'function'
-        ? (ev) => {
-            ev.stopPropagation();
-            handlers.onShowDegraded(job);
-          }
-        : null;
 
     const currentAtIdx = listEl.children[i];
     if (currentAtIdx !== card) {
