@@ -245,6 +245,48 @@ function formatJobMetaLabel(job) {
   return `${kindPrefix}${modeLabel} · ${backendLabel}`;
 }
 
+const DEGRADED_REASON_LABELS = { loop_detected: '重复循环', truncated_at_cap: '触顶' };
+
+function normalizeCount(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.floor(n);
+}
+
+export function computeDegradedBadge(job) {
+  if (!job || job.status !== 'done' || !job.archive_available) return null;
+  const total = normalizeCount(job.asr_degraded_count);
+  const empty = normalizeCount(job.asr_degraded_empty_count);
+  if (empty > 0) return { tone: 'warn', text: `${empty} 段可能缺字幕` };
+  if (total > 0) return { tone: 'info', text: `${total} 段结果可能不完整` };
+  return null;
+}
+
+export function formatRangeHms(seconds) {
+  if (seconds === null || seconds === undefined || seconds === '') return '--:--:--';
+  const s = Number(seconds);
+  if (!Number.isFinite(s) || s < 0) return '--:--:--';
+  const total = Math.round(s);
+  const hours = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  return `${String(hours).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+export function formatDegradedRangeLine(range) {
+  const r = range && typeof range === 'object' ? range : {};
+  const span = `${formatRangeHms(r.start)}–${formatRangeHms(r.end)}`;
+  const reason = DEGRADED_REASON_LABELS[r.reason] || '未知原因';
+  const state = r.empty ? '未产出字幕' : '保留部分结果';
+  return `${span} · ${reason} · ${state}`;
+}
+
+export function buildDegradedReportText(job, ranges) {
+  const list = Array.isArray(ranges) ? ranges : [];
+  const name = (job && (job.video_name || job.id)) || '任务';
+  return [`《${name}》降级区间清单（${list.length} 段）：`, ...list.map(formatDegradedRangeLine)].join('\n');
+}
+
 let activeJobMenuEl = null;
 let activeJobMenuAnchor = null;
 let jobMenuListenersBound = false;
@@ -483,7 +525,11 @@ function createJobCardSkeleton(jobId) {
   title.className = 'job-title';
   const metaTag = document.createElement('span');
   metaTag.className = 'job-meta-tag';
-  titleWrap.append(title, metaTag);
+  const degradedBadge = document.createElement('button');
+  degradedBadge.type = 'button';
+  degradedBadge.className = 'job-degraded-badge';
+  degradedBadge.hidden = true;
+  titleWrap.append(title, metaTag, degradedBadge);
 
   const pill = document.createElement('span');
   pill.className = 'status-pill';
@@ -504,7 +550,7 @@ function createJobCardSkeleton(jobId) {
   bottom.append(detail, actions);
 
   card.append(top, track, bottom);
-  card._refs = { title, metaTag, pill, bar, detail, actions };
+  card._refs = { title, metaTag, degradedBadge, pill, bar, detail, actions };
   return card;
 }
 
@@ -688,7 +734,7 @@ export function renderJobsView(state, onRefreshNeeded, handlers = {}) {
       card = createJobCardSkeleton(job.id);
       existingCards.set(job.id, card);
     }
-    const { title, metaTag, pill, bar, detail, actions } = card._refs;
+    const { title, metaTag, degradedBadge, pill, bar, detail, actions } = card._refs;
 
     const titleText = job.video_name || job.id;
     const titlePath = job.video_path || job.video_name || '';
@@ -762,6 +808,19 @@ export function renderJobsView(state, onRefreshNeeded, handlers = {}) {
       }
       card.dataset.renderKey = renderKey;
     }
+
+    const degraded = computeDegradedBadge(job);
+    degradedBadge.hidden = !degraded;
+    degradedBadge.className = `job-degraded-badge${degraded ? ` ${degraded.tone}` : ''}`;
+    degradedBadge.textContent = degraded ? degraded.text : '';
+    degradedBadge.title = degraded ? '查看可能缺失或未完整识别的区间' : '';
+    degradedBadge.onclick =
+      degraded && typeof handlers.onShowDegraded === 'function'
+        ? (ev) => {
+            ev.stopPropagation();
+            handlers.onShowDegraded(job);
+          }
+        : null;
 
     const currentAtIdx = listEl.children[i];
     if (currentAtIdx !== card) {
