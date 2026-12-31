@@ -65,7 +65,8 @@
 # --on-exists: overwrite | skip | rename（默认 overwrite）
 .\jav-sub-cli.cmd run sample-a.mp4 --mode bilingual --on-exists skip --json
 
-# 递归扫描目录中全部音视频，预演执行计划后再正式运行（支持 --set AUDIO_PREFETCH_CONCURRENCY=2 叠加云盘/NAS 多路音频预取）
+# 递归扫描目录中全部音视频，预演执行计划后再正式运行
+# 支持 --set AUDIO_PREFETCH_CONCURRENCY=2 叠加云盘/NAS 预取；多卡主机默认按统一 FIFO 队列并行执行，可用 --set GPU_MAX_WORKERS=1 限制单卡；大量连续非对白影片可用 --set ASR_DEGRADED_TOLERANCE=relaxed 放宽异常空段容错
 .\jav-sub-cli.cmd run D:\media\batch --recursive --output-dir D:\subs --dry-run --json
 .\jav-sub-cli.cmd run D:\media\batch --recursive --output-dir D:\subs --on-exists skip --json
 
