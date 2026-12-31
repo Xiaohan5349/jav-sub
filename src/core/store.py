@@ -1237,9 +1237,16 @@ class JobStore:
         gen_dir = str(row["generation_dir"])
         generation_id = Path(gen_dir).name if gen_dir.strip() else ""
         if status == "done" and gen_dir:
-            archive_available, archive_has_translation, archive_has_source = peek_generation_archive(gen_dir)
+            (
+                archive_available,
+                archive_has_translation,
+                archive_has_source,
+                asr_degraded_count,
+                asr_degraded_empty_count,
+            ) = peek_generation_archive(gen_dir)
         else:
             archive_available, archive_has_translation, archive_has_source = (False, False, False)
+            asr_degraded_count, asr_degraded_empty_count = (0, 0)
         return {
             "id": str(row["job_id"]),
             "job_id": str(row["job_id"]),
@@ -1267,6 +1274,8 @@ class JobStore:
             "archive_available": archive_available,
             "archive_has_translation": archive_has_translation,
             "archive_has_source": archive_has_source,
+            "asr_degraded_count": asr_degraded_count,
+            "asr_degraded_empty_count": asr_degraded_empty_count,
             "job_kind": str(row["job_kind"] or "video"),
             "source_generation_dir": str(row["source_generation_dir"] or ""),
             "on_exists": str(row["on_exists"] or "overwrite"),

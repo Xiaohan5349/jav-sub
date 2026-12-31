@@ -261,6 +261,8 @@
 | `subtitle_cue_count` | integer \| null | 导出字幕条数 |
 | `archive_available` | boolean | 内部双语归档当前是否可用于读取、重导出或重译 |
 | `archive_has_translation` | boolean | 内部归档是否包含译文 |
+| `asr_degraded_count` | integer | 归档记录中未完全恢复的语音识别异常区间总数；正常任务、旧归档或非 `done` 任务为 `0` |
+| `asr_degraded_empty_count` | integer | 上述异常区间中未产出有效字幕的数量；Web 任务卡片据此仅在异常任务上显示降级徽标，点开可查看区间时间轴并复制清单 |
 | `error_code` / `error` | string | 失败时的错误码与说明 |
 
 > **关于 `generation_id` 与判重约定**
