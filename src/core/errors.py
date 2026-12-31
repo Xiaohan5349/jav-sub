@@ -181,6 +181,12 @@ _FATAL_CUDA_PATTERNS: tuple[str, ...] = (
 )
 
 
+def is_fatal_ntstatus_exit_code(exit_code: int | None) -> bool:
+    if exit_code is None:
+        return False
+    return (exit_code & 0xFFFFFFFF) in _NTSTATUS_NAMES
+
+
 def format_exit_code(exit_code: int | None) -> str:
     if exit_code is None:
         return "running"

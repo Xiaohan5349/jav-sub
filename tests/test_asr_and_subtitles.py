@@ -3657,3 +3657,81 @@ def test_issue43_unified_non_speech_loop_and_degraded_tolerance_modes(
     with pytest.raises(cli_mod._CliUsageError) as bad_tol:
         cli_mod._parse_set_pairs(["ASR_DEGRADED_TOLERANCE=strcit"])
     assert bad_tol.value.code == "INVALID_ARGS" and bad_tol.value.exit_code == 2
+
+
+def test_asr_worker_crash_diagnostics_ptx_oom_and_exit_code(tmp_path: Path) -> None:
+    import io
+
+    from asr.worker import AsrWorkerManager
+    from core.errors import AppError, FatalCudaError
+    from core.gpu import GpuCoordinator
+    from core.paths import WorkspacePaths
+
+    ws = WorkspacePaths(tmp_path / "worker_crash_diag_ws")
+    ws.ensure_runtime_dirs()
+    mgr = AsrWorkerManager(ws, GpuCoordinator())
+    log_path = ws.logs_dir / "asr-worker-test.log"
+    mgr._worker_log_path = log_path
+
+    class _FakeCrashedProc:
+        def __init__(self, final_code: int | None) -> None:
+            self.stdin = io.StringIO()
+            self.stdout = io.StringIO("")  # Immediate EOF simulating native ggml_abort()
+            self._final_code = final_code
+            self._polled = False
+
+        def poll(self) -> int | None:
+            # First poll returns None (Windows pipe-close race before process exit finishes).
+            return self._final_code if self._polled else None
+
+        def wait(self, timeout: float | None = None) -> int | None:
+            del timeout
+            self._polled = True
+            return self._final_code
+
+    # 1. CUDA PTX unsupported toolchain in worker log -> actionable NVIDIA driver update error.
+    log_path.write_text(
+        "[llama.cpp] ggml_cuda_compute_forward: IM2COL failed\n"
+        "[llama.cpp] CUDA error: the provided PTX was compiled with an unsupported toolchain.\n",
+        encoding="utf-8",
+    )
+    err_ptx = mgr._build_worker_crash_error(_FakeCrashedProc(3))  # type: ignore[arg-type]
+    assert isinstance(err_ptx, FatalCudaError)
+    assert err_ptx.code == "CUDA_FATAL"
+    assert "NVIDIA 显卡驱动版本过旧" in err_ptx.user_message
+    assert "vulkan" in err_ptx.user_message
+
+    # 2. OOM in worker log -> structured OUT_OF_MEMORY instead of generic CUDA_FATAL.
+    log_path.write_text("[llama.cpp] CUDA error: out of memory\n", encoding="utf-8")
+    err_oom = mgr._build_worker_crash_error(_FakeCrashedProc(3))  # type: ignore[arg-type]
+    assert isinstance(err_oom, AppError)
+    assert err_oom.code == "OUT_OF_MEMORY"
+
+    # 3. Generic native crash with initial poll()==None waits briefly and reports real NTSTATUS exit code.
+    log_path.write_text("[llama.cpp] unexpected native abort\n", encoding="utf-8")
+    err_gen = mgr._build_worker_crash_error(_FakeCrashedProc(-1073741819))  # type: ignore[arg-type]
+    assert isinstance(err_gen, FatalCudaError)
+    assert "STATUS_ACCESS_VIOLATION" in err_gen.user_message
+    assert "running" not in err_gen.user_message
+
+    # 4. P1: Historical recovered OOM in worker log MUST NOT mask a subsequent fatal NTSTATUS
+    #    (or any crash outside the current command's newly appended log bytes).
+    log_path.write_text("[llama.cpp] CUDA error: out of memory (recovered via fallback)\n", encoding="utf-8")
+    old_offset = mgr._current_worker_log_offset()
+    # 4a. Fatal NTSTATUS (0xC0000005) overrides even an OOM within the same log slice -> stays CUDA_FATAL.
+    err_nt_with_oom = mgr._build_worker_crash_error(_FakeCrashedProc(-1073741819), log_offset=0)  # type: ignore[arg-type]
+    assert isinstance(err_nt_with_oom, FatalCudaError)
+    assert err_nt_with_oom.code == "CUDA_FATAL"
+    assert "STATUS_ACCESS_VIOLATION" in err_nt_with_oom.user_message
+    # 4b. Non-NTSTATUS crash after old_offset ignores historical OOM before old_offset.
+    with log_path.open("a", encoding="utf-8") as fh:
+        fh.write("[llama.cpp] later non-oom abort\n")
+    err_scoped = mgr._build_worker_crash_error(_FakeCrashedProc(3), log_offset=old_offset)  # type: ignore[arg-type]
+    assert isinstance(err_scoped, FatalCudaError)
+    assert err_scoped.code == "CUDA_FATAL"
+
+    # 5. P2: When wait() still cannot retrieve an exit code (None), never show misleading `退出状态：running`.
+    err_unknown = mgr._build_worker_crash_error(_FakeCrashedProc(None), log_offset=mgr._current_worker_log_offset())  # type: ignore[arg-type]
+    assert isinstance(err_unknown, FatalCudaError)
+    assert "暂未获取退出码" in err_unknown.user_message
+    assert "running" not in err_unknown.user_message

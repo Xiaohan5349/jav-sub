@@ -742,6 +742,10 @@ def create_app(
             raise HTTPException(400, str(exc)) from exc
         return r.updater.status()
 
+    @app.post("/api/update/acknowledge-notes")
+    async def api_update_acknowledge_notes() -> dict[str, Any]:
+        return await asyncio.to_thread(rt().updater.acknowledge_whats_new)
+
     # --- Opt-in ASR Model Update Routes --------------------------------------
 
     @app.get("/api/model-update/status")

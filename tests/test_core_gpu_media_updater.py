@@ -567,6 +567,8 @@ def _make_mock_release_fixture(
     light_status: int = 200,
     corrupt_light_sha: bool = False,
     include_light_asset: bool = True,
+    body: str | None = None,
+    extra_files: dict[str, bytes] | None = None,
 ) -> tuple[Any, str, list[str]]:
     import http.server
     import io
@@ -589,6 +591,8 @@ def _make_mock_release_fixture(
         "src/core/paths.py": f"# paths {version}\n".encode("utf-8"),
         "bin/ffmpeg.exe": bin_bytes,
     }
+    if extra_files:
+        files.update(extra_files)
     files[RELEASE_INDEX_NAME] = json.dumps(
         {"schema": RELEASE_INDEX_SCHEMA, "files": sorted([*files.keys(), RELEASE_INDEX_NAME])}
     ).encode("utf-8")
@@ -670,7 +674,7 @@ def _make_mock_release_fixture(
             "draft": False,
             "prerelease": False,
             "html_url": f"{base}/release",
-            "body": f"v{version}",
+            "body": f"v{version}" if body is None else body,
             "assets": assets,
         }
     ).encode("utf-8")
@@ -921,6 +925,69 @@ def test_lightweight_update_web_and_cli_paths_and_fallbacks(
             bootstrap.run_cli_online_update(ws.root, yes=True)
     finally:
         srv.shutdown()
+
+
+def test_cli_online_update_echoes_release_notes_and_bundled_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import io
+
+    # 1. Remote GitHub Markdown release notes are formatted cleanly and printed once before upgrade.
+    md_body = (
+        "## 本次更新\n\n"
+        "### 多显卡并行处理\n"
+        "- 新增 `GPU_MAX_WORKERS` 与 **多卡 FIFO** 调度。\n"
+        "- 修复若干问题。\n"
+    )
+    srv, url, _reqs = _make_mock_release_fixture(version="1.2.0", body=md_body)
+    try:
+        ws = _seed_install(tmp_path / "cli_notes_remote")
+        monkeypatch.setattr(bootstrap, "GITHUB_LATEST_RELEASE_URL", url)
+        assert bootstrap.run_cli_online_update(ws.root, yes=True) == 0
+        out = capsys.readouterr().out
+        assert "--- v1.2.0 更新内容 ---" in out
+        assert "[多显卡并行处理]" in out
+        assert "  - 新增 GPU_MAX_WORKERS 与 多卡 FIFO 调度。" in out
+        assert "###" not in out
+        assert "**" not in out
+        assert "`" not in out
+        assert out.count("--- v1.2.0 更新内容 ---") == 1
+        assert "已成功升级至 v1.2.0。" in out
+    finally:
+        srv.shutdown()
+
+    # 2. Empty remote body falls back to echoing bundled release-notes.md after applying update.
+    bundled_md = "## 本次更新\n\n### 随包回退\n- 离线仍可查看 `release-notes.md`。\n"
+    srv2, url2, _reqs2 = _make_mock_release_fixture(
+        version="1.2.1",
+        body="",
+        extra_files={"src/web/static/release-notes.md": bundled_md.encode("utf-8")},
+    )
+    try:
+        ws2 = _seed_install(tmp_path / "cli_notes_bundled")
+        monkeypatch.setattr(bootstrap, "GITHUB_LATEST_RELEASE_URL", url2)
+        assert bootstrap.run_cli_online_update(ws2.root, yes=True) == 0
+        out2 = capsys.readouterr().out
+        assert "已成功升级至 v1.2.1。" in out2
+        assert "[随包回退]" in out2
+        assert "  - 离线仍可查看 release-notes.md。" in out2
+        assert out2.index("已成功升级至 v1.2.1。") < out2.index("[随包回退]")
+    finally:
+        srv2.shutdown()
+
+    # 3. Unencodable Unicode characters under a GBK console degrade cleanly instead of crashing.
+    class _GbkBuffer(io.TextIOWrapper):
+        pass
+
+    raw_buf = io.BytesIO()
+    gbk_stream = _GbkBuffer(raw_buf, encoding="gbk", errors="strict")
+    monkeypatch.setattr("sys.stdout", gbk_stream)
+    bootstrap._safe_print_cli("更新完成 \U0001f680 GPU_MAX_WORKERS")
+    gbk_stream.flush()
+    decoded = raw_buf.getvalue().decode("gbk")
+    assert "更新完成" in decoded and "GPU_MAX_WORKERS" in decoded
 
 
 def test_asr_model_updater_check_race_does_not_clobber_update_or_newer_check(

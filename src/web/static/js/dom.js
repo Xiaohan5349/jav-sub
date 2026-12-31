@@ -252,3 +252,123 @@ export function initInputPasteContextMenu() {
     activeMenu = menu;
   });
 }
+
+function appendInlineMarkdown(parent, text) {
+  const src = String(text || '');
+  let pos = 0;
+  const len = src.length;
+  while (pos < len) {
+    const nextCode = src.indexOf('`', pos);
+    const nextBold = src.indexOf('**', pos);
+    let hitPos = -1;
+    let hitKind = '';
+    if (nextCode >= 0 && (nextBold < 0 || nextCode < nextBold)) {
+      hitPos = nextCode;
+      hitKind = 'code';
+    } else if (nextBold >= 0) {
+      hitPos = nextBold;
+      hitKind = 'bold';
+    }
+    if (hitPos < 0) {
+      parent.appendChild(document.createTextNode(src.slice(pos)));
+      return;
+    }
+    if (hitPos > pos) {
+      parent.appendChild(document.createTextNode(src.slice(pos, hitPos)));
+    }
+    if (hitKind === 'code') {
+      const end = src.indexOf('`', hitPos + 1);
+      if (end > hitPos + 1) {
+        const el = document.createElement('code');
+        el.className = 'rn-code';
+        el.textContent = src.slice(hitPos + 1, end);
+        parent.appendChild(el);
+        pos = end + 1;
+        continue;
+      }
+      parent.appendChild(document.createTextNode('`'));
+      pos = hitPos + 1;
+    } else {
+      const end = src.indexOf('**', hitPos + 2);
+      if (end > hitPos + 2) {
+        const el = document.createElement('strong');
+        el.textContent = src.slice(hitPos + 2, end);
+        parent.appendChild(el);
+        pos = end + 2;
+        continue;
+      }
+      parent.appendChild(document.createTextNode('**'));
+      pos = hitPos + 2;
+    }
+  }
+}
+
+export function renderReleaseNotesMarkdown(container, markdownText) {
+  if (!container) return false;
+  container.textContent = '';
+  const cleaned = String(markdownText || '').replace(/\r\n/g, '\n').trim();
+  if (!cleaned) return false;
+
+  const frag = document.createDocumentFragment();
+  let currentList = null;
+
+  const flushList = () => {
+    if (currentList) {
+      frag.appendChild(currentList);
+      currentList = null;
+    }
+  };
+
+  for (const rawLine of cleaned.split('\n')) {
+    const line = rawLine.trim();
+    if (!line) {
+      flushList();
+      continue;
+    }
+    if (/^---+$/.test(line)) {
+      flushList();
+      const hr = document.createElement('hr');
+      hr.className = 'rn-divider';
+      frag.appendChild(hr);
+      continue;
+    }
+    const h3 = line.match(/^###\s+(.+)$/);
+    if (h3) {
+      flushList();
+      const el = document.createElement('h5');
+      el.className = 'rn-subheading';
+      appendInlineMarkdown(el, h3[1]);
+      frag.appendChild(el);
+      continue;
+    }
+    const h2 = line.match(/^#{1,2}\s+(.+)$/);
+    if (h2) {
+      flushList();
+      const el = document.createElement('h4');
+      el.className = 'rn-heading';
+      appendInlineMarkdown(el, h2[1]);
+      frag.appendChild(el);
+      continue;
+    }
+    const bullet = line.match(/^[-*·]\s+(.+)$/);
+    if (bullet) {
+      if (!currentList) {
+        currentList = document.createElement('ul');
+        currentList.className = 'rn-list';
+      }
+      const li = document.createElement('li');
+      appendInlineMarkdown(li, bullet[1]);
+      currentList.appendChild(li);
+      continue;
+    }
+    flushList();
+    const p = document.createElement('p');
+    p.className = 'rn-para';
+    appendInlineMarkdown(p, line);
+    frag.appendChild(p);
+  }
+  flushList();
+
+  container.appendChild(frag);
+  return container.childElementCount > 0;
+}

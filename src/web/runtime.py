@@ -116,6 +116,9 @@ class WebRuntime:
         )
         peer_probe = instance_lock if instance_lock is not None else WorkspaceInstanceLock(self.paths)
         self._peer_probe = peer_probe
+        had_prior_workspace = self.paths.web_db_path.is_file() or (
+            self.paths.outputs_dir.is_dir() and any(self.paths.outputs_dir.iterdir())
+        )
         self.store = JobStore(
             self.paths.web_db_path,
             recover_interrupted=peer_probe.active_peer_count() == 0,
@@ -197,6 +200,8 @@ class WebRuntime:
             self.event_bus,
             can_apply=self._can_start_update,
             on_ready_to_restart=on_restart_for_update,
+            had_prior_workspace=had_prior_workspace,
+            gate_holder=peer_probe,
         )
         self.model_updater = AsrModelUpdateManager(
             self.paths,

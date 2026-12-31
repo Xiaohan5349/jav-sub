@@ -1661,3 +1661,163 @@ def test_web_api_rejects_outputs_dir_and_guards_settings_and_mux(
         asyncio.run(_scenario())
     finally:
         rt.shutdown()
+
+
+def test_whats_new_version_state_lifecycle_and_api(tmp_path: Path) -> None:
+    from core.paths import read_app_version, read_bundled_release_notes
+    from core.updater import UpdateManager
+
+    bundled_notes = read_bundled_release_notes()
+    assert bundled_notes and "### 语音识别更加稳定" in bundled_notes
+    cur_ver = read_app_version()
+
+    async def _fetch_status(app: Any) -> dict[str, Any]:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:2233") as client:
+            resp = await client.get("/api/update/status")
+            assert resp.status_code == 200
+            return resp.json()
+
+    async def _ack_notes(app: Any) -> dict[str, Any]:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:2233") as client:
+            resp = await client.post("/api/update/acknowledge-notes")
+            assert resp.status_code == 200
+            return resp.json()
+
+    # 1. Fresh install: no state.db and empty outputs -> do NOT pop What's New.
+    ws_fresh = WorkspacePaths(tmp_path / "ws_fresh")
+    app_fresh = create_app(paths=ws_fresh, start_background_probes=False, start_worker=False)
+    try:
+        st = asyncio.run(_fetch_status(app_fresh))
+        assert st["current_release_notes"] == bundled_notes
+        assert st["whats_new"]["show"] is False
+        assert st["whats_new"]["version"] == cur_ver
+        saved = json.loads(ws_fresh.version_state_path.read_text(encoding="utf-8"))
+        assert saved["last_started_version"] == cur_ver
+        assert saved["last_acknowledged_version"] == cur_ver
+    finally:
+        app_fresh.state.runtime.shutdown()
+
+    # 2. First upgrade from <= v1.1.21: existing state.db, no version-state.json -> show without guessing old version.
+    ws_legacy = WorkspacePaths(tmp_path / "ws_legacy")
+    ws_legacy.ensure_runtime_dirs()
+    ws_legacy.web_db_path.write_bytes(b"")
+    app_legacy = create_app(paths=ws_legacy, start_background_probes=False, start_worker=False)
+    try:
+        st = asyncio.run(_fetch_status(app_legacy))
+        assert st["whats_new"]["show"] is True
+        assert st["whats_new"]["previous_version"] == ""
+        assert st["whats_new"]["notes"] == bundled_notes
+    finally:
+        app_legacy.state.runtime.shutdown()
+
+    # 3. Normal upgrade (1.1.21 -> cur_ver): persists across unacknowledged restart, acks via API, syncs sibling.
+    ws_upg = WorkspacePaths(tmp_path / "ws_upgrade")
+    ws_upg.ensure_runtime_dirs()
+    ws_upg.version_state_path.write_text(
+        json.dumps({"last_started_version": "1.1.21", "last_acknowledged_version": "1.1.21"}),
+        encoding="utf-8",
+    )
+    app_upg_1 = create_app(paths=ws_upg, start_background_probes=False, start_worker=False)
+    try:
+        st1 = asyncio.run(_fetch_status(app_upg_1))
+        assert st1["whats_new"]["show"] is True
+        assert st1["whats_new"]["previous_version"] == "1.1.21"
+    finally:
+        app_upg_1.state.runtime.shutdown()
+
+    app_upg_2 = create_app(paths=ws_upg, start_background_probes=False, start_worker=False)
+    sibling = UpdateManager(paths=ws_upg)
+    try:
+        st2 = asyncio.run(_fetch_status(app_upg_2))
+        assert st2["whats_new"]["show"] is True
+        assert st2["whats_new"]["previous_version"] == "1.1.21"
+        assert sibling.status()["whats_new"]["show"] is True
+
+        acked = asyncio.run(_ack_notes(app_upg_2))
+        assert acked["whats_new"]["show"] is False
+        assert sibling.status()["whats_new"]["show"] is False
+        saved = json.loads(ws_upg.version_state_path.read_text(encoding="utf-8"))
+        assert saved["last_acknowledged_version"] == cur_ver
+    finally:
+        app_upg_2.state.runtime.shutdown()
+
+    app_upg_3 = create_app(paths=ws_upg, start_background_probes=False, start_worker=False)
+    try:
+        st3 = asyncio.run(_fetch_status(app_upg_3))
+        assert st3["whats_new"]["show"] is False
+    finally:
+        app_upg_3.state.runtime.shutdown()
+
+    # 4. Downgrade: never pop What's New, reset to current version.
+    ws_down = WorkspacePaths(tmp_path / "ws_downgrade")
+    ws_down.ensure_runtime_dirs()
+    ws_down.version_state_path.write_text(
+        json.dumps({"last_started_version": "9.9.9", "last_acknowledged_version": "9.9.9"}),
+        encoding="utf-8",
+    )
+    app_down = create_app(paths=ws_down, start_background_probes=False, start_worker=False)
+    try:
+        st = asyncio.run(_fetch_status(app_down))
+        assert st["whats_new"]["show"] is False
+        saved = json.loads(ws_down.version_state_path.read_text(encoding="utf-8"))
+        assert saved["last_started_version"] == cur_ver
+        assert saved["last_acknowledged_version"] == cur_ver
+    finally:
+        app_down.state.runtime.shutdown()
+
+    # 5. Corrupt version-state.json on an existing workspace: heal cleanly, do NOT pop What's New.
+    ws_corrupt = WorkspacePaths(tmp_path / "ws_corrupt")
+    ws_corrupt.ensure_runtime_dirs()
+    ws_corrupt.web_db_path.write_bytes(b"")
+    ws_corrupt.version_state_path.write_text("{not-valid-json", encoding="utf-8")
+    app_corrupt = create_app(paths=ws_corrupt, start_background_probes=False, start_worker=False)
+    try:
+        st = asyncio.run(_fetch_status(app_corrupt))
+        assert st["whats_new"]["show"] is False
+        saved = json.loads(ws_corrupt.version_state_path.read_text(encoding="utf-8"))
+        assert saved["last_acknowledged_version"] == cur_ver
+    finally:
+        app_corrupt.state.runtime.shutdown()
+
+    # 6. Corrupt non-UTF-8 release-notes.md must NEVER crash startup; skips What's New gracefully.
+    ws_bad_md = WorkspacePaths(tmp_path / "ws_bad_md")
+    ws_bad_md.ensure_runtime_dirs()
+    bad_notes = ws_bad_md.root / "src" / "web" / "static" / "release-notes.md"
+    bad_notes.parent.mkdir(parents=True, exist_ok=True)
+    bad_notes.write_bytes(b"\xff\xfe\x80invalid-utf8")
+    ws_bad_md.version_state_path.write_text(
+        json.dumps({"last_started_version": "1.1.21", "last_acknowledged_version": "1.1.21"}),
+        encoding="utf-8",
+    )
+    assert read_bundled_release_notes(ws_bad_md.root) == ""
+    app_bad_md = create_app(paths=ws_bad_md, start_background_probes=False, start_worker=False)
+    try:
+        st = asyncio.run(_fetch_status(app_bad_md))
+        assert st["current_release_notes"] == ""
+        assert st["whats_new"]["show"] is False
+    finally:
+        app_bad_md.state.runtime.shutdown()
+
+
+def test_acknowledge_version_state_logs_warning_on_persist_error(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    from core import updater as upd_mod
+
+    ws = WorkspacePaths(tmp_path / "ws_ack_warn")
+    ws.ensure_runtime_dirs()
+
+    def _fail_write(*_a: Any, **_kw: Any) -> None:
+        raise PermissionError("simulated readonly disk")
+
+    monkeypatch.setattr(upd_mod, "write_json_atomic", _fail_write)
+    with caplog.at_level(logging.WARNING, logger="core.updater"):
+        ok = upd_mod.acknowledge_version_state(ws, "1.1.22")
+    assert ok is False
+    assert any("Failed persisting acknowledged version state" in rec.message for rec in caplog.records)

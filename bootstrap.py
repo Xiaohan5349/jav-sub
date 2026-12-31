@@ -1306,6 +1306,69 @@ def _has_unfinished_jobs_in_db(base: Path) -> bool:
             conn.close()
 
 
+def _safe_print_cli(text: str) -> None:
+    try:
+        print(text, flush=True)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+        safe = text.encode(enc, errors="replace").decode(enc, errors="replace")
+        print(safe, flush=True)
+
+
+def _format_release_notes_for_cli(raw_notes: str) -> str:
+    cleaned = str(raw_notes or "").replace("\r\n", "\n").strip()
+    if not cleaned:
+        return ""
+
+    def _strip_inline(s: str) -> str:
+        s = re.sub(r"`([^`\n]+)`", r"\1", s)
+        s = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", s)
+        return s
+
+    out: list[str] = []
+    for raw_line in cleaned.split("\n"):
+        line = raw_line.strip()
+        if not line:
+            if out and out[-1] != "":
+                out.append("")
+            continue
+        if re.fullmatch(r"-{3,}", line):
+            continue
+        m_h3 = re.match(r"^###\s+(.+)$", line)
+        if m_h3:
+            if out and out[-1] != "":
+                out.append("")
+            out.append(f"[{_strip_inline(m_h3.group(1).strip())}]")
+            continue
+        m_h2 = re.match(r"^#{1,2}\s+(.+)$", line)
+        if m_h2:
+            heading = _strip_inline(m_h2.group(1).strip())
+            if not out and heading == "本次更新":
+                continue
+            if out and out[-1] != "":
+                out.append("")
+            out.append(f"[{heading}]")
+            continue
+        m_bullet = re.match(r"^[-*·]\s+(.+)$", line)
+        if m_bullet:
+            out.append(f"  - {_strip_inline(m_bullet.group(1).strip())}")
+            continue
+        out.append(f"  {_strip_inline(line)}")
+    while out and out[-1] == "":
+        out.pop()
+    return "\n".join(out)
+
+
+def _print_cli_release_notes(version: str, raw_notes: str) -> bool:
+    formatted = _format_release_notes_for_cli(raw_notes)
+    if not formatted:
+        return False
+    _safe_print_cli(f"\n--- v{version} 更新内容 ---")
+    _safe_print_cli(formatted)
+    _safe_print_cli("------------------------\n")
+    return True
+
+
 def run_cli_online_update(
     base: Path = ROOT,
     *,
@@ -1343,8 +1406,10 @@ def run_cli_online_update(
         return 0
 
     remote_ver = f"{remote_sem[0]}.{remote_sem[1]}.{remote_sem[2]}"
+    print(f"发现新版本 v{remote_ver}（当前 v{cur_ver}）", flush=True)
+    notes_printed = _print_cli_release_notes(remote_ver, str(rel.get("body") or ""))
     if not yes and sys.stdin and sys.stdin.isatty():
-        print(f"发现新版本 v{remote_ver}，是否立即下载并升级？[Y/n]: ", end="", flush=True)
+        print("是否立即下载并升级？[Y/n]: ", end="", flush=True)
         ans = sys.stdin.readline().strip().lower()
         if ans not in ("", "y", "yes"):
             print("已取消升级。")
@@ -1490,6 +1555,16 @@ def run_cli_online_update(
     if out_applied is not None:
         out_applied.append(True)
     print(f"已成功升级至 v{remote_ver}。", flush=True)
+    if not notes_printed:
+        bundled_notes_path = base / "src" / "web" / "static" / "release-notes.md"
+        try:
+            if bundled_notes_path.is_file():
+                _print_cli_release_notes(
+                    remote_ver,
+                    bundled_notes_path.read_text(encoding="utf-8"),
+                )
+        except (OSError, UnicodeError):
+            pass
     return 0
 
 

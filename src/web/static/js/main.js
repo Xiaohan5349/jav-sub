@@ -1,6 +1,14 @@
 // Application entrypoint: file queue, job submission, SSE sync, and update/storage/re-export modals.
 
-import { appendLogLine, byId, initInputPasteContextMenu, initLogControls, initThemeToggle, showToast } from './dom.js';
+import {
+  appendLogLine,
+  byId,
+  initInputPasteContextMenu,
+  initLogControls,
+  initThemeToggle,
+  renderReleaseNotesMarkdown,
+  showToast,
+} from './dom.js';
 import { connectEventStream, requestJson } from './api.js';
 import {
   applyJobEvent,
@@ -27,6 +35,8 @@ let pendingListExpanded = false;
 let submittingJobs = false;
 let latestUpdateStatus = null;
 let latestModelUpdateStatus = null;
+let latestWhatsNewReleaseUrl = '';
+let whatsNewDismissedVersion = '';
 let appVersionText = '--';
 let jobViewHandlers = {};
 
@@ -936,13 +946,97 @@ function renderUpdateStatus(status) {
     progBar.style.width = `${Math.max(0, Math.min(100, Number(status.progress || 0)))}%`;
   }
 
-  notes.hidden = !status.release_notes;
-  notes.textContent = status.release_notes || '';
+  const displayNotes = status.update_available
+    ? (status.release_notes || '')
+    : (status.current_release_notes || status.release_notes || '');
+  const hasNotes = renderReleaseNotesMarkdown(notes, displayNotes);
+  notes.hidden = !hasNotes;
 
-  btnOpen.hidden = !status.html_url;
+  const releaseUrl = status.update_available
+    ? (status.html_url || '')
+    : (status.current_release_url || status.html_url || '');
+  btnOpen.hidden = !releaseUrl;
   btnCancel.hidden = !isDownloading;
   btnStart.hidden = !status.update_available || isDownloading || Boolean(status.is_git_checkout);
   btnCheck.disabled = isDownloading || status.state === 'checking';
+
+  renderWhatsNewModal(status.whats_new);
+}
+
+function renderWhatsNewModal(whatsNew) {
+  const modal = byId('whats-new-modal');
+  const titleEl = byId('whats-new-title');
+  const subEl = byId('whats-new-subtitle');
+  const notesEl = byId('whats-new-notes');
+  const btnRelease = byId('btn-whats-new-release');
+  if (!modal || !titleEl || !subEl || !notesEl || !btnRelease) return;
+
+  if (!whatsNew || !whatsNew.show || !whatsNew.notes) {
+    modal.hidden = true;
+    return;
+  }
+  const ver = String(whatsNew.version || appVersionText || '').trim();
+  if (ver && whatsNewDismissedVersion === ver) {
+    modal.hidden = true;
+    return;
+  }
+  const prev = String(whatsNew.previous_version || '').trim();
+  if (prev && ver) {
+    titleEl.textContent = `已成功更新至 v${ver}`;
+    subEl.textContent = `v${prev} → v${ver}`;
+    subEl.hidden = false;
+  } else {
+    titleEl.textContent = ver ? `v${ver} 更新内容` : '版本更新内容';
+    subEl.textContent = '';
+    subEl.hidden = true;
+  }
+  renderReleaseNotesMarkdown(notesEl, whatsNew.notes);
+  latestWhatsNewReleaseUrl = String(whatsNew.release_url || '').trim();
+  btnRelease.hidden = !latestWhatsNewReleaseUrl;
+  modal.hidden = false;
+}
+
+function initWhatsNewModal() {
+  const modal = byId('whats-new-modal');
+  const btnClose = byId('btn-whats-new-close');
+  const btnOk = byId('btn-whats-new-ok');
+  const btnRelease = byId('btn-whats-new-release');
+  if (!modal) return;
+
+  const dismissAndAcknowledge = () => {
+    if (modal.hidden) return;
+    const ver = String(latestUpdateStatus?.whats_new?.version || appVersionText || '').trim();
+    if (ver) whatsNewDismissedVersion = ver;
+    modal.hidden = true;
+    requestJson('/api/update/acknowledge-notes', { method: 'POST' })
+      .then(({ data }) => {
+        if (data) renderUpdateStatus(data);
+      })
+      .catch(() => {
+        // Ignore network errors while dismissing locally
+      });
+  };
+
+  bindModalDismiss(modal, dismissAndAcknowledge, [btnClose, btnOk]);
+
+  window.addEventListener('focus', () => {
+    if (modal.hidden) return;
+    requestJson('/api/update/status', { noCoalesce: true })
+      .then(({ data }) => {
+        if (data) renderUpdateStatus(data);
+      })
+      .catch(() => {
+        // Ignore transient focus sync errors
+      });
+  });
+
+  if (btnRelease) {
+    btnRelease.addEventListener('click', () => {
+      if (latestWhatsNewReleaseUrl) {
+        window.open(latestWhatsNewReleaseUrl, '_blank', 'noopener');
+      }
+    });
+  }
 }
 
 function renderModelUpdateStatus(status) {
@@ -1072,8 +1166,11 @@ function initUpdateModal() {
   });
 
   btnOpen.addEventListener('click', () => {
-    if (latestUpdateStatus?.html_url) {
-      window.open(latestUpdateStatus.html_url, '_blank', 'noopener');
+    const targetUrl = latestUpdateStatus?.update_available
+      ? latestUpdateStatus?.html_url
+      : (latestUpdateStatus?.current_release_url || latestUpdateStatus?.html_url);
+    if (targetUrl) {
+      window.open(targetUrl, '_blank', 'noopener');
     }
   });
 
@@ -1573,6 +1670,7 @@ async function bootstrapApp() {
   initLogControls();
   initInputPasteContextMenu();
   initUpdateModal();
+  initWhatsNewModal();
   const storageCtrl = createStorageController();
   const conflictModal = initConflictModal();
   const reexportModal = initReexportModal(() => {

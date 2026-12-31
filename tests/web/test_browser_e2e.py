@@ -1127,3 +1127,287 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
         rel_srv.shutdown()
         hf_srv.shutdown()
         app.state.runtime.shutdown()
+
+
+@pytest.mark.e2e
+def test_browser_e2e_whats_new_modal_and_markdown_rendering(tmp_path: Path) -> None:
+    browser_exe = _find_chromium()
+    if browser_exe is None:
+        pytest.skip("No Edge/Chrome binary available")
+
+    import websockets
+
+    ws = WorkspacePaths(tmp_path / "e2e_whats_new")
+    ws.ensure_runtime_dirs()
+    (ws.root / "pyproject.toml").write_text('[project]\nname = "jav-sub"\nversion = "1.1.22"\n', encoding="utf-8")
+    ws.version_state_path.write_text(
+        json.dumps({"last_started_version": "1.1.21", "last_acknowledged_version": "1.1.21"}),
+        encoding="utf-8",
+    )
+    repo_assets = Path(__file__).resolve().parents[2] / "src" / "assets" / "images"
+    dst_assets = ws.root / "src" / "assets" / "images"
+    dst_assets.mkdir(parents=True, exist_ok=True)
+    for img in repo_assets.glob("*"):
+        (dst_assets / img.name).write_bytes(img.read_bytes())
+
+    app = create_app(paths=ws, start_background_probes=False, start_worker=False)
+    app_port = _free_port()
+    srv = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=app_port, log_level="error"))
+    srv_thread = threading.Thread(target=srv.run, daemon=True)
+    srv_thread.start()
+    deadline = time.monotonic() + 10.0
+    while not srv.started and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert srv.started
+
+    cdp_port = _free_port()
+    user_data = tmp_path / "edge_profile_wn"
+    proc = subprocess.Popen(
+        [
+            str(browser_exe),
+            "--headless=new",
+            "--disable-gpu",
+            "--no-sandbox",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-extensions",
+            "--disable-background-networking",
+            f"--user-data-dir={user_data}",
+            f"--remote-debugging-port={cdp_port}",
+            "--window-size=1280,820",
+            f"http://127.0.0.1:{app_port}/",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    try:
+        ws_url = ""
+        for _ in range(120):
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{cdp_port}/json/list", timeout=1) as resp:
+                    pages = json.loads(resp.read().decode("utf-8"))
+                    for p in pages:
+                        if (
+                            p.get("type") == "page"
+                            and str(p.get("url") or "").startswith(f"http://127.0.0.1:{app_port}")
+                            and p.get("webSocketDebuggerUrl")
+                        ):
+                            ws_url = p["webSocketDebuggerUrl"]
+                            break
+                if ws_url:
+                    break
+            except Exception:
+                time.sleep(0.1)
+        assert ws_url, "CDP page websocket did not become ready"
+
+        async def _drive_browser() -> None:
+            exceptions: list[str] = []
+            console_errors: list[str] = []
+            http_errors: list[tuple[int, str]] = []
+            msg_id = 0
+
+            async with websockets.connect(ws_url, max_size=16 * 1024 * 1024) as conn:
+                pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
+
+                async def _reader() -> None:
+                    async for raw in conn:
+                        data = json.loads(raw)
+                        if "id" in data:
+                            fut = pending.pop(data["id"], None)
+                            if fut and not fut.done():
+                                fut.set_result(data.get("result") or {})
+                            continue
+                        method = data.get("method", "")
+                        params = data.get("params") or {}
+                        if method == "Runtime.exceptionThrown":
+                            exceptions.append(str(params))
+                        elif method == "Runtime.consoleAPICalled" and params.get("type") == "error":
+                            console_errors.append(str(params.get("args")))
+                        elif method == "Network.responseReceived":
+                            resp_info = params.get("response") or {}
+                            status = int(resp_info.get("status") or 0)
+                            url = str(resp_info.get("url") or "")
+                            if status >= 400 and not url.endswith("/favicon.ico"):
+                                http_errors.append((status, url))
+
+                reader_task = asyncio.create_task(_reader())
+                try:
+                    async def _send(method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+                        nonlocal msg_id
+                        msg_id += 1
+                        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+                        pending[msg_id] = fut
+                        await conn.send(json.dumps({"id": msg_id, "method": method, "params": params or {}}))
+                        return await asyncio.wait_for(fut, timeout=10.0)
+
+                    async def _eval(expr: str) -> Any:
+                        res = await _send(
+                            "Runtime.evaluate",
+                            {"expression": expr, "returnByValue": True, "awaitPromise": True},
+                        )
+                        return (res.get("result") or {}).get("value")
+
+                    await _send("Runtime.enable")
+                    await _send("Network.enable")
+                    await _send("Page.enable")
+
+                    # 1. Wait for SSE connection AND auto-open of #whats-new-modal.
+                    for _ in range(80):
+                        ready = await _eval(
+                            "document.getElementById('conn-dot')?.classList.contains('connected') "
+                            "&& !document.getElementById('whats-new-modal')?.hidden"
+                        )
+                        if ready:
+                            break
+                        await asyncio.sleep(0.1)
+                    assert ready is True
+
+                    # 2. Verify heading, version subtitle, 520px dialog width, structured Markdown DOM, and check badge CSS.
+                    modal_info = await _eval(
+                        """(() => {
+                            const dialog = document.querySelector('.whats-new-dialog');
+                            const notes = document.getElementById('whats-new-notes');
+                            const check = document.querySelector('.whats-new-check');
+                            const cs = getComputedStyle(check);
+                            return {
+                                title: document.getElementById('whats-new-title')?.textContent || '',
+                                subtitle: document.getElementById('whats-new-subtitle')?.textContent || '',
+                                subtitleHidden: Boolean(document.getElementById('whats-new-subtitle')?.hidden),
+                                dialogWidth: Math.round(dialog.getBoundingClientRect().width),
+                                subCount: notes.querySelectorAll('.rn-subheading').length,
+                                liCount: notes.querySelectorAll('.rn-list li').length,
+                                codeCount: notes.querySelectorAll('.rn-code').length,
+                                hrCount: notes.querySelectorAll('.rn-divider').length,
+                                text: notes.textContent || '',
+                                checkBg: cs.backgroundColor,
+                                checkColor: cs.color,
+                            };
+                        })()"""
+                    )
+                    assert modal_info["title"] == "已成功更新至 v1.1.22"
+                    assert modal_info["subtitle"] == "v1.1.21 → v1.1.22"
+                    assert modal_info["subtitleHidden"] is False
+                    assert modal_info["dialogWidth"] >= 500
+                    assert modal_info["subCount"] >= 3
+                    assert modal_info["liCount"] >= 6
+                    assert modal_info["codeCount"] >= 2
+                    assert modal_info["hrCount"] >= 1
+                    assert "##" not in modal_info["text"]
+                    assert "**" not in modal_info["text"]
+                    assert modal_info["checkBg"] not in ("", "rgba(0, 0, 0, 0)", "transparent")
+                    assert modal_info["checkColor"] not in ("", "rgba(0, 0, 0, 0)", "transparent")
+
+                    # Toggle dark theme while modal is open and verify check badge remains styled.
+                    await _eval("document.getElementById('btn-theme-toggle').click()")
+                    dark_bg = await _eval("getComputedStyle(document.querySelector('.whats-new-check')).backgroundColor")
+                    assert dark_bg not in ("", "rgba(0, 0, 0, 0)", "transparent")
+
+                    # 3. Verify pure-DOM Markdown renderer escapes raw HTML/XSS safely.
+                    xss_check = await _eval(
+                        """(async () => {
+                            const mod = await import('/js/dom.js');
+                            const box = document.createElement('div');
+                            mod.renderReleaseNotesMarkdown(
+                                box,
+                                '## 标题\\n- <img src=x onerror="window.__wn_xss=1"> **加粗** `GPU_MAX_WORKERS` <script>window.__wn_xss=2</script>'
+                            );
+                            return {
+                                xssFlag: Boolean(window.__wn_xss),
+                                dangerousNodes: box.querySelectorAll('img,script,iframe').length,
+                                strongText: box.querySelector('strong')?.textContent || '',
+                                codeText: box.querySelector('code.rn-code')?.textContent || '',
+                                rawText: box.textContent || '',
+                            };
+                        })()"""
+                    )
+                    assert xss_check["xssFlag"] is False
+                    assert xss_check["dangerousNodes"] == 0
+                    assert xss_check["strongText"] == "加粗"
+                    assert xss_check["codeText"] == "GPU_MAX_WORKERS"
+                    assert "<img" in xss_check["rawText"]
+
+                    # 4. Verify focus-based cross-window sync & unknown-previous-version neutral title.
+                    # Simulate unknown previous_version (e.g. CLI created state.db or <= v1.1.21 upgrade):
+                    app.state.runtime.updater._whats_new_prev_version = ""
+                    await _eval("window.dispatchEvent(new Event('focus'))")
+                    for _ in range(40):
+                        t_now = await _eval("document.getElementById('whats-new-title')?.textContent || ''")
+                        if t_now == "v1.1.22 更新内容":
+                            break
+                        await asyncio.sleep(0.05)
+                    assert t_now == "v1.1.22 更新内容"
+                    assert await _eval("document.getElementById('whats-new-subtitle').hidden") is True
+
+                    # Simulate another window acknowledging on disk -> window focus closes this modal automatically.
+                    ws.version_state_path.write_text(
+                        json.dumps({"last_started_version": "1.1.22", "last_acknowledged_version": "1.1.22"}),
+                        encoding="utf-8",
+                    )
+                    await _eval("window.dispatchEvent(new Event('focus'))")
+                    for _ in range(40):
+                        if await _eval("document.getElementById('whats-new-modal').hidden") is True:
+                            break
+                        await asyncio.sleep(0.05)
+                    assert await _eval("document.getElementById('whats-new-modal').hidden") is True
+
+                    # Re-arm unacknowledged state, reload, and verify clicking "知道了" persists & stays hidden.
+                    ws.version_state_path.write_text(
+                        json.dumps({"last_started_version": "1.1.21", "last_acknowledged_version": "1.1.21"}),
+                        encoding="utf-8",
+                    )
+                    app.state.runtime.updater._whats_new_show = True
+                    app.state.runtime.updater._whats_new_prev_version = "1.1.21"
+                    await _send("Page.reload", {"ignoreCache": True})
+                    for _ in range(60):
+                        reopened = await _eval("!document.getElementById('whats-new-modal')?.hidden")
+                        if reopened:
+                            break
+                        await asyncio.sleep(0.1)
+                    assert reopened is True
+
+                    await _eval("document.getElementById('btn-whats-new-ok').click()")
+                    assert await _eval("document.getElementById('whats-new-modal').hidden") is True
+                    for _ in range(40):
+                        saved = json.loads(ws.version_state_path.read_text(encoding="utf-8"))
+                        if saved.get("last_acknowledged_version") == "1.1.22":
+                            break
+                        await asyncio.sleep(0.05)
+                    assert saved["last_acknowledged_version"] == "1.1.22"
+
+                    await _send("Page.reload", {"ignoreCache": True})
+                    await asyncio.sleep(0.3)
+                    for _ in range(60):
+                        reconnected = await _eval(
+                            "document.getElementById('conn-dot')?.classList.contains('connected')"
+                        )
+                        if reconnected:
+                            break
+                        await asyncio.sleep(0.1)
+                    assert reconnected is True
+                    assert await _eval("document.getElementById('whats-new-modal').hidden") is True
+
+                    # 5. Manual check via version badge shows current version release notes cleanly.
+                    await _eval("document.getElementById('btn-update-trigger').click()")
+                    for _ in range(40):
+                        has_current_notes = await _eval(
+                            "!document.getElementById('update-notes').hidden "
+                            "&& document.querySelectorAll('#update-notes .rn-list li').length >= 4"
+                        )
+                        if has_current_notes:
+                            break
+                        await asyncio.sleep(0.05)
+                    assert has_current_notes is True
+
+                    assert not exceptions, f"Uncaught JS exceptions: {exceptions}"
+                    assert not console_errors, f"Console errors: {console_errors}"
+                    assert not http_errors, f"HTTP >= 400 responses: {http_errors}"
+                finally:
+                    reader_task.cancel()
+
+        asyncio.run(_drive_browser())
+    finally:
+        proc.kill()
+        srv.should_exit = True
+        srv_thread.join(timeout=4.0)
+        app.state.runtime.shutdown()

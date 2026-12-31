@@ -41,6 +41,7 @@ from core.errors import (
     JobCancelledError,
     format_exit_code,
     is_fatal_cuda_error,
+    is_fatal_ntstatus_exit_code,
 )
 from core.gpu import (
     DEFAULT_MIN_PHYSICAL_VRAM_MB,
@@ -90,6 +91,7 @@ class AsrWorkerManager:
         self._loaded_unified: bool = False
         self._loaded_auto: bool = False
         self._loaded_cold_single: bool = False
+        self._worker_log_path: Path | None = None
         self._idle_timer: threading.Timer | None = None
         self.gpu.register_evict_hook("asr", self.shutdown)
 
@@ -407,6 +409,7 @@ class AsrWorkerManager:
 
         with self._lock:
             self._proc = proc
+            self._worker_log_path = log_path
             self._loaded_base_key = None
             self._loaded_parallel = 1
             self._loaded_ctx = DEFAULT_BASE_N_CTX
@@ -463,6 +466,70 @@ class AsrWorkerManager:
                 on_status("语音识别引擎已就绪")
         return proc
 
+    def _current_worker_log_offset(self) -> int:
+        with self._lock:
+            log_path = self._worker_log_path
+        if log_path is None:
+            return 0
+        try:
+            return max(0, int(log_path.stat().st_size))
+        except OSError:
+            return 0
+
+    def _build_worker_crash_error(
+        self,
+        proc: subprocess.Popen[str],
+        exit_code: int | None = None,
+        *,
+        log_offset: int = 0,
+    ) -> AppError:
+        code = exit_code if exit_code is not None else proc.poll()
+        if code is None:
+            try:
+                code = proc.wait(timeout=1.0)
+            except Exception:
+                code = proc.poll()
+        with self._lock:
+            log_path = self._worker_log_path
+        tail_lower = ""
+        if log_path is not None and log_path.is_file():
+            try:
+                with log_path.open("rb") as fh:
+                    fh.seek(0, os.SEEK_END)
+                    size = fh.tell()
+                    eff_offset = int(log_offset) if 0 <= int(log_offset) <= size else 0
+                    start = max(eff_offset, size - 4096)
+                    if start < size:
+                        fh.seek(start)
+                        tail_lower = fh.read(size - start).decode("utf-8", errors="replace").lower()
+            except OSError:
+                tail_lower = ""
+        if (
+            "provided ptx was compiled with an unsupported toolchain" in tail_lower
+            or "driver version is insufficient" in tail_lower
+        ):
+            return FatalCudaError(
+                "NVIDIA 显卡驱动版本过旧，不支持当前 CUDA 13 推理运行库。"
+                "请更新至最新官方 NVIDIA 驱动并重启电脑（或在 config/config.json 中将 GPU_BACKEND 设为 vulkan）。"
+            )
+        if not is_fatal_ntstatus_exit_code(code) and (
+            "out of memory" in tail_lower
+            or "outofdevicememory" in tail_lower
+            or "out_of_device_memory" in tail_lower
+        ):
+            return AppError(
+                "OUT_OF_MEMORY",
+                "显卡显存不足，请关闭其他占用显存的程序后重试（需 ≥ 8 GB 显存）。",
+            )
+        if code is None:
+            return FatalCudaError(
+                "ASR GPU 子进程通信意外中断（暂未获取退出码），请查看 logs/asr-worker-*.log。"
+            )
+        code_str = format_exit_code(code)
+        return FatalCudaError(
+            f"ASR GPU 子进程异常中断（退出状态：{code_str}），请查看 logs/asr-worker-*.log。"
+        )
+
     def _send_command(
         self,
         proc: subprocess.Popen[str],
@@ -473,6 +540,7 @@ class AsrWorkerManager:
     ) -> dict[str, Any]:
         result_box: dict[str, Any] = {}
         err_box: list[BaseException] = []
+        log_offset = self._current_worker_log_offset()
 
         def _io() -> None:
             try:
@@ -481,10 +549,7 @@ class AsrWorkerManager:
                 proc.stdin.flush()
                 line = proc.stdout.readline()
                 if not line:
-                    code_str = format_exit_code(proc.poll())
-                    raise FatalCudaError(
-                        f"ASR GPU 子进程异常中断（退出状态：{code_str}），请查看 logs/asr-worker-*.log。"
-                    )
+                    raise self._build_worker_crash_error(proc, log_offset=log_offset)
                 result_box.update(json.loads(line))
             except BaseException as exc:
                 err_box.append(exc)
@@ -518,6 +583,7 @@ class AsrWorkerManager:
         on_chunk_done: Callable[[dict[str, Any]], None],
     ) -> dict[str, Any]:
         line_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
+        log_offset = self._current_worker_log_offset()
 
         def _io() -> None:
             try:
@@ -559,22 +625,22 @@ class AsrWorkerManager:
                 kind, value = line_queue.get(timeout=0.1)
             except queue.Empty:
                 if not reader.is_alive():
+                    crash_err = self._build_worker_crash_error(proc, log_offset=log_offset)
                     self.shutdown(force=True)
-                    code_str = format_exit_code(proc.poll())
-                    raise FatalCudaError(
-                        f"ASR GPU 子进程异常中断（退出状态：{code_str}），请查看 logs/asr-worker-*.log。"
-                    ) from None
+                    raise crash_err from None
                 continue
 
             if kind == "err":
                 self.shutdown(force=True)
                 raise value
             if kind == "eof":
-                self.shutdown(force=True)
-                code_str = format_exit_code(value)
-                raise FatalCudaError(
-                    f"ASR GPU 子进程异常中断（退出状态：{code_str}），请查看 logs/asr-worker-*.log。"
+                crash_err = self._build_worker_crash_error(
+                    proc,
+                    exit_code=value,
+                    log_offset=log_offset,
                 )
+                self.shutdown(force=True)
+                raise crash_err
 
             msg = value
             event = msg.get("event")
