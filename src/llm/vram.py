@@ -6,7 +6,7 @@ import struct
 from dataclasses import dataclass
 from pathlib import Path
 
-from core.errors import FatalCudaError
+from core.errors import AppError
 from core.gpu import (
     GpuDeviceInfo,
     GpuTarget,
@@ -166,11 +166,12 @@ def plan_llama_vram(
             gpus=probe_gpus(snapshot),
         )
 
-    eff_runtime_name = (
-        str(gpu.runtime_name).strip()
-        or (str(gpu_target.runtime_name).strip() if gpu_target is not None else "")
-        or (f"CUDA{int(gpu.index)}" if gpu.backend == "cuda" else "")
-    )
+    if gpu.backend == "cuda":
+        eff_runtime_name = str(gpu.runtime_name).strip() or f"CUDA{int(gpu.index)}"
+    else:
+        eff_runtime_name = str(gpu.runtime_name).strip() or (
+            str(gpu_target.runtime_name).strip() if gpu_target is not None else ""
+        )
 
     if isinstance(cfg_ctx, int) and isinstance(cfg_par, int):
         est = estimate_vram_mib(geom, cfg_par, cfg_ctx)
@@ -209,9 +210,10 @@ def plan_llama_vram(
 
     needed = estimate_vram_mib(geom, par, ctx_s)
     if admissible_free < needed - 128.0:
-        raise FatalCudaError(
+        raise AppError(
+            "OUT_OF_MEMORY",
             f"显卡当前可用显存不足以运行本地翻译模型（可用 {gpu.free_mb} MiB，最低需约 {needed:.0f} MiB），"
-            "请关闭其他占用显存的程序，或改用 API 翻译 / 仅原文模式。"
+            "请关闭其他占用显存的程序，或改用 API 翻译 / 仅原文模式。",
         )
 
     return LlamaVramPlan(

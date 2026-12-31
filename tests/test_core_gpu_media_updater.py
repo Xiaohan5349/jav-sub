@@ -1161,23 +1161,213 @@ def test_updater_rate_limit_redirect_fallback_and_friendly_errors(
     assert "超时" in msg_to and "ReadTimeout" in det_to
     assert "代理" in msg_px and "ProxyError" in det_px
 
-    # 6. CLI online update blocks when state.db still holds paused/unfinished jobs.
+    # 6. CLI online update allows paused-only state.db (preserving paused rows) while still blocking queued/running jobs.
     import bootstrap
     from core.store import JobStore, NewJobRequest
 
-    cli_ws = WorkspacePaths(tmp_path / "cli_upd_paused")
-    cli_ws.ensure_runtime_dirs()
     vid = tmp_path / "sample-a.mp4"
     vid.write_bytes(b"v")
-    st_db = JobStore(cli_ws.web_db_path)
+
+    cli_ws_paused = _seed_install(tmp_path / "cli_upd_paused")
+    st_db = JobStore(cli_ws_paused.web_db_path)
     try:
-        st_db.submit_batch(
+        paused_ids, _, _ = st_db.submit_batch(
             [NewJobRequest(video_path=vid, output_dir="", mode="ja_only", target_lang="简体中文", backend="llamacpp")],
             paused=True,
         )
     finally:
         st_db.close()
-    assert bootstrap.run_cli_online_update(cli_ws.root, yes=True) == 1
+    assert bootstrap._has_unfinished_jobs_in_db(cli_ws_paused.root) is False
+    srv_p, url_p, _ = _make_mock_release_fixture(version="1.2.0")
+    try:
+        monkeypatch.setattr(bootstrap, "GITHUB_LATEST_RELEASE_URL", url_p)
+        assert bootstrap.run_cli_online_update(cli_ws_paused.root, yes=True) == 0
+    finally:
+        srv_p.shutdown()
+    st_after = JobStore(cli_ws_paused.web_db_path, recover_interrupted=True)
+    try:
+        rec_after, _, _, _ = st_after.get_job(paused_ids[0])
+        assert rec_after is not None and rec_after["status"] == "paused"
+    finally:
+        st_after.close()
+
+    cli_ws_queued = WorkspacePaths(tmp_path / "cli_upd_queued")
+    cli_ws_queued.ensure_runtime_dirs()
+    st_db_q = JobStore(cli_ws_queued.web_db_path)
+    try:
+        st_db_q.submit_batch(
+            [NewJobRequest(video_path=vid, output_dir="", mode="ja_only", target_lang="简体中文", backend="llamacpp")],
+            paused=False,
+        )
+    finally:
+        st_db_q.close()
+    assert bootstrap._has_unfinished_jobs_in_db(cli_ws_queued.root) is True
+    assert bootstrap.run_cli_online_update(cli_ws_queued.root, yes=True) == 1
+
+
+def test_vulkan_luid_filter_drops_idd_virtual_display_clones() -> None:
+    from core import gpu as gpu_mod
+
+    # 1. Single Intel Arc A770 + Windows IDD virtual display clone (same name/VRAM, different LUID)
+    #    must collapse to the 1 real physical GPU matching Vulkan's deviceLUID.
+    dxgi_single_plus_idd = [
+        {
+            "name": "Intel(R) Arc(TM) A770 Graphics",
+            "vendor_id": 0x8086,
+            "vendor": "intel",
+            "total_mb": 16256,
+            "free_mb": 14800,
+            "used_mb": 1456,
+            "device_id": "luid:0:52942",
+        },
+        {
+            "name": "Intel(R) Arc(TM) A770 Graphics",
+            "vendor_id": 0x8086,
+            "vendor": "intel",
+            "total_mb": 16256,
+            "free_mb": 14800,
+            "used_mb": 1456,
+            "device_id": "luid:0:98233",
+        },
+    ]
+    vk_single = [
+        {
+            "name": "Intel(R) Arc(TM) A770 Graphics",
+            "vendor_id": 0x8086,
+            "vendor": "intel",
+            "device_type": 2,
+            "total_mb": 16256,
+            "device_id": "luid:0:52942",
+        }
+    ]
+    filtered_one = gpu_mod._filter_dxgi_adapters_by_vulkan(dxgi_single_plus_idd, vk_single)
+    assert len(filtered_one) == 1
+    assert filtered_one[0]["device_id"] == "luid:0:52942"
+    assert filtered_one[0]["free_mb"] == 14800
+
+    # 2. Genuine dual A770 + 1 IDD virtual clone -> keeps exactly the 2 real physical A770s.
+    dxgi_dual_plus_idd = [
+        *dxgi_single_plus_idd,
+        {
+            "name": "Intel(R) Arc(TM) A770 Graphics",
+            "vendor_id": 0x8086,
+            "vendor": "intel",
+            "total_mb": 16256,
+            "free_mb": 15900,
+            "used_mb": 356,
+            "device_id": "luid:0:77777",
+        },
+    ]
+    vk_dual = [
+        *vk_single,
+        {
+            "name": "Intel(R) Arc(TM) A770 Graphics",
+            "vendor_id": 0x8086,
+            "vendor": "intel",
+            "device_type": 2,
+            "total_mb": 16256,
+            "device_id": "luid:0:77777",
+        },
+    ]
+    filtered_two = gpu_mod._filter_dxgi_adapters_by_vulkan(dxgi_dual_plus_idd, vk_dual)
+    assert [d["device_id"] for d in filtered_two] == ["luid:0:52942", "luid:0:77777"]
+
+    # 3. Headless discrete Vulkan GPU absent from DXGI is preserved; empty Vulkan list falls back cleanly.
+    vk_headless = [
+        *vk_single,
+        {
+            "name": "AMD Radeon RX 7900 XTX",
+            "vendor_id": 0x1002,
+            "vendor": "amd",
+            "device_type": 2,
+            "total_mb": 24576,
+            "device_id": "luid:0:88888",
+        },
+    ]
+    filtered_headless = gpu_mod._filter_dxgi_adapters_by_vulkan(dxgi_single_plus_idd, vk_headless)
+    assert [d["device_id"] for d in filtered_headless] == ["luid:0:52942", "luid:0:88888"]
+    assert gpu_mod._filter_dxgi_adapters_by_vulkan(dxgi_single_plus_idd, []) == dxgi_single_plus_idd
+
+    # 4. P2: Incomplete Vulkan LUID coverage (e.g. iGPU has LUID, dGPU exposes UUID only) MUST fall back
+    #    conservatively to the full DXGI list so real discrete GPUs are never dropped.
+    vk_partial_luid = [
+        {
+            "name": "Intel UHD Graphics",
+            "vendor_id": 0x8086,
+            "vendor": "intel",
+            "device_type": 1,
+            "total_mb": 128,
+            "device_id": "luid:0:10001",
+        },
+        {
+            "name": "Intel(R) Arc(TM) A770 Graphics",
+            "vendor_id": 0x8086,
+            "vendor": "intel",
+            "device_type": 2,
+            "total_mb": 16256,
+            "device_id": "vk:abcdef0123456789abcdef0123456789",
+        },
+    ]
+    assert gpu_mod._filter_dxgi_adapters_by_vulkan(dxgi_single_plus_idd, vk_partial_luid) == dxgi_single_plus_idd
+
+
+def test_update_manager_check_seq_prevents_stale_check_clobbering_download(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import threading
+
+    from core.updater import UpdateManager
+
+    ws = _seed_install(tmp_path / "upd_seq_race")
+    srv, url, _reqs = _make_mock_release_fixture(version="1.9.0")
+    try:
+        mgr = UpdateManager(paths=ws, release_api_url=url)
+        st0 = mgr.check_for_updates()
+        assert st0["state"] == "available"
+
+        entered = threading.Event()
+        release = threading.Event()
+        real_build = __import__("core.updater", fromlist=["build_sync_http_client"]).build_sync_http_client
+
+        class _DelayedClient:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            def __enter__(self) -> Any:
+                self._inner.__enter__()
+                return self
+
+            def __exit__(self, *a: Any) -> Any:
+                return self._inner.__exit__(*a)
+
+            def get(self, *a: Any, **kw: Any) -> Any:
+                entered.set()
+                release.wait(timeout=5.0)
+                return self._inner.get(*a, **kw)
+
+        import core.updater as upd_mod
+
+        monkeypatch.setattr(upd_mod, "build_sync_http_client", lambda *a, **kw: _DelayedClient(real_build(*a, **kw)))
+
+        stale_thread = threading.Thread(target=mgr.check_for_updates, daemon=True)
+        stale_thread.start()
+        assert entered.wait(timeout=3.0)
+
+        # Transition into `downloading` while the earlier check is still in flight.
+        dl_block = threading.Event()
+        monkeypatch.setattr(mgr, "_run_download_and_stage", lambda *_a, **_kw: dl_block.wait(timeout=5.0))
+        mgr.start_upgrade()
+        assert mgr.is_updating() is True
+        assert mgr.status()["state"] == "downloading"
+
+        # Now let the stale check complete -> MUST NOT overwrite `downloading` back to `available`.
+        release.set()
+        stale_thread.join(timeout=5.0)
+        assert mgr.is_updating() is True
+        assert mgr.status()["state"] == "downloading"
+        dl_block.set()
+    finally:
+        srv.shutdown()
 
 
 def test_multitrack_audio_selection_prefers_japanese_main_track_and_maps_ffmpeg(

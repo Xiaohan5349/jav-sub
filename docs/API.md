@@ -145,9 +145,13 @@
 # 跳过语音识别，按新参数重新翻译已有归档（自动继承归档源语言，未传 --on-exists 时新路径自动编号另存）
 .\jav-sub-cli.cmd jobs retranslate <job_id> --mode zh --target-lang English --json
 
-# 重试失败、导出失败或已取消的任务（导出失败直接复用已有归档；支持 --dry-run 与单次覆盖参数）
+# 重试失败、导出失败或已取消的任务（保留原队列顺序，导出失败直接复用已有归档；支持 --mode 切换输出模式、--failed 批量重试全部失败任务、--dry-run 与单次覆盖参数）
 .\jav-sub-cli.cmd jobs retry <job_id> --dry-run --json
 .\jav-sub-cli.cmd jobs retry <job_id> --json
+.\jav-sub-cli.cmd jobs retry <job_id> --mode ja_only --dry-run --json
+.\jav-sub-cli.cmd jobs retry <job_id> --mode ja_only --json
+.\jav-sub-cli.cmd jobs retry --failed --dry-run --json
+.\jav-sub-cli.cmd jobs retry --failed --json
 
 # 删除单条已结束任务记录，或批量清除全部已结束任务记录（不删除已导出字幕与内部归档）
 .\jav-sub-cli.cmd jobs delete <job_id> --json
@@ -219,7 +223,8 @@
 | `POST /api/jobs/{job_id}/mux` | 基于内部归档启动单槽后台 MKV 软字幕封装（音视频零重编码，支持 `zh` / `bilingual` / `ja_only` / `dual`） |
 | `GET /api/mux/status` / `POST /api/mux/cancel` | 查询当前 MKV 封装进度状态或取消进行中的封装 |
 | `POST /api/jobs/{job_id}/retranslate` | 基于内部归档跳过识别，按当前翻译设置新建重译任务 |
-| `POST /api/jobs/{job_id}/retry` | 重试失败、导出失败或已取消的任务 |
+| `POST /api/jobs/retry-failed` | 按原队列顺序批量重试全部失败与导出失败任务（不重启已取消任务；可选请求体 `{"mode": "..."}`） |
+| `POST /api/jobs/{job_id}/retry` | 重试失败、导出失败或已取消的任务（保留原队列顺序；可选请求体 `{"mode": "zh"\|"bilingual"\|"ja_only"}` 切换输出模式） |
 | `POST /api/jobs/{job_id}/move-next` | 将排队中或已暂停的任务提前到队首 |
 | `POST /api/jobs/pause-all` / `POST /api/jobs/resume-all` | 批量暂停或恢复队列 |
 | `DELETE /api/jobs/{job_id}` | 取消进行中/排队中/已暂停任务，或删除已结束任务记录 |
@@ -305,7 +310,7 @@
      }
      ```
    - 任务删除时携带 `"stage": "deleted"` 与 `"deleted": true`。
-   - 队列重排 / 批量提交 / 批量暂停恢复 / 清除已结束时推送 `stage: "reordered" | "submitted_batch" | "paused_all" | "resumed_all" | "cleared_finished"`（不附带单个 `job`，客户端可按需调用 `GET /api/jobs` 同步）。
+   - 队列重排 / 批量提交 / 批量暂停恢复 / 批量重试失败 / 清除已结束时推送 `stage: "reordered" | "submitted_batch" | "paused_all" | "resumed_all" | "retried_failed" | "cleared_finished"`（不附带单个 `job`，客户端可按需调用 `GET /api/jobs` 同步）。
 3. **其他事件**：`kind: "log"`（实时日志）、`kind: "gpu"`、`kind: "mux"`（MKV 无损软字幕封装进度与结果）、`kind: "update"`、`kind: "model_update"`、`kind: "storage"`。
 
 ### 断线恢复与防丢事件做法

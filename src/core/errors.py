@@ -181,6 +181,20 @@ _FATAL_CUDA_PATTERNS: tuple[str, ...] = (
 )
 
 
+_OOM_ERROR_PATTERNS: tuple[str, ...] = (
+    "out of memory",
+    "outofdevicememory",
+    "out_of_device_memory",
+    "显存不足",
+    "status=-2",
+)
+
+
+def is_oom_error_text(text: str) -> bool:
+    lower = str(text or "").lower()
+    return any(pat in lower for pat in _OOM_ERROR_PATTERNS)
+
+
 def is_fatal_ntstatus_exit_code(exit_code: int | None) -> bool:
     if exit_code is None:
         return False
@@ -226,13 +240,7 @@ def classify_job_error(exc: BaseException) -> tuple[str, str]:
     lower = raw.lower()
 
     if is_fatal_cuda_error(exc):
-        if (
-            "out of memory" in lower
-            or "outofdevicememory" in lower
-            or "out_of_device_memory" in lower
-            or "显存不足" in lower
-            or "status=-2" in lower
-        ):
+        if is_oom_error_text(lower):
             return (
                 "OUT_OF_MEMORY",
                 "显卡显存不足，请关闭其他占用显存的程序后重试（需 ≥ 8 GB 显存）。",

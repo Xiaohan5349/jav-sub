@@ -700,8 +700,12 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                     )
                     assert await _wait_until("Boolean(document.querySelector('.job-degraded-badge'))") is True
                     assert "1 段可能缺字幕" in str(await _eval("document.querySelector('.job-degraded-badge').textContent"))
-                    await _eval("document.querySelector('.job-degraded-badge').click()")
+                    await _eval("document.querySelector('.job-degraded-badge').focus(); document.querySelector('.job-degraded-badge').click()")
                     assert await _wait_until("!document.getElementById('degraded-modal').hidden") is True
+                    assert await _eval("document.activeElement && document.activeElement.id") == "btn-degraded-close"
+                    # Tab cycling stays trapped inside the open modal (never leaks to background job cards).
+                    await _eval("document.getElementById('btn-degraded-copy').focus(); document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Tab', bubbles: true, cancelable: true}))")
+                    assert await _eval("document.activeElement && document.activeElement.id") == "btn-degraded-close"
                     assert await _eval("document.querySelectorAll('#degraded-range-list li').length") == 2
                     first_line = str(await _eval("document.querySelector('#degraded-range-list li').textContent"))
                     assert "00:00:10–00:00:40" in first_line and "重复循环" in first_line and "未产出字幕" in first_line
@@ -716,6 +720,7 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                     assert "降级区间清单" in copied and "00:00:10–00:00:40" in copied and "触顶" in copied
                     await _eval("document.getElementById('btn-degraded-close').click()")
                     assert await _wait_until("document.getElementById('degraded-modal').hidden") is True
+                    assert await _eval("document.activeElement && document.activeElement.classList.contains('job-degraded-badge')") is True
 
                     # Verify completed card `···` archive menu: quick re-export bilingual, save-as modal, and retranslate.
                     await _eval("document.querySelector('.job-more-btn').click()")
@@ -1124,8 +1129,145 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                         ".map(b => b.textContent)"
                     ) == ["播放", "打开文件夹", "···", "删除"]
 
+                    # Issue #44: failed non-ja_only video job shows one-click `仅日文重试` button,
+                    # whereas failed SRT job does NOT; clicking `仅日文重试` switches tag to `仅日文` and exports `.ja.srt`.
+                    # Also verifies toolbar `重试失败 (N)` bulk button appears for failed jobs and clears after retry.
+                    fail_vid = tmp_path / "sample-api-refused.mp4"
+                    fail_vid.write_bytes(b"fake-api-refused-video")
+                    fail_srt = tmp_path / "sample-api-refused-src.srt"
+                    fail_srt.write_text("1\n00:00:00,000 --> 00:00:01,000\nおはよう\n", encoding="utf-8")
+                    f_started_vid = rt_e2e.store.submit_and_start(
+                        NewJobRequest(
+                            video_path=fail_vid,
+                            output_dir="",
+                            mode="zh",
+                            target_lang="简体中文",
+                            backend="api",
+                        )
+                    )
+                    f_started_srt = rt_e2e.store.submit_and_start(
+                        NewJobRequest(
+                            video_path=fail_srt,
+                            output_dir="",
+                            mode="zh",
+                            target_lang="简体中文",
+                            backend="api",
+                            job_kind="srt",
+                        )
+                    )
+                    f_vid_id = str(f_started_vid["id"])
+                    f_srt_id = str(f_started_srt["id"])
+                    for f_started in (f_started_vid, f_started_srt):
+                        fjid = str(f_started["id"])
+                        f_done = rt_e2e.store.finish_run(
+                            fjid,
+                            str(f_started["run_id"]),
+                            status="failed",
+                            error_code="API_ERROR",
+                            error_message="API refused content",
+                        )
+                        assert f_done is not None
+                        rt_e2e.event_bus.publish(
+                            AppEvent(
+                                kind="job",
+                                job_id=fjid,
+                                run_id=str(f_done["run_id"]),
+                                stage="failed",
+                                label="失败",
+                                percent=50.0,
+                                revision=int(f_done["revision"]),
+                                epoch=rt_e2e.store.epoch,
+                                extra={"job": f_done},
+                            )
+                        )
+                    for _ in range(40):
+                        f_btns = await _eval(
+                            f"Array.from(document.querySelectorAll('.job-card[data-job-id=\"{f_vid_id}\"] .job-actions button'))"
+                            ".map(b => b.textContent)"
+                        )
+                        if f_btns == ["重试", "仅日文重试", "删除"]:
+                            break
+                        await asyncio.sleep(0.05)
+                    assert f_btns == ["重试", "仅日文重试", "删除"]
+                    assert await _eval(
+                        f"Array.from(document.querySelectorAll('.job-card[data-job-id=\"{f_srt_id}\"] .job-actions button'))"
+                        ".map(b => b.textContent)"
+                    ) == ["重试", "删除"]
+                    assert await _eval("!document.getElementById('btn-retry-failed').hidden") is True
+                    assert await _eval("document.getElementById('btn-retry-failed').textContent") == "重试失败 (2)"
+
+                    await _eval(
+                        f"Array.from(document.querySelectorAll('.job-card[data-job-id=\"{f_vid_id}\"] .job-actions button'))"
+                        ".find(b => b.textContent === '仅日文重试').click()"
+                    )
+                    for _ in range(60):
+                        retried_info = await _eval(
+                            f"(() => {{ const c = document.querySelector('.job-card[data-job-id=\"{f_vid_id}\"]'); "
+                            "return c ? { pill: c.querySelector('.status-pill')?.textContent, tag: c.querySelector('.job-meta-tag')?.textContent } : null; })()"
+                        )
+                        if retried_info and retried_info.get("pill") == "已完成":
+                            break
+                        await asyncio.sleep(0.05)
+                    assert retried_info == {"pill": "已完成", "tag": "仅日文"}
+                    assert (tmp_path / "sample-api-refused.ja.srt").is_file()
+                    assert await _eval("document.getElementById('btn-retry-failed').textContent") == "重试失败 (1)"
+
+                    # Click toolbar `重试失败 (1)` to retry remaining failed SRT job -> completes and hides toolbar button.
+                    await _eval("document.getElementById('btn-retry-failed').click()")
+                    for _ in range(60):
+                        srt_pill = await _eval(
+                            f"document.querySelector('.job-card[data-job-id=\"{f_srt_id}\"] .status-pill')?.textContent || ''"
+                        )
+                        if srt_pill == "已完成":
+                            break
+                        await asyncio.sleep(0.05)
+                    assert srt_pill == "已完成"
+                    assert await _eval("document.getElementById('btn-retry-failed').hidden") is True
+
+                    # Seed a paused job to verify Issue #46: paused queue does NOT show update-blocked hint
+                    # and allows one-click online upgrade while preserving paused jobs intact across restart.
+                    paused_vid = tmp_path / "sample-paused-for-update.mp4"
+                    paused_vid.write_bytes(b"fake-paused-video")
+                    p_ids, _, p_rev = rt_e2e.store.submit_batch(
+                        [
+                            NewJobRequest(
+                                video_path=paused_vid,
+                                output_dir="",
+                                mode="ja_only",
+                                target_lang="简体中文",
+                                backend="llamacpp",
+                            )
+                        ],
+                        paused=True,
+                    )
+                    p_jid = p_ids[0]
+                    p_job, _, _, _ = rt_e2e.store.get_job(p_jid)
+                    assert p_job is not None and p_job["status"] == "paused"
+                    rt_e2e.event_bus.publish(
+                        AppEvent(
+                            kind="job",
+                            job_id=p_jid,
+                            run_id=str(p_job["run_id"]),
+                            stage="paused",
+                            label="已暂停",
+                            percent=0.0,
+                            revision=p_rev,
+                            epoch=rt_e2e.store.epoch,
+                            extra={"job": p_job},
+                        )
+                    )
+                    for _ in range(40):
+                        has_paused_card = await _eval(
+                            f"Boolean(document.querySelector('.job-card[data-job-id=\"{p_jid}\"]'))"
+                        )
+                        if has_paused_card:
+                            break
+                        await asyncio.sleep(0.05)
+                    assert has_paused_card is True
+
                     await _eval("document.getElementById('btn-update-trigger').click()")
                     await asyncio.sleep(0.2)
+                    assert await _eval("document.getElementById('update-blocked-hint').hidden") is True
                     await _eval("document.getElementById('btn-update-check').click()")
                     for _ in range(40):
                         can_start = await _eval("!document.getElementById('btn-update-start').hidden")
@@ -1142,6 +1284,8 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                     assert restarted.is_set()
                     assert (ws.updates_tmp_dir / "pending-update.json").is_file()
                     assert (ws.updates_tmp_dir / "release-manifest.json").is_file()
+                    p_after, _, _, _ = rt_e2e.store.get_job(p_jid)
+                    assert p_after is not None and p_after["status"] == "paused"
 
                     assert not exceptions, f"Uncaught JS exceptions: {exceptions}"
                     assert not console_errors, f"Console errors: {console_errors}"
@@ -1170,6 +1314,23 @@ def test_browser_e2e_whats_new_modal_and_markdown_rendering(tmp_path: Path) -> N
     ws = WorkspacePaths(tmp_path / "e2e_whats_new")
     ws.ensure_runtime_dirs()
     (ws.root / "pyproject.toml").write_text('[project]\nname = "jav-sub"\nversion = "1.1.22"\n', encoding="utf-8")
+    ws_static = ws.root / "src" / "web" / "static"
+    ws_static.mkdir(parents=True, exist_ok=True)
+    (ws_static / "release-notes.md").write_text(
+        "### 核心改进\n"
+        "- **稳定性提升**：减少长视频异常中断。\n"
+        "- 支持 `auto` 智能并发调度。\n\n"
+        "### 队列体验\n"
+        "- 支持一键重试失败任务并保留原顺序。\n"
+        "- 支持暂停队列后直接在线升级。\n\n"
+        "### 其他优化\n"
+        "- 无有效对白时不生成空字幕文件。\n"
+        "- 升级后展示当前版本更新内容。\n\n"
+        "---\n\n"
+        "**进阶配置**\n"
+        "- 可在 `config/config.json` 中调整 `GPU_MAX_WORKERS`。\n",
+        encoding="utf-8",
+    )
     ws.version_state_path.write_text(
         json.dumps({"last_started_version": "1.1.21", "last_acknowledged_version": "1.1.21"}),
         encoding="utf-8",

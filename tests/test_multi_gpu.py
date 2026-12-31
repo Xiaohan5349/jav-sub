@@ -966,8 +966,10 @@ def test_dispatcher_primary_preference_slot_isolation_and_dynamic_limit(
         assert sum(1 for slot_i, _ in iso_runs if slot_i == 1) == 3
         assert any("已暂时隔离" in m for m in iso_logs)
 
-        # Saving settings resets isolated slots cleanly.
-        rt.save_settings_guarded({"GPU_MAX_WORKERS": "auto"})
+        # Saving unrelated settings MUST NOT clear isolated hardware-fault slots.
+        rt.save_settings_guarded({"TARGET_LANG": "English"})
+        assert rt._dispatch_slots[0].isolated is True
+        rt._dispatcher.reset_isolated_slots()
         assert rt._dispatch_slots[0].isolated is False
         # Sanity check FatalCudaError type check helper.
         assert isinstance(FatalCudaError("x"), FatalCudaError)
@@ -1510,7 +1512,15 @@ def test_audit_p1_vulkan_identity_admission_lock_idle_timer_and_dispatcher_guard
     time.sleep(0.25)
     # Must NOT have killed ASR during active job, AND timer must STILL be armed!
     assert proc_api._alive is True
-    assert mgr_idle._idle_timer is not None
+    timer_deadline = time.monotonic() + 0.5
+    timer_armed = False
+    while time.monotonic() < timer_deadline:
+        with mgr_idle._lock:
+            if mgr_idle._idle_timer is not None:
+                timer_armed = True
+                break
+        time.sleep(0.01)
+    assert timer_armed is True
     # Now job finishes API translation -> releases job hold; preserved expired deadline must evict ASR promptly!
     guard_idle.release_for_job(has_peers=False, shutdown_asr=mgr_idle.shutdown)
     deadline = time.monotonic() + 2.0
@@ -1851,3 +1861,504 @@ def test_release_foreground_exception_never_breaks_cli_exit_code_or_web_cleanup(
         assert len(rt._active_job_ids) == 0
     finally:
         rt.shutdown()
+
+
+def test_gpu_strict_physical_identity_all_slots_isolation_and_oom_non_isolation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """P1: strict physical device_id matching (no sibling fallback), OOM non-isolation, and all-slots-isolated pause/stop."""
+    import cli as cli_mod
+    from core import gpu as gpu_mod
+    from core.errors import FatalCudaError
+    from core.gpu import GpuTarget, require_cuda_gpu
+    from core.store import NewJobRequest
+    from pipeline.runner import JobRunResult, PipelineRunner
+    from web.runtime import WebRuntime
+
+    # 1. Strict physical `device_id` binding: when GPU-A disappears and GPU-B shifts to index 0,
+    #    both CUDA and Vulkan MUST fail fast instead of silently binding GPU-B!
+    cuda_b_shifted = GpuDeviceInfo(
+        index=0,
+        name="NVIDIA GeForce RTX 4090",
+        total_mb=24576,
+        free_mb=22000,
+        used_mb=2576,
+        backend="cuda",
+        vendor="nvidia",
+        compute_cap="8.9",
+        device_id="pci:0000:02:00.0",
+    )
+    target_cuda_a = GpuTarget(
+        backend="cuda",
+        probe_index=0,
+        device_index=0,
+        runtime_name="CUDA0",
+        name="NVIDIA GeForce RTX 4090",
+        total_mb=24576,
+        vendor="nvidia",
+        device_id="pci:0000:01:00.0",
+    )
+    monkeypatch.setattr(gpu_mod, "probe_gpus", lambda _s=None: [cuda_b_shifted])
+    with pytest.raises(FatalCudaError, match="当前不可用"):
+        require_cuda_gpu(gpu_target=target_cuda_a)
+
+    vk_b_shifted = GpuDeviceInfo(
+        index=0,
+        name="Intel(R) Arc(TM) A770 Graphics",
+        total_mb=16384,
+        free_mb=15000,
+        used_mb=1384,
+        backend="vulkan",
+        vendor="intel",
+        device_id="luid:0:2002",
+    )
+    target_vk_a = GpuTarget(
+        backend="vulkan",
+        probe_index=0,
+        device_index=0,
+        runtime_name="Vulkan0",
+        name="Intel(R) Arc(TM) A770 Graphics",
+        total_mb=16384,
+        vendor="intel",
+        device_id="luid:0:1001",
+    )
+    monkeypatch.setattr(gpu_mod, "probe_gpus", lambda _s=None: [vk_b_shifted])
+    with pytest.raises(FatalCudaError, match="当前不可用"):
+        require_cuda_gpu(gpu_target=target_vk_a)
+
+    # 2. Dual-GPU WebRuntime: OUT_OF_MEMORY must NOT isolate a GPU; CUDA_FATAL on BOTH GPUs isolates
+    #    both slots and auto-pauses the remaining queued jobs without failing them!
+    dual_vk = [
+        GpuDeviceInfo(index=0, name="Arc A770", total_mb=16384, free_mb=15000, used_mb=1384, backend="vulkan", vendor="intel", device_id="luid:0:701"),
+        GpuDeviceInfo(index=1, name="Arc A770", total_mb=16384, free_mb=15000, used_mb=1384, backend="vulkan", vendor="intel", device_id="luid:0:702"),
+    ]
+    monkeypatch.setattr(gpu_mod, "probe_gpus", lambda _s=None: list(dual_vk))
+
+    web_ws = WorkspacePaths(tmp_path / "web_all_iso_ws")
+    web_ws.ensure_runtime_dirs()
+    rt = WebRuntime(paths=web_ws, start_worker=False)
+    try:
+        oom_slots: list[int] = []
+
+        def _make_oom_then_ok(slot_i: int, r_obj: PipelineRunner) -> Any:
+            first_seen = {"done": False}
+
+            def _exec(job_id: str, *, claimed_job: dict[str, Any] | None = None, **_kw: Any) -> JobRunResult:
+                assert claimed_job is not None
+                oom_slots.append(slot_i)
+                time.sleep(0.03)
+                if slot_i == 0 and not first_seen["done"]:
+                    first_seen["done"] = True
+                    r_obj.store.finish_run(
+                        job_id,
+                        str(claimed_job["run_id"]),
+                        status="failed",
+                        error_code="OUT_OF_MEMORY",
+                        error_message="当前显存不足",
+                    )
+                    return JobRunResult(
+                        job_id=job_id,
+                        run_id=str(claimed_job["run_id"]),
+                        status="failed",
+                        srt_path="",
+                        cue_count=0,
+                        duration_s=0.03,
+                        error_code="OUT_OF_MEMORY",
+                        error_message="当前显存不足",
+                    )
+                r_obj.store.finish_run(job_id, str(claimed_job["run_id"]), status="done", subtitle_cue_count=3)
+                return JobRunResult(
+                    job_id=job_id,
+                    run_id=str(claimed_job["run_id"]),
+                    status="done",
+                    srt_path="",
+                    cue_count=3,
+                    duration_s=0.03,
+                )
+
+            return _exec
+
+        for idx, r_obj in enumerate(rt._runners):
+            monkeypatch.setattr(r_obj, "execute_job", _make_oom_then_ok(idx, r_obj))
+
+        rt.start_dispatcher()
+        oom_vids = [tmp_path / f"oom-{i}.mp4" for i in range(4)]
+        for p in oom_vids:
+            p.write_bytes(b"o")
+        oom_ids, _ = rt.submit_jobs(
+            [NewJobRequest(video_path=p, output_dir="", mode="ja_only", target_lang="简体中文", backend="llamacpp") for p in oom_vids]
+        )
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline:
+            if all(rt.store.get_job(j)[0]["status"] in ("done", "failed") for j in oom_ids):  # type: ignore[index]
+                break
+            time.sleep(0.02)
+        assert rt._dispatch_slots[0].isolated is False
+        assert rt._dispatch_slots[1].isolated is False
+        assert sum(1 for s in oom_slots if s == 0) >= 2
+
+        # Now BOTH slots hit CUDA_FATAL -> both get isolated, remaining 3 jobs auto-paused!
+        both_logs: list[str] = []
+        rt.event_bus.subscribe_sync(lambda ev: both_logs.append(ev.message) if ev.kind == "log" else None)
+
+        def _make_all_fatal(r_obj: PipelineRunner) -> Any:
+            def _exec(job_id: str, *, claimed_job: dict[str, Any] | None = None, **_kw: Any) -> JobRunResult:
+                assert claimed_job is not None
+                time.sleep(0.04)
+                r_obj.store.finish_run(
+                    job_id,
+                    str(claimed_job["run_id"]),
+                    status="failed",
+                    error_code="CUDA_FATAL",
+                    error_message="目标显卡当前不可用",
+                )
+                return JobRunResult(
+                    job_id=job_id,
+                    run_id=str(claimed_job["run_id"]),
+                    status="failed",
+                    srt_path="",
+                    cue_count=0,
+                    duration_s=0.04,
+                    error_code="CUDA_FATAL",
+                    error_message="目标显卡当前不可用",
+                )
+
+            return _exec
+
+        for r_obj in rt._runners:
+            monkeypatch.setattr(r_obj, "execute_job", _make_all_fatal(r_obj))
+
+        fat_vids = [tmp_path / f"allfat-{i}.mp4" for i in range(5)]
+        for p in fat_vids:
+            p.write_bytes(b"f")
+        fat_ids, _ = rt.submit_jobs(
+            [NewJobRequest(video_path=p, output_dir="", mode="ja_only", target_lang="简体中文", backend="llamacpp") for p in fat_vids]
+        )
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline:
+            sts = [rt.store.get_job(j)[0]["status"] for j in fat_ids]  # type: ignore[index]
+            if sts.count("failed") == 2 and sts.count("paused") == 3:
+                break
+            time.sleep(0.02)
+        sts = [rt.store.get_job(j)[0]["status"] for j in fat_ids]  # type: ignore[index]
+        assert rt._dispatch_slots[0].isolated is True
+        assert rt._dispatch_slots[1].isolated is True
+        assert sts.count("failed") == 2
+        assert sts.count("paused") == 3
+        assert any("所有可用显卡均发生硬件或驱动异常" in m for m in both_logs)
+
+        # P1-01: Once all GPU slots are isolated, resume_all is rejected (CUDA_FATAL -> HTTP 409),
+        # and new submissions / single retries / bulk retries MUST enter `paused` (never stranded `queued`)!
+        from core.errors import AppError
+
+        with pytest.raises(AppError, match="已被隔离") as exc_res:
+            rt.resume_all_jobs()
+        assert exc_res.value.code == "CUDA_FATAL"
+
+        extra_vid = tmp_path / "allfat-extra.mp4"
+        extra_vid.write_bytes(b"e")
+        extra_ids, _ = rt.submit_jobs(
+            [NewJobRequest(video_path=extra_vid, output_dir="", mode="ja_only", target_lang="简体中文", backend="llamacpp")]
+        )
+        assert rt.store.get_job(extra_ids[0])[0]["status"] == "paused"  # type: ignore[index]
+
+        failed_ids = [j for j, s in zip(fat_ids, sts) if s == "failed"]
+        retried_one = rt.retry_job(failed_ids[0])
+        assert retried_one["status"] == "paused"
+
+        bulk_res = rt.retry_failed_jobs()
+        assert bulk_res["retried"] == 2 and failed_ids[1] in bulk_res["ids"]
+        for rid in bulk_res["ids"]:
+            assert rt.store.get_job(rid)[0]["status"] == "paused"  # type: ignore[index]
+        assert rt.store.has_inflight_jobs() is False
+    finally:
+        rt.shutdown()
+
+    # 3. Dual-GPU CLI: when BOTH slots hit CUDA_FATAL, CLI stops dispatching remaining jobs & returns exit code 4!
+    cli_ws = WorkspacePaths(tmp_path / "cli_all_iso_ws")
+    cli_ws.ensure_runtime_dirs()
+    cli_ran: list[str] = []
+
+    def _cli_all_fatal(
+        self: PipelineRunner, job_id: str, *, claimed_job: dict[str, Any] | None = None, **_kw: Any
+    ) -> JobRunResult:
+        assert claimed_job is not None
+        cli_ran.append(job_id)
+        time.sleep(0.04)
+        self.store.finish_run(
+            job_id,
+            str(claimed_job["run_id"]),
+            status="failed",
+            error_code="CUDA_FATAL",
+            error_message="目标显卡当前不可用",
+        )
+        return JobRunResult(
+            job_id=job_id,
+            run_id=str(claimed_job["run_id"]),
+            status="failed",
+            srt_path="",
+            cue_count=0,
+            duration_s=0.04,
+            error_code="CUDA_FATAL",
+            error_message="目标显卡当前不可用",
+        )
+
+    monkeypatch.setattr(PipelineRunner, "execute_job", _cli_all_fatal)
+    cli_vids = [tmp_path / f"clifat-{i}.mp4" for i in range(4)]
+    for p in cli_vids:
+        p.write_bytes(b"c")
+    rc = cli_mod.run_cli(["run", *[str(p) for p in cli_vids], "--json"], paths=cli_ws)
+    captured = capsys.readouterr()
+    assert rc == 4
+    assert len(cli_ran) == 2
+    events = [json.loads(ln) for ln in captured.out.splitlines() if ln.strip()]
+    assert any(
+        ev.get("kind") == "log" and "所有可用显卡均发生硬件或驱动异常" in str(ev.get("message") or "")
+        for ev in events
+    )
+    summary = [ev for ev in events if ev.get("kind") == "summary"][-1]
+    assert summary["ok"] is False and len(summary["results"]) == 2
+
+    # 4. P2-01: Dual-GPU CLI with GPU_MAX_WORKERS=1 keeps standby GPU #2 slot so it takes over when GPU #1 fails!
+    cli_standby_ws = WorkspacePaths(tmp_path / "cli_standby_ws")
+    cli_standby_ws.ensure_runtime_dirs()
+    standby_runs: list[tuple[int, str]] = []
+
+    def _cli_slot0_fails_slot1_ok(
+        self: PipelineRunner, job_id: str, *, claimed_job: dict[str, Any] | None = None, **_kw: Any
+    ) -> JobRunResult:
+        assert claimed_job is not None
+        slot_idx = int(self.gpu_target.device_index) if self.gpu_target is not None else 0
+        standby_runs.append((slot_idx, job_id))
+        if slot_idx == 0:
+            self.store.finish_run(
+                job_id,
+                str(claimed_job["run_id"]),
+                status="failed",
+                error_code="CUDA_FATAL",
+                error_message="GPU #1 lost",
+            )
+            return JobRunResult(
+                job_id=job_id,
+                run_id=str(claimed_job["run_id"]),
+                status="failed",
+                srt_path="",
+                cue_count=0,
+                duration_s=0.02,
+                error_code="CUDA_FATAL",
+                error_message="GPU #1 lost",
+            )
+        self.store.finish_run(job_id, str(claimed_job["run_id"]), status="done", subtitle_cue_count=5)
+        return JobRunResult(
+            job_id=job_id,
+            run_id=str(claimed_job["run_id"]),
+            status="done",
+            srt_path="",
+            cue_count=5,
+            duration_s=0.02,
+        )
+
+    monkeypatch.setattr(PipelineRunner, "execute_job", _cli_slot0_fails_slot1_ok)
+    sb_vids = [tmp_path / f"standby-{i}.mp4" for i in range(3)]
+    for p in sb_vids:
+        p.write_bytes(b"s")
+    rc_sb = cli_mod.run_cli(
+        ["run", *[str(p) for p in sb_vids], "--set", "GPU_MAX_WORKERS=1", "--json"],
+        paths=cli_standby_ws,
+    )
+    capsys.readouterr()
+    assert rc_sb == 4
+    assert [slot_i for slot_i, _ in standby_runs] == [0, 1, 1]
+
+    # 5. P1-02: Renumbered surviving GPU B (index 1 -> 0 after GPU A disappears) uses LIVE device ordinal
+    #    in CUDA VRAM planner, CUDA ASR worker, AND Vulkan LlamaServerManager (while vanished GPU A is rejected)!
+    import os
+
+    from asr import worker as worker_mod
+    from core.gpu import GpuCoordinator
+    from core.settings import SettingsManager
+    import llm.local_server as ls_mod
+    import llm.vram as vram_mod
+
+    p102_ws = WorkspacePaths(tmp_path / "p102_renum_ws")
+    p102_ws.ensure_runtime_dirs()
+    snap_p102 = SettingsManager(p102_ws).current()
+    fake_gguf = p102_ws.models_dir / "fake-model.gguf"
+    fake_gguf.write_bytes(b"GGUF")
+
+    # 5a. CUDA: surviving GPU B (`pci:0000:02:00.0`, originally index 1 / CUDA1) shifted to live index 0 -> CUDA0!
+    target_cuda_b = GpuTarget(
+        backend="cuda",
+        probe_index=1,
+        device_index=1,
+        runtime_name="CUDA1",
+        name="NVIDIA GeForce RTX 4090",
+        total_mb=24576,
+        vendor="nvidia",
+        device_id="pci:0000:02:00.0",
+    )
+    monkeypatch.setattr(gpu_mod, "probe_gpus", lambda _s=None: [cuda_b_shifted])
+    monkeypatch.setattr(vram_mod, "probe_gpus", lambda _s=None: [cuda_b_shifted])
+    plan_cuda_b = vram_mod.plan_llama_vram(fake_gguf, snap_p102, gpu_index=1, gpu_target=target_cuda_b)
+    assert plan_cuda_b.gpu_index == 0
+    assert plan_cuda_b.runtime_name == "CUDA0"
+
+    # CUDA ASR worker also passes live `(0, "CUDA0")` into `base_key` (not stale `"CUDA1"`).
+    asr_mgr = worker_mod.AsrWorkerManager(p102_ws, GpuCoordinator(), gpu_index=1, gpu_target=target_cuda_b)
+    captured_asr_keys: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(worker_mod, "require_cuda_gpu", gpu_mod.require_cuda_gpu)
+    monkeypatch.setattr(worker_mod, "ensure_llama_runtime", lambda *_a, **_kw: p102_ws.runtime_llama_dir)
+    monkeypatch.setattr(
+        worker_mod,
+        "ensure_asr_model_pair",
+        lambda *_a, **_kw: SimpleNamespace(
+            model_path=fake_gguf, mmproj_path=fake_gguf, model_sha256="aa", mmproj_sha256="bb"
+        ),
+    )
+
+    class _StopAfterKey(RuntimeError):
+        pass
+
+    def _capture_key(base_key: tuple[Any, ...], **_kw: Any) -> Any:
+        captured_asr_keys.append(base_key)
+        raise _StopAfterKey("captured")
+
+    monkeypatch.setattr(asr_mgr, "_try_reuse_warm_worker", _capture_key)
+    wav_dummy = tmp_path / "dummy.wav"
+    wav_dummy.write_bytes(b"RIFF" + b"\x00" * 40)
+    with pytest.raises(_StopAfterKey):
+        asr_mgr.transcribe_chunks(
+            [SimpleNamespace(index=0, wav_path=wav_dummy, start_s=0.0, end_s=10.0, duration_s=10.0)],  # type: ignore[list-item]
+            snap_p102,
+        )
+    assert len(captured_asr_keys) == 1
+    assert captured_asr_keys[0][5] == 0
+    assert captured_asr_keys[0][6] == "CUDA0"
+
+    # P2-04: If GPU B shifts from index 1 -> 0 BETWEEN initial probe and secondary auto-plan probe,
+    # `_ensure_worker_loaded()` MUST receive the refreshed `(0, "CUDA0")` / Vulkan `0`!
+    cuda_b_initial = GpuDeviceInfo(
+        index=1,
+        name="NVIDIA GeForce RTX 4090",
+        total_mb=24576,
+        free_mb=22000,
+        used_mb=2576,
+        backend="cuda",
+        vendor="nvidia",
+        compute_cap="8.9",
+        device_id="pci:0000:02:00.0",
+    )
+    vk_b_initial = GpuDeviceInfo(
+        index=1,
+        name="Intel(R) Arc(TM) A770 Graphics",
+        total_mb=16384,
+        free_mb=15000,
+        used_mb=1384,
+        backend="vulkan",
+        vendor="intel",
+        device_id="luid:0:2002",
+    )
+    for pair_target, first_dev, second_dev, exp_name in (
+        (target_cuda_b, cuda_b_initial, cuda_b_shifted, "CUDA0"),
+        (
+            GpuTarget(
+                backend="vulkan",
+                probe_index=1,
+                device_index=1,
+                runtime_name="Vulkan1",
+                name="Intel(R) Arc(TM) A770 Graphics",
+                total_mb=16384,
+                vendor="intel",
+                device_id="luid:0:2002",
+            ),
+            vk_b_initial,
+            vk_b_shifted,
+            "",
+        ),
+    ):
+        probe_seq = iter([first_dev, second_dev])
+        monkeypatch.setattr(worker_mod, "require_cuda_gpu", lambda *_a, _it=probe_seq, **_kw: next(_it))
+        mgr_p204 = worker_mod.AsrWorkerManager(p102_ws, GpuCoordinator(), gpu_index=1, gpu_target=pair_target)
+        loaded_args: list[tuple[int, str]] = []
+
+        def _capture_loaded(*_a: Any, _out: list[tuple[int, str]] = loaded_args, **kw: Any) -> Any:
+            _out.append((int(kw["gpu_index"]), str(kw["gpu_device_name"])))
+            raise _StopAfterKey("loaded")
+
+        monkeypatch.setattr(mgr_p204, "_ensure_worker_loaded", _capture_loaded)
+        with pytest.raises(_StopAfterKey):
+            mgr_p204.transcribe_chunks(
+                [SimpleNamespace(index=0, wav_path=wav_dummy, start_s=0.0, end_s=10.0, duration_s=10.0)],  # type: ignore[list-item]
+                snap_p102,
+            )
+        assert loaded_args == [(0, exp_name)]
+    monkeypatch.setattr(worker_mod, "require_cuda_gpu", gpu_mod.require_cuda_gpu)
+
+    # 5b. Vulkan: dual A770 where GPU A (`luid:0:1001`) vanishes & GPU B (`luid:0:2002`) shifts from 1 -> 0.
+    vk_rt_dir = p102_ws.runtime_llama_dir
+    vk_rt_dir.mkdir(parents=True, exist_ok=True)
+    srv_name = "llama-server.exe" if os.name == "nt" else "llama-server"
+    for fname in (srv_name, "ggml.dll", "ggml-base.dll", "ggml-vulkan.dll", "llama.dll"):
+        (vk_rt_dir / fname).write_bytes(b"vk")
+    monkeypatch.setattr(gpu_mod, "probe_gpus", lambda _s=None: [vk_b_shifted])
+    monkeypatch.setattr(ls_mod, "ensure_llama_runtime", lambda *_a, **_kw: vk_rt_dir)
+    monkeypatch.setattr(ls_mod, "resolve_gguf_files", lambda *_a, **_kw: (fake_gguf,))
+    monkeypatch.setattr(ls_mod, "allow_all_vulkan_discrete_devices", lambda _s=None: True)
+    monkeypatch.setattr(ls_mod, "terminate_process_tree", lambda *_a, **_kw: True)
+    vk_b_ggml = {
+        "name": "Vulkan0",
+        "description": "Intel(R) Arc(TM) A770 Graphics",
+        "type": 1,
+        "backend": "vulkan",
+        "total_mb": 16384,
+        "free_mb": 15000,
+    }
+    monkeypatch.setattr(ls_mod, "probe_ggml_discrete_gpus", lambda *_a, **_kw: ([vk_b_ggml], "Vulkan0"))
+
+    # Vanished GPU A MUST be rejected by physical LUID before touching GPU B!
+    mgr_vk_a = ls_mod.LlamaServerManager(p102_ws, GpuCoordinator(), gpu_index=0, gpu_target=target_vk_a)
+    with pytest.raises(FatalCudaError, match="当前不可用"):
+        mgr_vk_a.ensure_running(snap_p102)
+
+    # Surviving GPU B (stale device_index=1, runtime_name="Vulkan1") MUST smoothly rebind to live Vulkan0!
+    target_vk_b = GpuTarget(
+        backend="vulkan",
+        probe_index=1,
+        device_index=1,
+        runtime_name="Vulkan1",
+        name="Intel(R) Arc(TM) A770 Graphics",
+        total_mb=16384,
+        vendor="intel",
+        device_id="luid:0:2002",
+    )
+    vk_cmds: list[list[str]] = []
+
+    class _FakeVkProc:
+        pid = 51515
+
+        def poll(self) -> int | None:
+            return None
+
+    class _FakeVkHttp:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        def __enter__(self) -> "_FakeVkHttp":
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+        def get(self, _url: str) -> Any:
+            return SimpleNamespace(status_code=200)
+
+    monkeypatch.setattr(ls_mod.subprocess, "Popen", lambda cmd, **_kw: (vk_cmds.append(list(cmd)) or _FakeVkProc()))
+    monkeypatch.setattr(ls_mod.httpx, "Client", _FakeVkHttp)
+    mgr_vk_b = ls_mod.LlamaServerManager(p102_ws, GpuCoordinator(), gpu_index=1, gpu_target=target_vk_b)
+    try:
+        ep_vk_b = mgr_vk_b.ensure_running(snap_p102)
+        assert ep_vk_b.plan.runtime_name == "Vulkan0"
+        assert vk_cmds and "-dev" in vk_cmds[-1]
+        assert vk_cmds[-1][vk_cmds[-1].index("-dev") + 1] == "Vulkan0"
+    finally:
+        mgr_vk_b.shutdown()

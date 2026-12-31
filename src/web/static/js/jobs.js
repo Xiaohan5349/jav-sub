@@ -123,6 +123,7 @@ export function applyJobEvent(state, ev) {
 }
 
 const UNFINISHED_STATUSES = new Set(['queued', 'running', 'cancelling', 'paused']);
+const INFLIGHT_STATUSES = new Set(['queued', 'running', 'cancelling']);
 const PENDING_STATUSES = new Set(['queued', 'paused']);
 
 const STATUS_TEXT = {
@@ -163,6 +164,7 @@ export function computeJobsSummary(jobs) {
   let cancelling = 0;
   let queued = 0;
   let paused = 0;
+  let failed = 0;
   let runningJob = null;
   for (const job of list) {
     if (job.status === 'running') {
@@ -174,6 +176,8 @@ export function computeJobsSummary(jobs) {
       queued += 1;
     } else if (job.status === 'paused') {
       paused += 1;
+    } else if (job.status === 'failed' || job.status === 'export_failed') {
+      failed += 1;
     }
   }
   const unfinished = running + cancelling + queued + paused;
@@ -196,12 +200,20 @@ export function computeJobsSummary(jobs) {
   } else if (paused > 0) {
     windowTitle = `(${paused} 已暂停) jav-sub`;
   }
-  return { running, cancelling, queued, paused, unfinished, finished, text: parts.join(' · '), windowTitle };
+  return { running, cancelling, queued, paused, failed, unfinished, finished, text: parts.join(' · '), windowTitle };
 }
 
 export function hasUnfinishedJobs(state) {
   for (const job of state.byId.values()) {
     if (UNFINISHED_STATUSES.has(job.status)) return true;
+  }
+  return false;
+}
+
+export function hasInflightJobs(state) {
+  if (state && state.pausing) return true;
+  for (const job of state.byId.values()) {
+    if (INFLIGHT_STATUSES.has(job.status)) return true;
   }
   return false;
 }
@@ -608,14 +620,39 @@ function populateJobActions(
     }
     const retryLabel = job.status === 'export_failed' ? '重试导出' : '重试';
     const btnRetry = makeBtn(retryLabel, 'btn-secondary', async () => {
+      btnRetry.disabled = true;
       try {
         await requestJson(`/api/jobs/${encodeURIComponent(job.id)}/retry`, { method: 'POST' });
         if (onRefreshNeeded) onRefreshNeeded();
       } catch (err) {
+        btnRetry.disabled = false;
         showToast(err.message, 'error');
       }
     });
     actionsEl.appendChild(btnRetry);
+
+    if (
+      (job.status === 'failed' || job.status === 'cancelled') &&
+      !isSrtSourceJob(job) &&
+      job.job_kind !== 'retranslate' &&
+      job.mode !== 'ja_only'
+    ) {
+      const btnRetryJa = makeBtn('仅日文重试', 'btn-secondary', async () => {
+        btnRetryJa.disabled = true;
+        try {
+          await requestJson(`/api/jobs/${encodeURIComponent(job.id)}/retry`, {
+            method: 'POST',
+            body: { mode: 'ja_only' },
+          });
+          if (onRefreshNeeded) onRefreshNeeded();
+        } catch (err) {
+          btnRetryJa.disabled = false;
+          showToast(err.message, 'error');
+        }
+      });
+      btnRetryJa.title = '切换为仅日文模式并重试（自动复用已有语音识别缓存）';
+      actionsEl.appendChild(btnRetryJa);
+    }
   }
 
   if (PENDING_STATUSES.has(job.status) && !isFirstPending) {
@@ -669,6 +706,17 @@ export function renderJobsView(state, onRefreshNeeded, handlers = {}) {
     summaryEl.textContent = summary.text;
   }
 
+  const retryFailedBtn = byId('btn-retry-failed');
+  if (retryFailedBtn) {
+    if (summary.failed > 0) {
+      retryFailedBtn.hidden = false;
+      retryFailedBtn.disabled = false;
+      retryFailedBtn.textContent = `重试失败 (${summary.failed})`;
+    } else {
+      retryFailedBtn.hidden = true;
+    }
+  }
+
   const pauseBtn = byId('btn-toggle-pause-all');
   if (pauseBtn) {
     if (state.pausing) {
@@ -696,7 +744,8 @@ export function renderJobsView(state, onRefreshNeeded, handlers = {}) {
 
   const blockedHint = byId('update-blocked-hint');
   if (blockedHint) {
-    blockedHint.hidden = summary.unfinished === 0;
+    const inflight = Boolean(state.pausing) || summary.running + summary.cancelling + summary.queued > 0;
+    blockedHint.hidden = !inflight;
   }
 
   // Reflect active progress in browser tab title.

@@ -78,6 +78,10 @@ class RetranslateJobBody(BaseModel):
     mode: str = ""
 
 
+class RetryJobBody(BaseModel):
+    mode: str = ""
+
+
 class SettingsUpdateBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -210,6 +214,7 @@ def create_app(
             "INSUFFICIENT_DISK_SPACE": 400,
             "INVALID_OUTPUT_PATH": 400,
             "OUTPUT_CONFLICT": 409,
+            "CUDA_FATAL": 409,
         }
         return JSONResponse(
             {"detail": exc.user_message, "code": exc.code},
@@ -569,11 +574,32 @@ def create_app(
             response.headers[k] = v
         return updated
 
+    @app.post("/api/jobs/retry-failed")
+    async def retry_failed_jobs(
+        response: Response,
+        body: RetryJobBody | None = None,
+    ) -> dict[str, Any]:
+        req_mode = str(body.mode or "").strip() if body is not None else ""
+        if req_mode and req_mode not in VALID_SUBTITLE_MODES:
+            raise HTTPException(400, f"无效的字幕输出模式：{req_mode}")
+        r = rt()
+        res = await asyncio.to_thread(r.retry_failed_jobs, mode=req_mode)
+        for k, v in _state_headers(int(res["epoch"]), int(res["revision"])).items():
+            response.headers[k] = v
+        return res
+
     @app.post("/api/jobs/{job_id}/retry")
-    async def retry_job(job_id: str, response: Response) -> dict[str, Any]:
+    async def retry_job(
+        job_id: str,
+        response: Response,
+        body: RetryJobBody | None = None,
+    ) -> dict[str, Any]:
+        req_mode = str(body.mode or "").strip() if body is not None else ""
+        if req_mode and req_mode not in VALID_SUBTITLE_MODES:
+            raise HTTPException(400, f"无效的字幕输出模式：{req_mode}")
         r = rt()
         try:
-            updated = r.retry_job(job_id)
+            updated = await asyncio.to_thread(r.retry_job, job_id, mode=req_mode)
         except KeyError as exc:
             raise HTTPException(404, "找不到该任务") from exc
         except ValueError as exc:

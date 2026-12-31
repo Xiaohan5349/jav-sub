@@ -1250,7 +1250,7 @@ def test_vulkan_vram_planner_server_flags_and_cli_doctor(
     import cli as cli_mod
     from core import gpu as gpu_mod
     from core import hub as hub_mod
-    from core.errors import FatalCudaError
+    from core.errors import AppError, FatalCudaError
     from core.gpu import GpuCoordinator, GpuDeviceInfo
     import llm.local_server as ls_mod
     import llm.vram as vram_mod
@@ -1301,8 +1301,9 @@ def test_vulkan_vram_planner_server_flags_and_cli_doctor(
         vendor="amd",
     )
     monkeypatch.setattr(vram_mod, "probe_gpus", lambda _s=None: [amd_tight])
-    with pytest.raises(FatalCudaError, match="可用显存不足"):
+    with pytest.raises(AppError, match="可用显存不足") as exc_oom:
         plan_llama_vram(tmp_path / "missing.gguf", snap)
+    assert exc_oom.value.code == "OUT_OF_MEMORY"
 
     # Explicit `device=` bypasses redundant DXGI/nvidia-smi probing and uses the passed GPU directly.
     monkeypatch.setattr(vram_mod, "probe_gpus", lambda _s=None: [])
@@ -1422,13 +1423,30 @@ def test_vulkan_vram_planner_server_flags_and_cli_doctor(
     with pytest.raises(FatalCudaError, match="独立显卡"):
         mgr.ensure_running(snap)
 
-    # Missing ggml shared libraries in a Vulkan runtime must fail loudly rather than skipping GPU verification.
+    # Missing ggml shared libraries in a Vulkan runtime must fail loudly as LLAMACPP_MISSING (not GPU hardware fault).
     (rt_dir / "ggml.dll").unlink()
     try:
-        with pytest.raises(FatalCudaError, match="共享库"):
+        with pytest.raises(AppError, match="共享库") as exc_missing_lib:
             mgr.ensure_running(snap)
+        assert exc_missing_lib.value.code == "LLAMACPP_MISSING"
+        assert not isinstance(exc_missing_lib.value, FatalCudaError)
     finally:
         (rt_dir / "ggml.dll").write_bytes(b"vk")
+
+    # P2-05: Windows DLL-missing / arch-mismatch exit codes (0xC0000135 / 0xC000007B) classify as LLAMACPP_MISSING,
+    # never isolating a healthy GPU.
+    monkeypatch.setattr(ls_mod, "probe_ggml_discrete_gpus", lambda *_a, **_kw: (single_dgpu, "Vulkan1"))
+    for bad_dll_rc in (-1073741515, -1073741701):  # 0xC0000135, 0xC000007B
+        class _DeadDllProc(_FakeProc):
+            def poll(self, _rc: int = bad_dll_rc) -> int | None:
+                return _rc
+
+        monkeypatch.setattr(ls_mod.subprocess, "Popen", lambda _cmd, _cls=_DeadDllProc, **_kw: _cls())
+        with pytest.raises(AppError, match="DLL") as exc_dll:
+            mgr.ensure_running(snap)
+        assert exc_dll.value.code == "LLAMACPP_MISSING"
+        assert not isinstance(exc_dll.value, FatalCudaError)
+    monkeypatch.setattr(ls_mod.subprocess, "Popen", _fake_popen)
 
     # 3. CLI `doctor` (text + --json) surfaces AMD Vulkan backend and runtime cleanly.
     monkeypatch.setattr(cli_mod, "find_media_tool", lambda name, _p=None: Path(f"C:/bin/{name}.exe"))

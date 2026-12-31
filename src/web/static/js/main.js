@@ -16,7 +16,7 @@ import {
   buildDegradedReportText,
   createJobsState,
   formatDegradedRangeLine,
-  hasUnfinishedJobs,
+  hasInflightJobs,
   renderGpuBanner,
   renderJobsView,
 } from './jobs.js';
@@ -214,7 +214,28 @@ function bindModalDismiss(modal, closeFn, closeButtons = []) {
     if (ev.target === modal) closeFn();
   });
   document.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Escape' && !modal.hidden) closeFn();
+    if (modal.hidden) return;
+    if (ev.key === 'Escape') {
+      closeFn();
+      return;
+    }
+    if (ev.key === 'Tab') {
+      const focusables = Array.from(
+        modal.querySelectorAll(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+        )
+      ).filter((el) => el.offsetParent !== null);
+      if (focusables.length === 0) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (ev.shiftKey && (document.activeElement === first || !modal.contains(document.activeElement))) {
+        ev.preventDefault();
+        last.focus();
+      } else if (!ev.shiftKey && (document.activeElement === last || !modal.contains(document.activeElement))) {
+        ev.preventDefault();
+        first.focus();
+      }
+    }
   });
 }
 
@@ -851,6 +872,31 @@ function initFilePickerAndSubmit(settingsCtrl, conflictModal) {
     }
   });
 
+  const btnRetryFailed = byId('btn-retry-failed');
+  if (btnRetryFailed) {
+    btnRetryFailed.addEventListener('click', async () => {
+      btnRetryFailed.disabled = true;
+      try {
+        const { data } = await requestJson('/api/jobs/retry-failed', { method: 'POST' });
+        const count = Number(data?.retried || 0);
+        const skipped = Number(data?.skipped_count || 0);
+        if (count > 0 && skipped > 0) {
+          showToast(`已按原顺序重新排队 ${count} 个失败任务（跳过 ${skipped} 个冲突）`, 'warn', 4500);
+        } else if (count > 0) {
+          showToast(`已按原顺序重新排队 ${count} 个失败任务`, 'ok');
+        } else if (skipped > 0) {
+          showToast(`未重试任何任务（${skipped} 个失败任务存在输出路径冲突）`, 'warn', 4500);
+        } else {
+          showToast('当前没有可重试的失败任务', 'info');
+        }
+        await fetchFullJobsSnapshot();
+      } catch (err) {
+        btnRetryFailed.disabled = false;
+        showToast(err.message, 'error');
+      }
+    });
+  }
+
   const btnTogglePause = byId('btn-toggle-pause-all');
   if (btnTogglePause) {
     btnTogglePause.addEventListener('click', async () => {
@@ -1140,7 +1186,7 @@ function initUpdateModal() {
   trigger.addEventListener('click', async () => {
     modal.hidden = false;
     const blockedHint = byId('update-blocked-hint');
-    if (blockedHint) blockedHint.hidden = !hasUnfinishedJobs(jobsState);
+    if (blockedHint) blockedHint.hidden = !hasInflightJobs(jobsState);
     try {
       const [{ data: appData }, { data: modelData }] = await Promise.all([
         requestJson('/api/update/status', { noCoalesce: true }),
@@ -1676,10 +1722,16 @@ function initDegradedModal() {
   const listEl = byId('degraded-range-list');
   let copyText = '';
   let openSeq = 0;
+  let returnFocusEl = null;
 
   function close() {
     openSeq += 1;
     modal.hidden = true;
+    const target = returnFocusEl;
+    returnFocusEl = null;
+    if (target && target.isConnected && typeof target.focus === 'function') {
+      target.focus();
+    }
   }
 
   bindModalDismiss(modal, close, [btnClose, btnCloseFooter]);
@@ -1696,6 +1748,7 @@ function initDegradedModal() {
 
   return {
     async open(job) {
+      const triggerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       const seq = (openSeq += 1);
       let ranges = [];
       try {
@@ -1707,6 +1760,12 @@ function initDegradedModal() {
         showToast(err.message, 'error');
         return;
       }
+      if (
+        Array.from(document.querySelectorAll('.modal-backdrop:not([hidden])')).some((el) => el !== modal)
+      ) {
+        return;
+      }
+      returnFocusEl = triggerEl;
       titleEl.textContent = `《${job.video_name || job.id}》`;
       listEl.textContent = '';
       if (ranges.length === 0) {
@@ -1725,6 +1784,7 @@ function initDegradedModal() {
         btnCopy.disabled = false;
       }
       modal.hidden = false;
+      btnClose.focus();
     },
   };
 }

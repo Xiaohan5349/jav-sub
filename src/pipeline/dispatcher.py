@@ -128,6 +128,7 @@ class JobDispatcher:
         on_item_done: Callable[[DispatchSlot, Any, Any, BaseException | None], None],
         on_claim_error: Callable[[DispatchSlot, BaseException], None] | None = None,
         on_slot_isolated: Callable[[DispatchSlot, str], None] | None = None,
+        on_all_slots_isolated: Callable[[str], None] | None = None,
         has_peers: Callable[[], bool] | None = None,
         should_stop: Callable[[], bool] | None = None,
         stop_when_idle: bool = False,
@@ -146,6 +147,7 @@ class JobDispatcher:
         self._on_item_done = on_item_done
         self._on_claim_error = on_claim_error
         self._on_slot_isolated = on_slot_isolated
+        self._on_all_slots_isolated = on_all_slots_isolated
         self._has_peers = has_peers
         self._should_stop = should_stop
         self._stop_when_idle = bool(stop_when_idle)
@@ -157,6 +159,7 @@ class JobDispatcher:
         self._completed: list[tuple[DispatchSlot, Any, Future[Any]]] = []
         self._in_flight: int = 0
         self._closed: bool = False
+        self._all_isolated_notified: bool = False
         self._pool = ThreadPoolExecutor(
             max_workers=len(self._slots),
             thread_name_prefix=f"{self._thread_name}-slot",
@@ -180,7 +183,12 @@ class JobDispatcher:
             for slot in self._slots:
                 slot.isolated = False
                 slot.isolated_reason = ""
+            self._all_isolated_notified = False
             self._cv.notify_all()
+
+    @property
+    def all_slots_isolated(self) -> bool:
+        return all(slot.isolated for slot in self._slots)
 
     def start(self) -> threading.Thread:
         with self._cv:
@@ -241,14 +249,12 @@ class JobDispatcher:
 
             fatal_reason = _fatal_slot_error_reason(result, error)
             should_isolate = False
-            if fatal_reason and len(self._slots) > 1 and not slot.isolated:
-                healthy_others = sum(
-                    1 for other in self._slots if other is not slot and not other.isolated
-                )
-                if healthy_others >= 1:
-                    slot.isolated = True
-                    slot.isolated_reason = fatal_reason
-                    should_isolate = True
+            healthy_others = 0
+            if fatal_reason and not slot.isolated:
+                slot.isolated = True
+                slot.isolated_reason = fatal_reason
+                should_isolate = True
+                healthy_others = sum(1 for other in self._slots if not other.isolated)
 
             if slot.lock_guard is not None:
                 try:
@@ -264,7 +270,7 @@ class JobDispatcher:
                 self._in_flight = max(0, self._in_flight - 1)
                 self._cv.notify_all()
 
-            if should_isolate:
+            if should_isolate and healthy_others >= 1:
                 logger.warning(
                     "Isolated %s after fatal GPU error; remaining healthy GPUs will continue queue: %s",
                     slot.label,
@@ -280,6 +286,15 @@ class JobDispatcher:
                 self._on_item_done(slot, item, result, error)
             except Exception:
                 logger.exception("Unhandled error in dispatcher on_item_done callback for %s", slot.label)
+
+            if should_isolate and healthy_others == 0 and not self._all_isolated_notified:
+                self._all_isolated_notified = True
+                logger.error("All GPU slots are now isolated after fatal hardware/driver error: %s", fatal_reason)
+                if self._on_all_slots_isolated is not None:
+                    try:
+                        self._on_all_slots_isolated(fatal_reason)
+                    except Exception:
+                        logger.debug("on_all_slots_isolated callback failed", exc_info=True)
 
         return len(batch)
 

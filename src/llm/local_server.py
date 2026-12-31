@@ -21,6 +21,7 @@ from core.gpu import (
     GpuTarget,
     allow_all_vulkan_discrete_devices,
     ggml_device_to_gpu_info,
+    require_cuda_gpu,
     terminate_process_tree,
     validate_vulkan_device_identity,
 )
@@ -82,8 +83,9 @@ def _resolve_live_vulkan_gpu(
     """Resolve the active discrete Vulkan GPU via live ggml probe so server and VRAM planner share one device."""
     rt_dir = server_exe.parent
     if not _has_ggml_shared_libs(rt_dir):
-        raise FatalCudaError(
-            f"本地 Vulkan 推理运行库缺少必要的 ggml 共享库（{rt_dir}），无法完成独立显卡验证（已禁用 CPU 回退），请重新准备运行库。"
+        raise AppError(
+            "LLAMACPP_MISSING",
+            f"本地 Vulkan 推理运行库缺少必要的 ggml 共享库（{rt_dir}），无法完成独立显卡验证（已禁用 CPU 回退），请重新准备运行库。",
         )
     allow_non_amd = allow_all_vulkan_discrete_devices(snapshot)
     discrete_devs, _primary_dev = probe_ggml_discrete_gpus(
@@ -224,16 +226,39 @@ class LlamaServerManager:
         if cancel_event is not None and cancel_event.is_set():
             raise JobCancelledError("任务已取消")
 
-        live_vk_gpu = (
-            _resolve_live_vulkan_gpu(
+        live_vk_gpu: GpuDeviceInfo | None = None
+        if is_vulkan:
+            eff_vk_target = self.gpu_target
+            eff_vk_index = self.gpu_index
+            if self.gpu_target is not None:
+                live_sys_gpu = require_cuda_gpu(
+                    gpu_index=self.gpu_index,
+                    gpu_target=self.gpu_target,
+                    min_physical_vram_mb=0,
+                    snapshot=snapshot,
+                )
+                eff_vk_index = int(live_sys_gpu.index)
+                shifted = eff_vk_index != int(self.gpu_target.device_index)
+                eff_vk_target = GpuTarget(
+                    backend=self.gpu_target.backend,
+                    probe_index=self.gpu_target.probe_index,
+                    device_index=eff_vk_index,
+                    runtime_name=(
+                        str(live_sys_gpu.runtime_name).strip()
+                        or ("" if shifted else self.gpu_target.runtime_name)
+                    ),
+                    name=self.gpu_target.name or str(live_sys_gpu.name),
+                    total_mb=self.gpu_target.total_mb or int(live_sys_gpu.total_mb),
+                    vendor=self.gpu_target.vendor or str(live_sys_gpu.vendor),
+                    device_id=self.gpu_target.device_id or str(live_sys_gpu.device_id),
+                    lock_id=self.gpu_target.lock_id,
+                )
+            live_vk_gpu = _resolve_live_vulkan_gpu(
                 server_exe,
                 snapshot,
-                gpu_index=self.gpu_index,
-                gpu_target=self.gpu_target,
+                gpu_index=eff_vk_index,
+                gpu_target=eff_vk_target,
             )
-            if is_vulkan
-            else None
-        )
         plan = plan_llama_vram(
             model_path,
             snapshot,
@@ -329,6 +354,11 @@ class LlamaServerManager:
                         raise JobCancelledError("任务已取消")
                     rc = proc.poll()
                     if rc is not None:
+                        if (rc & 0xFFFFFFFF) in (0xC0000135, 0xC000007B):
+                            raise AppError(
+                                "LLAMACPP_MISSING",
+                                f"本地翻译引擎缺少运行库或 DLL 不兼容（退出码 {format_exit_code(rc)}），请检查运行库完整性、显卡驱动与 VC++ 运行库，详见 logs/llamacpp_server.log。",
+                            )
                         raise FatalCudaError(
                             f"本地翻译引擎启动失败（退出码 {format_exit_code(rc)}），请检查显存占用与 logs/llamacpp_server.log。"
                         )

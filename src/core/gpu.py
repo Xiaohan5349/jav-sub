@@ -326,6 +326,234 @@ def _normalize_dxgi_adapters(raw_records: list[dict[str, Any]]) -> list[dict[str
     return adapters
 
 
+_VK_STRUCTURE_TYPE_APPLICATION_INFO = 0
+_VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO = 1
+_VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 = 1000059001
+_VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES = 1000071004
+_VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU = 1
+_VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU = 2
+
+
+def _enum_vulkan_physical_devices() -> list[dict[str, Any]]:
+    """Enumerate real physical Vulkan GPUs via Windows system `vulkan-1.dll` (never loads workspace DLLs)."""
+    if os.name != "nt":
+        return []
+    sys_root = Path(os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows")
+    sys_vk = sys_root / "System32" / "vulkan-1.dll"
+    if not sys_vk.is_file():
+        return []
+    try:
+        vk = ctypes.WinDLL(str(sys_vk))
+
+        class _VkAppInfo(ctypes.Structure):
+            _fields_ = [
+                ("sType", ctypes.c_uint32),
+                ("pNext", ctypes.c_void_p),
+                ("pApplicationName", ctypes.c_char_p),
+                ("applicationVersion", ctypes.c_uint32),
+                ("pEngineName", ctypes.c_char_p),
+                ("engineVersion", ctypes.c_uint32),
+                ("apiVersion", ctypes.c_uint32),
+            ]
+
+        class _VkInstCreateInfo(ctypes.Structure):
+            _fields_ = [
+                ("sType", ctypes.c_uint32),
+                ("pNext", ctypes.c_void_p),
+                ("flags", ctypes.c_uint32),
+                ("pApplicationInfo", ctypes.POINTER(_VkAppInfo)),
+                ("enabledLayerCount", ctypes.c_uint32),
+                ("ppEnabledLayerNames", ctypes.c_void_p),
+                ("enabledExtensionCount", ctypes.c_uint32),
+                ("ppEnabledExtensionNames", ctypes.c_void_p),
+            ]
+
+        class _VkPhysDevIDProps(ctypes.Structure):
+            _fields_ = [
+                ("sType", ctypes.c_uint32),
+                ("pNext", ctypes.c_void_p),
+                ("deviceUUID", ctypes.c_ubyte * 16),
+                ("driverUUID", ctypes.c_ubyte * 16),
+                ("deviceLUID", ctypes.c_ubyte * 8),
+                ("deviceNodeMask", ctypes.c_uint32),
+                ("deviceLUIDValid", ctypes.c_uint32),
+            ]
+
+        class _VkPhysDevProps(ctypes.Structure):
+            _fields_ = [
+                ("apiVersion", ctypes.c_uint32),
+                ("driverVersion", ctypes.c_uint32),
+                ("vendorID", ctypes.c_uint32),
+                ("deviceID", ctypes.c_uint32),
+                ("deviceType", ctypes.c_uint32),
+                ("deviceName", ctypes.c_char * 256),
+                ("pipelineCacheUUID", ctypes.c_ubyte * 16),
+                ("limits_and_sparse", ctypes.c_ubyte * 1024),
+            ]
+
+        class _VkPhysDevProps2(ctypes.Structure):
+            _fields_ = [
+                ("sType", ctypes.c_uint32),
+                ("pNext", ctypes.c_void_p),
+                ("properties", _VkPhysDevProps),
+            ]
+
+        class _VkMemoryType(ctypes.Structure):
+            _fields_ = [
+                ("propertyFlags", ctypes.c_uint32),
+                ("heapIndex", ctypes.c_uint32),
+            ]
+
+        class _VkMemoryHeap(ctypes.Structure):
+            _fields_ = [
+                ("size", ctypes.c_uint64),
+                ("flags", ctypes.c_uint32),
+            ]
+
+        class _VkPhysDevMemProps(ctypes.Structure):
+            _fields_ = [
+                ("memoryTypeCount", ctypes.c_uint32),
+                ("memoryTypes", _VkMemoryType * 32),
+                ("memoryHeapCount", ctypes.c_uint32),
+                ("memoryHeaps", _VkMemoryHeap * 16),
+            ]
+
+        app_info = _VkAppInfo(
+            sType=_VK_STRUCTURE_TYPE_APPLICATION_INFO,
+            apiVersion=(1 << 22) | (1 << 12),
+        )
+        ci = _VkInstCreateInfo(
+            sType=_VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+            pApplicationInfo=ctypes.pointer(app_info),
+        )
+        inst = ctypes.c_void_p(0)
+        vk.vkCreateInstance.argtypes = [
+            ctypes.POINTER(_VkInstCreateInfo),
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        vk.vkCreateInstance.restype = ctypes.c_int32
+        if vk.vkCreateInstance(ctypes.byref(ci), None, ctypes.byref(inst)) != 0 or not inst.value:
+            return []
+
+        vk.vkDestroyInstance.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        vk.vkDestroyInstance.restype = None
+        try:
+            count = ctypes.c_uint32(0)
+            vk.vkEnumeratePhysicalDevices.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.c_void_p,
+            ]
+            vk.vkEnumeratePhysicalDevices.restype = ctypes.c_int32
+            if vk.vkEnumeratePhysicalDevices(inst, ctypes.byref(count), None) != 0 or count.value == 0:
+                return []
+            handles = (ctypes.c_void_p * count.value)()
+            if vk.vkEnumeratePhysicalDevices(inst, ctypes.byref(count), handles) != 0:
+                return []
+            vk.vkGetPhysicalDeviceProperties2.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(_VkPhysDevProps2),
+            ]
+            vk.vkGetPhysicalDeviceProperties2.restype = None
+            vk.vkGetPhysicalDeviceMemoryProperties.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(_VkPhysDevMemProps),
+            ]
+            vk.vkGetPhysicalDeviceMemoryProperties.restype = None
+
+            out: list[dict[str, Any]] = []
+            for idx in range(count.value):
+                id_props = _VkPhysDevIDProps(sType=_VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES)
+                props2 = _VkPhysDevProps2(
+                    sType=_VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                    pNext=ctypes.addressof(id_props),
+                )
+                vk.vkGetPhysicalDeviceProperties2(handles[idx], ctypes.byref(props2))
+                dev_type = int(props2.properties.deviceType)
+                if dev_type not in (_VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, _VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU):
+                    continue
+                mem_props = _VkPhysDevMemProps()
+                vk.vkGetPhysicalDeviceMemoryProperties(handles[idx], ctypes.byref(mem_props))
+                heap_count = min(16, int(mem_props.memoryHeapCount))
+                total_mb = max(
+                    (
+                        int(mem_props.memoryHeaps[h].size) // (1024 * 1024)
+                        for h in range(heap_count)
+                        if int(mem_props.memoryHeaps[h].flags) & 0x1
+                    ),
+                    default=0,
+                )
+                vendor_id = int(props2.properties.vendorID)
+                vendor = _DXGI_VENDOR_MAP.get(vendor_id, f"0x{vendor_id:04x}")
+                name = bytes(props2.properties.deviceName).split(b"\x00", 1)[0].decode("utf-8", errors="replace").strip()
+                device_id = ""
+                if int(id_props.deviceLUIDValid) != 0:
+                    luid_bytes = bytes(id_props.deviceLUID)
+                    low = int.from_bytes(luid_bytes[:4], "little", signed=False)
+                    high = int.from_bytes(luid_bytes[4:8], "little", signed=True)
+                    device_id = f"luid:{high}:{low}"
+                else:
+                    device_id = f"vk:{bytes(id_props.deviceUUID).hex()}"
+                out.append(
+                    {
+                        "name": name or f"GPU ({vendor})",
+                        "vendor_id": vendor_id,
+                        "vendor": vendor,
+                        "device_type": dev_type,
+                        "total_mb": total_mb,
+                        "device_id": device_id,
+                    }
+                )
+            return out
+        finally:
+            vk.vkDestroyInstance(inst, None)
+    except Exception:
+        logger.debug("Windows Vulkan physical device query unavailable", exc_info=True)
+        return []
+
+
+def _filter_dxgi_adapters_by_vulkan(
+    dxgi_adapters: list[dict[str, Any]],
+    vk_devices: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Drop Windows Indirect Display Driver (IDD) virtual display clones using physical Vulkan LUIDs."""
+    if not vk_devices:
+        return list(dxgi_adapters)
+    # Conservative guard: if ANY real Vulkan hardware device lacks a valid Windows LUID
+    # (e.g. exposes UUID only), skip LUID filtering so real discrete GPUs are never dropped.
+    if any(not str(dev.get("device_id") or "").startswith("luid:") for dev in vk_devices):
+        return list(dxgi_adapters)
+    vk_luid_map = {str(dev["device_id"]): dev for dev in vk_devices}
+
+    matched: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for item in dxgi_adapters:
+        did = str(item.get("device_id") or "")
+        if did in vk_luid_map and did not in seen_ids:
+            seen_ids.add(did)
+            matched.append(item)
+    # Preserve real discrete Vulkan GPUs even if absent from WDDM DXGI display adapters (headless compute cards).
+    for did, vk_dev in vk_luid_map.items():
+        if did in seen_ids:
+            continue
+        total_mb = max(0, int(vk_dev.get("total_mb", 0) or 0))
+        if int(vk_dev.get("device_type", 0) or 0) == _VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU and total_mb > 0:
+            seen_ids.add(did)
+            matched.append(
+                {
+                    "name": str(vk_dev.get("name") or f"GPU ({vk_dev.get('vendor') or 'unknown'})"),
+                    "vendor_id": int(vk_dev.get("vendor_id", 0) or 0),
+                    "vendor": str(vk_dev.get("vendor") or "unknown"),
+                    "total_mb": total_mb,
+                    "free_mb": total_mb,
+                    "used_mb": 0,
+                    "device_id": did,
+                }
+            )
+    return matched if matched else list(dxgi_adapters)
+
+
 def _enum_dxgi_hardware_adapters() -> list[dict[str, Any]]:
     """Enumerate Windows hardware display adapters via `dxgi.dll` without loading workspace DLLs."""
     if os.name != "nt":
@@ -468,7 +696,8 @@ def _enum_dxgi_hardware_adapters() -> list[dict[str, Any]]:
         finally:
             factory_release(factory)
 
-        return _normalize_dxgi_adapters(raw_records)
+        normalized = _normalize_dxgi_adapters(raw_records)
+        return _filter_dxgi_adapters_by_vulkan(normalized, _enum_vulkan_physical_devices())
     except Exception:
         logger.debug("Windows DXGI GPU enumeration unavailable", exc_info=True)
         return []
@@ -855,19 +1084,22 @@ def require_cuda_gpu(
     dev: GpuDeviceInfo | None = None
     if gpu_target is not None:
         if gpu_target.device_id:
+            # Strict physical identity binding: never fall back to renumbered index/position when
+            # the originally assigned physical GPU disappears (prevents colliding onto a sibling card).
             for cand in gpus:
                 if cand.backend == gpu_target.backend and cand.device_id == gpu_target.device_id:
                     dev = cand
                     break
-        if dev is None and gpu_target.backend == "cuda":
-            for cand in gpus:
-                if cand.backend == "cuda" and int(cand.index) == int(gpu_target.device_index):
+        else:
+            if gpu_target.backend == "cuda":
+                for cand in gpus:
+                    if cand.backend == "cuda" and int(cand.index) == int(gpu_target.device_index):
+                        dev = cand
+                        break
+            if dev is None and 0 <= gpu_target.probe_index < len(gpus):
+                cand = gpus[gpu_target.probe_index]
+                if cand.backend == gpu_target.backend:
                     dev = cand
-                    break
-        if dev is None and 0 <= gpu_target.probe_index < len(gpus):
-            cand = gpus[gpu_target.probe_index]
-            if cand.backend == gpu_target.backend:
-                dev = cand
         if dev is None:
             target_desc = gpu_target.runtime_name or f"{gpu_target.backend}#{gpu_target.device_index}"
             raise FatalCudaError(

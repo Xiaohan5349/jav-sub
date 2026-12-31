@@ -224,6 +224,7 @@ class WebRuntime:
             on_item_done=self._on_dispatched_job_done,
             on_claim_error=self._on_dispatch_claim_error,
             on_slot_isolated=self._on_slot_isolated,
+            on_all_slots_isolated=self._on_all_slots_isolated,
             has_peers=self._has_workspace_peers,
             stop_when_idle=False,
             idle_poll_s=1.0,
@@ -312,8 +313,6 @@ class WebRuntime:
                 saved = self.settings.save(updates)
                 with self._queue_cv:
                     self._queue_cv.notify_all()
-                if self._dispatcher is not None:
-                    self._dispatcher.reset_isolated_slots()
                 return saved
         except RuntimeError as exc:
             raise AppError("STORAGE_CLEANUP_IN_PROGRESS", str(exc)) from exc
@@ -386,33 +385,44 @@ class WebRuntime:
         )
 
     def _can_start_update(self) -> tuple[bool, str]:
-        if self._storage_cleaning:
-            return (False, "正在清理存储空间，请等待完成后再更新。")
-        if self.is_mux_running():
-            return (False, "正在封装 MKV 软字幕，请等待完成或取消后再更新。")
-        if self.store.has_active_jobs():
-            return (False, "队列中仍有未结束的任务，请完成或取消后再更新。")
-        if self.prefetch.has_active_workers():
-            return (False, "后台音频预提取正在进行，请稍候或暂停队列后再更新。")
-        if self.instance_lock is not None and self.instance_lock.active_peer_count() > 0:
-            return (False, "同目录下还有其他正在运行的 jav-sub 窗口，请先关闭后再升级。")
-        return (True, "")
+        with self._queue_cv:
+            if self._storage_cleaning:
+                return (False, "正在清理存储空间，请等待完成后再更新。")
+            if self.is_mux_running():
+                return (False, "正在封装 MKV 软字幕，请等待完成或取消后再更新。")
+            if self._active_job_ids or self._pausing_job_ids or self.store.has_inflight_jobs():
+                return (False, "队列中仍有运行中或排队中的任务，请等待完成或先点击「全部暂停」后再更新。")
+            if self.prefetch.has_active_workers():
+                return (False, "后台音频预提取正在退出，请稍候后再更新。")
+            if self.instance_lock is not None and self.instance_lock.active_peer_count() > 0:
+                return (False, "同目录下还有其他正在运行的 jav-sub 窗口，请先关闭后再升级。")
+            return (True, "")
 
     def start_software_update(self) -> dict[str, Any]:
         with self._queue_cv:
             if self._storage_cleaning:
                 raise AppError("STORAGE_CLEANUP_IN_PROGRESS", "正在清理存储空间，请等待完成后再更新。")
+            if self.model_updater.is_updating():
+                raise AppError("MODEL_UPDATE_IN_PROGRESS", "正在更新语音识别模型，请等待完成后再升级软件。")
             return self.updater.start_upgrade()
 
     def start_model_update(self) -> dict[str, Any]:
         with self._queue_cv:
             if self._storage_cleaning:
                 raise AppError("STORAGE_CLEANUP_IN_PROGRESS", "正在清理存储空间，请等待完成后再更新。")
+            if self.updater.is_updating():
+                raise AppError("UPDATE_IN_PROGRESS", "正在下载或准备软件升级，请等待完成后再更新模型。")
             return self.model_updater.start_update()
 
     def _can_dispatch_next(self) -> bool:
         with self._queue_cv:
-            return not self._closed and not self._pausing_job_ids and not self._storage_cleaning
+            return (
+                not self._closed
+                and not self._pausing_job_ids
+                and not self._storage_cleaning
+                and not self.updater.is_updating()
+                and not self.model_updater.is_updating()
+            )
 
     def _has_pending_queued_jobs(self) -> bool:
         try:
@@ -429,6 +439,22 @@ class WebRuntime:
                 kind="log",
                 message=f"[WARN] {slot.label} 初始化或运行发生硬件异常，已暂时隔离该显卡，队列将由其余健康显卡继续处理：{reason}",
                 level="warn",
+            )
+        )
+
+    def _on_all_slots_isolated(self, reason: str) -> None:
+        try:
+            self.pause_all_jobs()
+        except Exception:
+            logger.warning("Failed auto-pausing queue after all GPUs were isolated", exc_info=True)
+        self.event_bus.publish(
+            AppEvent(
+                kind="log",
+                message=(
+                    "[ERROR] 所有可用显卡均发生硬件或驱动异常，已自动暂停剩余队列（原顺序已保留），"
+                    f"请检查显卡连接与驱动后重启程序：{reason}"
+                ),
+                level="stage-error",
             )
         )
 
@@ -534,7 +560,14 @@ class WebRuntime:
                 raise AppError("UPDATE_IN_PROGRESS", "正在下载或准备版本升级，暂时无法提交新任务。")
             if self.model_updater.is_updating():
                 raise AppError("MODEL_UPDATE_IN_PROGRESS", "正在更新语音识别模型，请等待完成后再提交任务。")
-            force_paused: bool | None = True if (self._pausing_job_ids and not self._resume_after_pause) else None
+            force_paused: bool | None = (
+                True
+                if (
+                    self._dispatcher.all_slots_isolated
+                    or (self._pausing_job_ids and not self._resume_after_pause)
+                )
+                else None
+            )
             all_ids, new_ids, rev = self.store.submit_batch(requests, paused=force_paused)
             active_now = bool(self._active_job_ids)
             if new_ids:
@@ -1171,7 +1204,7 @@ class WebRuntime:
             "revision": rev,
         }
 
-    def retry_job(self, job_id: str) -> dict[str, Any]:
+    def retry_job(self, job_id: str, *, mode: str = "") -> dict[str, Any]:
         snap = self.settings.current()
         with self._queue_cv:
             if self._storage_cleaning:
@@ -1180,12 +1213,20 @@ class WebRuntime:
                 raise AppError("UPDATE_IN_PROGRESS", "正在下载或准备版本升级，暂时无法重试任务。")
             if self.model_updater.is_updating():
                 raise AppError("MODEL_UPDATE_IN_PROGRESS", "正在更新语音识别模型，请等待完成后再重试任务。")
-            force_paused: bool | None = True if (self._pausing_job_ids and not self._resume_after_pause) else None
+            force_paused: bool | None = (
+                True
+                if (
+                    self._dispatcher.all_slots_isolated
+                    or (self._pausing_job_ids and not self._resume_after_pause)
+                )
+                else None
+            )
             updated = self.store.prepare_retry(
                 job_id,
                 backend=snap.translation_backend,
                 target_lang=snap.target_lang,
                 max_workers=int(snap.get("TRANSLATION_MAX_WORKERS", 4)),
+                mode=mode,
                 paused=force_paused,
                 allow_done=False,
             )
@@ -1209,6 +1250,47 @@ class WebRuntime:
             )
         )
         return updated
+
+    def retry_failed_jobs(self, *, mode: str = "") -> dict[str, Any]:
+        snap = self.settings.current()
+        with self._queue_cv:
+            if self._storage_cleaning:
+                raise AppError("STORAGE_CLEANUP_IN_PROGRESS", "正在清理存储空间，请等待完成后再重试任务。")
+            if self.updater.is_updating():
+                raise AppError("UPDATE_IN_PROGRESS", "正在下载或准备版本升级，暂时无法重试任务。")
+            if self.model_updater.is_updating():
+                raise AppError("MODEL_UPDATE_IN_PROGRESS", "正在更新语音识别模型，请等待完成后再重试任务。")
+            force_paused: bool | None = (
+                True
+                if (
+                    self._dispatcher.all_slots_isolated
+                    or (self._pausing_job_ids and not self._resume_after_pause)
+                )
+                else None
+            )
+            retried, skipped, rev = self.store.prepare_retry_failed(
+                backend=snap.translation_backend,
+                target_lang=snap.target_lang,
+                max_workers=int(snap.get("TRANSLATION_MAX_WORKERS", 4)),
+                mode=mode,
+                paused=force_paused,
+            )
+            active_now = bool(self._active_job_ids)
+            if retried:
+                self._queue_cv.notify_all()
+        if retried:
+            self._notify_dispatcher()
+            if active_now and self._worker_thread is not None:
+                self.prefetch.update_queue()
+            self._publish_queue_resync(rev, stage="retried_failed")
+        return {
+            "retried": len(retried),
+            "ids": [str(j["id"]) for j in retried],
+            "skipped": skipped,
+            "skipped_count": len(skipped),
+            "epoch": self.store.epoch,
+            "revision": rev,
+        }
 
     def pause_all_jobs(self) -> dict[str, Any]:
         with self._queue_cv:
@@ -1246,6 +1328,11 @@ class WebRuntime:
                 raise AppError("UPDATE_IN_PROGRESS", "正在下载或准备版本升级，暂时无法恢复任务。")
             if self.model_updater.is_updating():
                 raise AppError("MODEL_UPDATE_IN_PROGRESS", "正在更新语音识别模型，请等待完成后再恢复任务。")
+            if self._dispatcher.all_slots_isolated:
+                raise AppError(
+                    "CUDA_FATAL",
+                    "所有可用显卡均因硬件或驱动异常已被隔离，无法恢复任务，请检查显卡连接与驱动后重启程序。",
+                )
             resumed, rev = self.store.resume_all()
             if self._pausing_job_ids:
                 self._resume_after_pause = True

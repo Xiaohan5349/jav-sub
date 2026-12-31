@@ -1447,7 +1447,10 @@ def test_cli_jobs_retry_delete_proxy_test_and_models_api_check_update(
     finally:
         st_pause.close()
 
-    # Dry-run on export_failed reports is_export_retry=True without mutating status.
+    # Dry-run on export_failed reports is_export_retry=True without mutating status;
+    # attempting to change mode on export_failed fails cleanly with INVALID_MODE.
+    assert run_cli(["jobs", "retry", jid_exp, "--mode", "zh", "--dry-run", "--json"], paths=ws) == 2
+    assert json.loads(capsys.readouterr().out)["code"] == "INVALID_MODE"
     assert run_cli(["jobs", "retry", jid_exp, "--dry-run", "--json"], paths=ws) == 0
     retry_dry = json.loads(capsys.readouterr().out)
     assert retry_dry["ok"] is True and retry_dry["is_export_retry"] is True and retry_dry["previous_status"] == "export_failed"
@@ -1462,10 +1465,17 @@ def test_cli_jobs_retry_delete_proxy_test_and_models_api_check_update(
     assert run_cli(["jobs", "retry", jid_exp, "--dry-run", "--json"], paths=ws) == 2
     assert json.loads(capsys.readouterr().out)["code"] == "JOB_ALREADY_DONE"
 
+    # Dry-run & real retry on failed job supports `--mode` override (e.g. zh -> ja_only with `.ja.srt` target).
+    assert run_cli(["jobs", "retry", jid_fail, "--mode", "ja_only", "--dry-run", "--json"], paths=ws) == 0
+    retry_mode_dry = json.loads(capsys.readouterr().out)
+    assert retry_mode_dry["ok"] is True and retry_mode_dry["mode"] == "ja_only"
+    assert str(retry_mode_dry["output_path"]).lower().endswith(".ja.srt")
+
     # Real retry on failed job runs cleanly via PipelineRunner and supports overrides.
     def _fake_retry_exec(self: Any, job_id: str, **kw: Any) -> runner_mod.JobRunResult:
         claimed = kw["claimed_job"]
         assert claimed["status"] == "running"
+        assert claimed["mode"] == "ja_only"
         self.store.finish_run(job_id, str(claimed["run_id"]), status="done", subtitle_cue_count=1, duration_s=0.2)
         return runner_mod.JobRunResult(
             job_id=job_id,
@@ -1477,7 +1487,10 @@ def test_cli_jobs_retry_delete_proxy_test_and_models_api_check_update(
         )
 
     monkeypatch.setattr(runner_mod.PipelineRunner, "execute_job", _fake_retry_exec)
-    assert run_cli(["jobs", "retry", jid_fail, "--set", "SUBTITLE_STRIP_PUNCTUATION=1", "--json"], paths=ws) == 0
+    assert run_cli(
+        ["jobs", "retry", jid_fail, "--mode", "ja_only", "--set", "SUBTITLE_STRIP_PUNCTUATION=1", "--json"],
+        paths=ws,
+    ) == 0
     retry_fail_lines = [json.loads(line) for line in capsys.readouterr().out.strip().splitlines()]
     assert retry_fail_lines[-1]["kind"] == "summary" and retry_fail_lines[-1]["ok"] is True
 
@@ -1502,6 +1515,124 @@ def test_cli_jobs_retry_delete_proxy_test_and_models_api_check_update(
     assert del_fin["ok"] is True and del_fin["removed"] == [jid_exp] and del_fin["count"] == 1
     assert run_cli(["jobs", "show", jid_active, "--json"], paths=ws) == 0
     assert json.loads(capsys.readouterr().out)["job"]["status"] == "paused"
+
+    # `jobs retry --failed`: mutual-exclusion arg validation, dry-run ordering, and batch execution.
+    assert run_cli(["jobs", "retry", "--json"], paths=ws) == 2
+    assert json.loads(capsys.readouterr().out)["code"] == "INVALID_ARGS"
+    assert run_cli(["jobs", "retry", jid_active, "--failed", "--json"], paths=ws) == 2
+    assert json.loads(capsys.readouterr().out)["code"] == "INVALID_ARGS"
+
+    v_f1 = tmp_path / "sample-failed-batch-1.mp4"
+    v_f2 = tmp_path / "sample-failed-batch-2.mp4"
+    v_can = tmp_path / "sample-cancelled-batch-3.mp4"
+    for p in (v_f1, v_f2, v_can):
+        p.write_bytes(b"v")
+    st_fb = JobStore(ws.web_db_path, recover_interrupted=False, advance_epoch=False)
+    try:
+        fb_ids, _, _ = st_fb.submit_batch(
+            [
+                NewJobRequest(video_path=v_f1, output_dir="", mode="zh", target_lang="简体中文", backend="llamacpp"),
+                NewJobRequest(video_path=v_f2, output_dir="", mode="zh", target_lang="简体中文", backend="llamacpp"),
+                NewJobRequest(video_path=v_can, output_dir="", mode="zh", target_lang="简体中文", backend="llamacpp"),
+            ]
+        )
+        for fid in fb_ids[:2]:
+            s = st_fb.start_run(fid)
+            assert s is not None
+            st_fb.finish_run(fid, str(s["run_id"]), status="failed", error_code="API_ERROR")
+        st_fb.request_cancel(fb_ids[2])
+    finally:
+        st_fb.close()
+
+    assert run_cli(["jobs", "retry", "--failed", "--dry-run", "--json"], paths=ws) == 0
+    fb_dry = json.loads(capsys.readouterr().out)
+    assert fb_dry["ok"] is True and fb_dry["failed_batch"] is True
+    assert [it["job_id"] for it in fb_dry["items"]] == fb_ids[:2]
+
+    ran_order: list[str] = []
+
+    def _fake_failed_batch_exec(self: Any, job_id: str, **kw: Any) -> runner_mod.JobRunResult:
+        claimed = kw["claimed_job"]
+        ran_order.append(job_id)
+        self.store.finish_run(job_id, str(claimed["run_id"]), status="done", subtitle_cue_count=1, duration_s=0.1)
+        return runner_mod.JobRunResult(
+            job_id=job_id,
+            run_id=str(claimed["run_id"]),
+            status="done",
+            srt_path=str(claimed["output_path"]),
+            cue_count=1,
+            duration_s=0.1,
+        )
+
+    monkeypatch.setattr(runner_mod.PipelineRunner, "execute_job", _fake_failed_batch_exec)
+    assert run_cli(["jobs", "retry", "--failed", "--json"], paths=ws) == 0
+    fb_lines = [json.loads(line) for line in capsys.readouterr().out.strip().splitlines()]
+    assert fb_lines[-1]["kind"] == "summary" and fb_lines[-1]["ok"] is True
+    assert ran_order == fb_ids[:2]
+    assert run_cli(["jobs", "show", fb_ids[2], "--json"], paths=ws) == 0
+    assert json.loads(capsys.readouterr().out)["job"]["status"] == "cancelled"
+
+    # P1/P2: CLI `jobs retry --failed` uses identical candidate selection for dry-run & real run
+    # (never silently sweeps a stale `running` row), and cancelling during job #1 preserves unstarted
+    # `export_failed` status + archive untouched!
+    v_stale = tmp_path / "sample-stale-running.mp4"
+    v_lazy1 = tmp_path / "sample-lazy-1.mp4"
+    v_lazy2 = tmp_path / "sample-lazy-2.mp4"
+    for p in (v_stale, v_lazy1, v_lazy2):
+        p.write_bytes(b"v")
+    gen_keep = ws.outputs_dir / "keep_export_gen"
+    gen_keep.mkdir(parents=True, exist_ok=True)
+    st_lz = JobStore(ws.web_db_path, recover_interrupted=False, advance_epoch=False)
+    try:
+        stale_rec = st_lz.submit_and_start(
+            NewJobRequest(video_path=v_stale, output_dir="", mode="zh", target_lang="简体中文", backend="llamacpp")
+        )
+        lz1_rec = st_lz.submit_and_start(
+            NewJobRequest(video_path=v_lazy1, output_dir="", mode="zh", target_lang="简体中文", backend="llamacpp")
+        )
+        st_lz.finish_run(str(lz1_rec["id"]), str(lz1_rec["run_id"]), status="failed", error_code="API_ERROR")
+        lz2_rec = st_lz.submit_and_start(
+            NewJobRequest(video_path=v_lazy2, output_dir="", mode="zh", target_lang="简体中文", backend="llamacpp")
+        )
+        st_lz.finish_run(
+            str(lz2_rec["id"]),
+            str(lz2_rec["run_id"]),
+            status="export_failed",
+            generation_dir=str(gen_keep),
+            error_code="TARGET_EXISTS",
+        )
+    finally:
+        st_lz.close()
+
+    assert run_cli(["jobs", "retry", "--failed", "--dry-run", "--json"], paths=ws) == 0
+    lz_dry = json.loads(capsys.readouterr().out)
+    assert [it["job_id"] for it in lz_dry["items"]] == [str(lz1_rec["id"]), str(lz2_rec["id"])]
+    assert str(stale_rec["id"]) not in [it["job_id"] for it in lz_dry["items"]]
+
+    lazy_executed: list[str] = []
+
+    def _cancel_first_exec(self: Any, job_id: str, **kw: Any) -> runner_mod.JobRunResult:
+        claimed = kw["claimed_job"]
+        lazy_executed.append(job_id)
+        self.store.finish_run(job_id, str(claimed["run_id"]), status="cancelled", error_code="CANCELLED")
+        return runner_mod.JobRunResult(
+            job_id=job_id,
+            run_id=str(claimed["run_id"]),
+            status="cancelled",
+            srt_path="",
+            cue_count=0,
+            duration_s=0.05,
+        )
+
+    monkeypatch.setattr(runner_mod.PipelineRunner, "execute_job", _cancel_first_exec)
+    assert run_cli(["jobs", "retry", "--failed", "--json"], paths=ws) == 130
+    capsys.readouterr()
+    assert lazy_executed == [str(lz1_rec["id"])]
+    # Unstarted job #2 MUST remain untouched as `export_failed` with its `generation_dir` preserved!
+    assert run_cli(["jobs", "show", str(lz2_rec["id"]), "--json"], paths=ws) == 0
+    lz2_after = json.loads(capsys.readouterr().out)["job"]
+    assert lz2_after["status"] == "export_failed"
+    assert lz2_after["generation_dir"] == str(gen_keep)
 
     # Silence unused import lint if AppError checked via monkeypatch error path.
     monkeypatch.setattr(

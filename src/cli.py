@@ -22,7 +22,7 @@ from core.errors import (
     redact_sensitive_text,
     redact_url_credentials,
 )
-from core.events import EventBus
+from core.events import AppEvent, EventBus
 from core.gpu import (
     DEFAULT_MIN_PHYSICAL_VRAM_MB,
     GpuPoolCoordinator,
@@ -624,8 +624,15 @@ def _build_parser() -> _JsonFriendlyArgumentParser:
     p_jrt.add_argument("--dry-run", action="store_true", help="仅预演重译目标路径与生效参数，不执行推理")
     p_jrt.add_argument("--json", action="store_true", dest="json_output", help="输出结构化 JSONL 事件")
 
-    p_jretry = jobs_sub.add_parser("retry", help="重试失败、导出失败或已取消的任务（导出失败直接复用已有归档）")
-    p_jretry.add_argument("job_id", help="要重试的任务 ID")
+    p_jretry = jobs_sub.add_parser("retry", help="重试失败、导出失败或已取消的任务（支持 --failed 按原顺序批量重试全部失败任务）")
+    p_jretry.add_argument("job_id", nargs="?", default="", help="要重试的单个任务 ID（与 --failed 二选一）")
+    p_jretry.add_argument("--failed", action="store_true", help="按原队列顺序批量重试全部失败与导出失败任务（与 job_id 二选一）")
+    p_jretry.add_argument(
+        "--mode",
+        choices=VALID_SUBTITLE_MODES,
+        default="",
+        help="重试时切换字幕输出模式（zh / bilingual / ja_only，默认沿用原任务模式）",
+    )
     _add_common_override_args(p_jretry, include_asr=True)
     p_jretry.add_argument("--dry-run", action="store_true", help="仅预演重试目标路径与生效参数，不执行任务")
     p_jretry.add_argument("--json", action="store_true", dest="json_output", help="输出结构化 JSONL 事件（--dry-run 输出单个 JSON）")
@@ -1854,10 +1861,100 @@ def _handle_jobs_retranslate(ws: WorkspacePaths, settings: SettingsManager, args
 
 def _handle_jobs_retry(ws: WorkspacePaths, settings: SettingsManager, args: argparse.Namespace) -> int:
     stream = not bool(args.dry_run)
+    jid_arg = str(getattr(args, "job_id", "") or "").strip()
+    retry_all_failed = bool(getattr(args, "failed", False))
+    if bool(jid_arg) == retry_all_failed:
+        return _emit_error(
+            "请指定单个 job_id 或 --failed（二选一）。",
+            code="INVALID_ARGS",
+            json_output=args.json_output,
+            stream=stream,
+        )
+
     snap = settings.current()
     backend, overrides, eff_snap = _resolve_effective_backend_and_overrides(args, ws, snap)
     target_lang = args.target_lang or eff_snap.target_lang
     workers = args.max_workers if args.max_workers > 0 else int(eff_snap.get("TRANSLATION_MAX_WORKERS", 4))
+    req_mode = str(getattr(args, "mode", "") or "").strip()
+
+    if retry_all_failed:
+        # Snapshot candidate failed/export_failed jobs BEFORE any interrupted-job recovery so
+        # `--dry-run` and real execution always select the exact same candidate set.
+        ro_store = JobStore(ws.web_db_path, recover_interrupted=False, advance_epoch=False)
+        try:
+            planned, skipped = ro_store.plan_retry_failed(
+                backend=backend,
+                target_lang=target_lang,
+                max_workers=workers,
+                mode=req_mode,
+            )
+        finally:
+            ro_store.close()
+
+        if args.dry_run:
+            payload = {
+                "ok": True,
+                "dry_run": True,
+                "failed_batch": True,
+                "count": len(planned),
+                "skipped_count": len(skipped),
+                "items": planned,
+                "skipped": skipped,
+                "overrides": _mask_overrides_for_output(overrides),
+            }
+            if args.json_output:
+                _emit_json(payload)
+            else:
+                print(
+                    f"[DRY-RUN] 将按原队列顺序重试 {len(planned)} 个失败任务"
+                    + (f"（跳过 {len(skipped)} 个冲突/不支持项）" if skipped else "")
+                )
+                for item in planned:
+                    print(f"  - {item['job_id']} (order={item['queue_order']}, {item['mode']}) -> {item['output_path']}")
+            return 0
+
+        skipped_results = [
+            {
+                "job_id": str(item["job_id"]),
+                "run_id": "",
+                "status": "skipped",
+                "srt_path": "",
+                "cue_count": 0,
+                "duration_s": 0.0,
+                "error_code": str(item.get("code") or ""),
+                "error_message": str(item.get("reason") or ""),
+            }
+            for item in skipped
+        ]
+        if not planned:
+            if args.json_output:
+                _emit_json({"kind": "summary", "ok": True, "results": skipped_results}, stream=True)
+            elif skipped:
+                print(f"未重试任何失败任务（跳过 {len(skipped)} 个冲突/不支持项）。", flush=True)
+            else:
+                print("当前没有可重试的失败任务。", flush=True)
+            return 0
+
+        lazy_specs = [
+            {
+                "job_id": str(item["job_id"]),
+                "expected_run_id": str(item["run_id"]),
+                "backend": backend,
+                "target_lang": target_lang,
+                "max_workers": workers,
+                "mode": req_mode,
+            }
+            for item in planned
+        ]
+        return _run_cli_session(
+            ws,
+            settings,
+            None,
+            lazy_retry_specs=lazy_specs,
+            pre_skipped_results=skipped_results,
+            snapshot_overrides=overrides,
+            json_output=args.json_output,
+        )
 
     def _validate_retryable(store: JobStore) -> tuple[dict[str, Any] | None, int]:
         src_job, err_rc = _load_job_or_error(
@@ -1893,12 +1990,21 @@ def _handle_jobs_retry(ws: WorkspacePaths, settings: SettingsManager, args: argp
             src_job, err_rc = _validate_retryable(ro_store)
             if err_rc != 0 or src_job is None:
                 return err_rc
-            _, plan = ro_store.plan_retry(
-                args.job_id,
-                backend=backend,
-                target_lang=target_lang,
-                max_workers=workers,
-            )
+            try:
+                _, plan = ro_store.plan_retry(
+                    args.job_id,
+                    backend=backend,
+                    target_lang=target_lang,
+                    max_workers=workers,
+                    mode=req_mode,
+                )
+            except AppError as exc:
+                return _emit_error(
+                    exc.user_message,
+                    code=exc.code,
+                    json_output=args.json_output,
+                    stream=False,
+                )
             if plan is None:
                 return _emit_error(
                     f"找不到任务 ID：{args.job_id}",
@@ -1907,10 +2013,10 @@ def _handle_jobs_retry(ws: WorkspacePaths, settings: SettingsManager, args: argp
                     stream=False,
                 )
             is_export_retry = bool(plan["is_export_retry"])
+            eff_mode = str(plan["mode"])
             eff_backend = str(plan["backend"])
             eff_lang = str(plan["target_lang"])
             eff_workers = int(plan["max_workers"])
-            orig_mode = str(src_job.get("mode") or "zh")
             expected_srt = str(plan["output_path"])
             has_conflict = bool(plan["conflict"])
         finally:
@@ -1922,7 +2028,7 @@ def _handle_jobs_retry(ws: WorkspacePaths, settings: SettingsManager, args: argp
             "job_id": str(src_job["job_id"]),
             "previous_status": str(src_job["status"]),
             "is_export_retry": is_export_retry,
-            "mode": orig_mode,
+            "mode": eff_mode,
             "backend": eff_backend,
             "target_lang": eff_lang,
             "max_workers": eff_workers,
@@ -1933,7 +2039,11 @@ def _handle_jobs_retry(ws: WorkspacePaths, settings: SettingsManager, args: argp
         if args.json_output:
             _emit_json(plan_payload)
         else:
-            kind_note = "复用已有归档重新导出" if is_export_retry else f"{eff_backend} / {eff_lang}"
+            kind_note = (
+                "复用已有归档重新导出"
+                if is_export_retry
+                else ("仅日文" if eff_mode == "ja_only" else f"{eff_mode} / {eff_backend} / {eff_lang}")
+            )
             conflict_note = " [CONFLICT]" if has_conflict else ""
             print(f"[DRY-RUN] 重试任务 {src_job['job_id']} ({kind_note}): -> {expected_srt}{conflict_note}")
         return 0 if not has_conflict else 2
@@ -1948,6 +2058,7 @@ def _handle_jobs_retry(ws: WorkspacePaths, settings: SettingsManager, args: argp
                 backend=backend,
                 target_lang=target_lang,
                 max_workers=workers,
+                mode=req_mode,
                 paused=False,
                 start_immediately=True,
                 expected_run_id=str(src_job["run_id"]),
@@ -1961,6 +2072,8 @@ def _handle_jobs_retry(ws: WorkspacePaths, settings: SettingsManager, args: argp
                 stream=True,
             )
             return ([], [], rc)
+        except AppError as exc:
+            return ([], [], _emit_error(exc.user_message, code=exc.code, json_output=args.json_output, stream=True))
         except ValueError as exc:
             msg = str(exc)
             code = (
@@ -2481,6 +2594,8 @@ def _run_cli_session(
     snapshot_overrides: dict[str, str],
     json_output: bool,
     direct_claimer: Any = None,
+    lazy_retry_specs: list[dict[str, Any]] | None = None,
+    pre_skipped_results: list[dict[str, Any]] | None = None,
 ) -> int:
     bus = EventBus()
     emit_lock = threading.Lock()
@@ -2514,9 +2629,14 @@ def _run_cli_session(
             ws.web_db_path,
             recover_interrupted=instance_lock.active_peer_count() == 0,
         )
-        if direct_claimer is not None:
-            claimed_jobs, pre_skipped, plan_rc = direct_claimer(store)
+        if lazy_retry_specs is not None:
+            claimed_jobs: list[dict[str, Any]] = []
+            pre_skipped = list(pre_skipped_results or [])
             reqs: list[NewJobRequest] = []
+            plan_rc = 0
+        elif direct_claimer is not None:
+            claimed_jobs, pre_skipped, plan_rc = direct_claimer(store)
+            reqs = []
         else:
             reqs, pre_skipped, plan_rc = planner(store)
             claimed_jobs = []
@@ -2524,13 +2644,14 @@ def _run_cli_session(
             return plan_rc
 
         indexed_reqs = [(f"cli-{idx}", req) for idx, req in enumerate(reqs)]
+        retry_specs_list = list(lazy_retry_specs or [])
         next_req_idx = [0]
         fifo_lock = threading.Lock()
         eff_session_snap = settings.current().with_overrides(**(snapshot_overrides or {}))
 
         gpu_inventory = build_gpu_inventory(eff_session_snap)
         eligible_targets = gpu_inventory.worker_targets(8)
-        total_work = len(claimed_jobs) + len(indexed_reqs)
+        total_work = len(claimed_jobs) + len(retry_specs_list) + len(indexed_reqs)
         max_allowed_workers = resolve_gpu_worker_limit(len(eligible_targets), eff_session_snap)
         worker_count = (
             min(total_work, max_allowed_workers)
@@ -2538,7 +2659,7 @@ def _run_cli_session(
             else 1
         )
         slot_targets: list[GpuTarget | None] = (
-            list(eligible_targets[:max_allowed_workers])
+            list(eligible_targets)
             if eligible_targets
             else [None]
         )
@@ -2635,11 +2756,11 @@ def _run_cli_session(
         conflict_err: list[str] = []
         unhandled_err: list[str] = []
 
-        work_items: list[tuple[str, Any, str | None, int]] = [
-            ("claimed", c, None, -1) for c in claimed_jobs
-        ] + [
-            ("req", req, pf_key, idx) for idx, (pf_key, req) in enumerate(indexed_reqs)
-        ]
+        work_items: list[tuple[str, Any, str | None, int]] = (
+            [("claimed", c, None, -1) for c in claimed_jobs]
+            + [("retry_spec", spec, None, -1) for spec in retry_specs_list]
+            + [("req", req, pf_key, idx) for idx, (pf_key, req) in enumerate(indexed_reqs)]
+        )
         cursor = [0]
 
         def _cli_has_pending() -> bool:
@@ -2647,39 +2768,75 @@ def _run_cli_session(
                 return cursor[0] < len(work_items)
 
         def _cli_claim_next(_slot: DispatchSlot) -> tuple[str, dict[str, Any], str | None] | None:
-            with fifo_lock:
-                if cancel_ev.is_set() or stop_dispatch_ev.is_set() or cursor[0] >= len(work_items):
-                    return None
-                kind, item_obj, pf_key, req_idx = work_items[cursor[0]]
-                cursor[0] += 1
-                if kind == "req":
-                    next_req_idx[0] = max(next_req_idx[0], req_idx + 1)
-            if kind == "claimed":
-                return ("claimed", item_obj, None)
-            req = item_obj
-            try:
-                claimed = store.submit_and_start(req)
-            except OutputConflictError as exc:
-                msg = (
-                    f"[{req.video_path.name}] 与队列中未结束任务输出路径冲突：{exc.output_path}。"
-                    "请先等待/取消对应任务，或改用 --on-exists rename / skip。"
-                )
+            while True:
                 with fifo_lock:
-                    conflict_err.append(msg)
-                cancel_ev.set()
-                stop_dispatch_ev.set()
-                raise
-            try:
-                if prefetch is not None and pf_key is not None:
-                    prefetch.claim_foreground(
-                        pf_key,
-                        needs_audio=(str(req.job_kind or "video") == "video"),
+                    if cancel_ev.is_set() or stop_dispatch_ev.is_set() or cursor[0] >= len(work_items):
+                        return None
+                    kind, item_obj, pf_key, req_idx = work_items[cursor[0]]
+                    cursor[0] += 1
+                    if kind == "req":
+                        next_req_idx[0] = max(next_req_idx[0], req_idx + 1)
+                if kind == "claimed":
+                    return ("claimed", item_obj, None)
+                if kind == "retry_spec":
+                    spec = item_obj
+                    jid = str(spec["job_id"])
+                    try:
+                        claimed_retry = store.prepare_retry(
+                            jid,
+                            backend=str(spec["backend"]),
+                            target_lang=str(spec["target_lang"]),
+                            max_workers=int(spec["max_workers"]),
+                            mode=str(spec["mode"]),
+                            paused=False,
+                            start_immediately=True,
+                            expected_run_id=str(spec.get("expected_run_id") or ""),
+                            allow_done=False,
+                        )
+                    except (OutputConflictError, AppError, ValueError) as exc:
+                        err_code = exc.code if isinstance(exc, AppError) else "SKIPPED"
+                        err_msg = exc.user_message if isinstance(exc, AppError) else str(exc)
+                        with results_lock:
+                            results.append(
+                                {
+                                    "job_id": jid,
+                                    "run_id": "",
+                                    "status": "skipped",
+                                    "srt_path": "",
+                                    "cue_count": 0,
+                                    "duration_s": 0.0,
+                                    "error_code": err_code,
+                                    "error_message": err_msg,
+                                }
+                            )
+                        continue
+                    if claimed_retry is None:
+                        continue
+                    return ("retry_spec", claimed_retry, None)
+                req = item_obj
+                try:
+                    claimed = store.submit_and_start(req)
+                except OutputConflictError as exc:
+                    msg = (
+                        f"[{req.video_path.name}] 与队列中未结束任务输出路径冲突：{exc.output_path}。"
+                        "请先等待/取消对应任务，或改用 --on-exists rename / skip。"
                     )
-            except BaseException as exc:
-                safe_release_foreground(prefetch, pf_key)
-                finalize_unhandled_claimed_job(store, bus, claimed, exc)
-                raise
-            return ("req", claimed, pf_key)
+                    with fifo_lock:
+                        conflict_err.append(msg)
+                    cancel_ev.set()
+                    stop_dispatch_ev.set()
+                    raise
+                try:
+                    if prefetch is not None and pf_key is not None:
+                        prefetch.claim_foreground(
+                            pf_key,
+                            needs_audio=(str(req.job_kind or "video") == "video"),
+                        )
+                except BaseException as exc:
+                    safe_release_foreground(prefetch, pf_key)
+                    finalize_unhandled_claimed_job(store, bus, claimed, exc)
+                    raise
+                return ("req", claimed, pf_key)
 
         def _cli_on_claim_error(_slot: DispatchSlot, exc: BaseException) -> None:
             nonlocal exit_code
@@ -2740,9 +2897,24 @@ def _run_cli_session(
 
         def _cli_on_slot_isolated(slot: DispatchSlot, reason: str) -> None:
             msg = f"[WARN] {slot.label} 发生硬件异常，已自动隔离该设备，其余显卡将继续处理：{reason}"
-            if not json_output:
+            if json_output:
+                bus.publish(AppEvent(kind="log", message=msg, level="warn"))
+            else:
                 with emit_lock:
                     print(msg, flush=True)
+
+        def _cli_on_all_slots_isolated(reason: str) -> None:
+            nonlocal exit_code
+            with results_lock:
+                if exit_code == 0:
+                    exit_code = 4
+            stop_dispatch_ev.set()
+            msg = f"[ERROR] 所有可用显卡均发生硬件或驱动异常，已停止继续领取剩余任务，请检查显卡连接与驱动：{reason}"
+            if json_output:
+                bus.publish(AppEvent(kind="log", message=msg, level="stage-error"))
+            else:
+                with emit_lock:
+                    print(msg, file=sys.stderr, flush=True)
 
         dispatcher = JobDispatcher(
             dispatch_slots,
@@ -2753,6 +2925,7 @@ def _run_cli_session(
             on_item_done=_cli_on_item_done,
             on_claim_error=_cli_on_claim_error,
             on_slot_isolated=_cli_on_slot_isolated,
+            on_all_slots_isolated=_cli_on_all_slots_isolated,
             has_peers=_has_peers,
             should_stop=lambda: cancel_ev.is_set() or stop_dispatch_ev.is_set(),
             stop_when_idle=True,

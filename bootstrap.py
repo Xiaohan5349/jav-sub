@@ -298,7 +298,7 @@ def read_local_version(base: Path = ROOT) -> str:
             return m.group(1).strip()
     except OSError:
         pass
-    return "1.1.22"
+    return "1.1.23"
 
 
 def _user_agent(base: Path = ROOT) -> str:
@@ -1292,7 +1292,7 @@ def _has_unfinished_jobs_in_db(base: Path) -> bool:
     try:
         conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
         row = conn.execute(
-            "SELECT 1 FROM jobs WHERE status IN ('queued', 'running', 'cancelling', 'paused') LIMIT 1"
+            "SELECT 1 FROM jobs WHERE status IN ('queued', 'running', 'cancelling') LIMIT 1"
         ).fetchone()
         return row is not None
     except sqlite3.OperationalError as exc:
@@ -1383,7 +1383,7 @@ def run_cli_online_update(
         print("请先关闭正在运行的 jav-sub 窗口后再执行 --update。", file=sys.stderr)
         return 1
     if _has_unfinished_jobs_in_db(base):
-        print("队列中仍有未结束的任务，请完成或取消后再更新。", file=sys.stderr)
+        print("队列中仍有运行中或排队中的任务，请等待完成或先在界面点击「全部暂停」后再更新。", file=sys.stderr)
         return 1
 
     cur_ver = read_local_version(base)

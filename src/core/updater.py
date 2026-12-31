@@ -435,6 +435,7 @@ class UpdateManager:
             gate_holder=gate_holder,
         )
         self._lock = threading.Lock()
+        self._check_seq = 0
         self._cancel_event: threading.Event | None = None
         self._whats_new_show = wn_show
         self._whats_new_prev_version = wn_prev
@@ -559,16 +560,30 @@ class UpdateManager:
     def check_for_updates(self) -> dict[str, Any]:
         with self._lock:
             if self._state["state"] in ("downloading", "ready"):
-                return dict(self._state)
-            self._state["state"] = "checking"
-            self._state["message"] = "正在检查新版本..."
-            self._state["error_detail"] = ""
+                in_progress = True
+                seq = self._check_seq
+            else:
+                in_progress = False
+                self._check_seq += 1
+                seq = self._check_seq
+                self._state["state"] = "checking"
+                self._state["message"] = "正在检查新版本..."
+                self._state["error_detail"] = ""
+        if in_progress:
+            return self.status()
         self._emit()
 
         snap = self.settings.current()
         current_ver = read_app_version(self.paths.root)
         current_tuple = parse_strict_semver(current_ver) or (0, 0, 0)
         fallback_note = ""
+
+        def _commit_if_current(updates: dict[str, Any]) -> bool:
+            with self._lock:
+                if self._check_seq != seq or self._state["state"] in ("downloading", "ready"):
+                    return False
+                self._state.update(updates)
+                return True
 
         try:
             if not is_allowed_release_url(self.release_api_url):
@@ -592,29 +607,31 @@ class UpdateManager:
                     data = resp.json()
 
             if not isinstance(data, dict) or data.get("draft") or data.get("prerelease"):
-                with self._lock:
-                    self._state.update(
-                        state="up_to_date",
-                        current_version=current_ver,
-                        update_available=False,
-                        error_detail="",
-                        message=f"当前已是最新版本 (v{current_ver})",
-                    )
-                self._emit()
+                if _commit_if_current(
+                    {
+                        "state": "up_to_date",
+                        "current_version": current_ver,
+                        "update_available": False,
+                        "error_detail": "",
+                        "message": f"当前已是最新版本 (v{current_ver})",
+                    }
+                ):
+                    self._emit()
                 return self.status()
 
             tag = str(data.get("tag_name") or "").strip()
             remote_tuple = parse_strict_semver(tag)
             if remote_tuple is None:
-                with self._lock:
-                    self._state.update(
-                        state="up_to_date",
-                        current_version=current_ver,
-                        update_available=False,
-                        error_detail="",
-                        message=f"当前已是最新稳定版 (v{current_ver})",
-                    )
-                self._emit()
+                if _commit_if_current(
+                    {
+                        "state": "up_to_date",
+                        "current_version": current_ver,
+                        "update_available": False,
+                        "error_detail": "",
+                        "message": f"当前已是最新稳定版 (v{current_ver})",
+                    }
+                ):
+                    self._emit()
                 return self.status()
 
             remote_ver = f"{remote_tuple[0]}.{remote_tuple[1]}.{remote_tuple[2]}"
@@ -639,36 +656,40 @@ class UpdateManager:
                 if via_redirect
                 else f"发现新版本 v{remote_ver}"
             )
-            with self._lock:
-                self._state.update(
-                    current_version=current_ver,
-                    latest_version=remote_ver,
-                    update_available=available,
-                    state="available" if available else "up_to_date",
-                    message=avail_msg if available else f"当前已是最新版本 (v{current_ver})",
-                    error_detail="",
-                    release_notes=str(data.get("body") or "").strip(),
-                    html_url=str(data.get("html_url") or ""),
-                    download_url=str(zip_asset.get("browser_download_url") or ""),
-                    sha256_url=str(sha_asset.get("browser_download_url") or ""),
-                    light_download_url=str(light_zip_asset.get("browser_download_url") or ""),
-                    light_sha256_url=str(light_sha_asset.get("browser_download_url") or ""),
-                    light_expected_sha256=light_digest_sha,
-                    manifest_url=str(man_asset.get("browser_download_url") or ""),
-                    expected_sha256=digest_sha,
-                )
-            self._emit()
+            if _commit_if_current(
+                {
+                    "current_version": current_ver,
+                    "latest_version": remote_ver,
+                    "update_available": available,
+                    "state": "available" if available else "up_to_date",
+                    "message": avail_msg if available else f"当前已是最新版本 (v{current_ver})",
+                    "error_detail": "",
+                    "release_notes": str(data.get("body") or "").strip(),
+                    "html_url": str(data.get("html_url") or ""),
+                    "download_url": str(zip_asset.get("browser_download_url") or ""),
+                    "sha256_url": str(sha_asset.get("browser_download_url") or ""),
+                    "light_download_url": str(light_zip_asset.get("browser_download_url") or ""),
+                    "light_sha256_url": str(light_sha_asset.get("browser_download_url") or ""),
+                    "light_expected_sha256": light_digest_sha,
+                    "manifest_url": str(man_asset.get("browser_download_url") or ""),
+                    "expected_sha256": digest_sha,
+                }
+            ):
+                self._emit()
             return self.status()
         except Exception as exc:
             msg, detail = format_network_error(exc, action="检查更新")
             with self._lock:
-                self._state.update(
-                    state="error",
-                    message=msg,
-                    error_detail=f"{detail}{fallback_note}",
-                    html_url=self._state.get("html_url") or GITHUB_RELEASES_PAGE_URL,
-                )
-            self._emit()
+                stale = self._check_seq != seq or self._state["state"] in ("downloading", "ready")
+                if not stale:
+                    self._state.update(
+                        state="error",
+                        message=msg,
+                        error_detail=f"{detail}{fallback_note}",
+                        html_url=self._state.get("html_url") or GITHUB_RELEASES_PAGE_URL,
+                    )
+            if not stale:
+                self._emit()
             return self.status()
 
     def cancel_download(self) -> dict[str, Any]:
@@ -698,6 +719,7 @@ class UpdateManager:
             if not dl_url or not man_url:
                 raise AppError("MISSING_RELEASE_ASSETS", "该发行版缺少完整的升级压缩包或校验清单。")
             cancel_ev = threading.Event()
+            self._check_seq += 1
             self._cancel_event = cancel_ev
             self._state["state"] = "downloading"
             self._state["progress"] = 1.0

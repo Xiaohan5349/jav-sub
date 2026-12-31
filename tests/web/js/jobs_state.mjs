@@ -13,6 +13,7 @@ const {
   sortJobsForDisplay,
   computeJobsSummary,
   hasUnfinishedJobs,
+  hasInflightJobs,
   computeDegradedBadge,
   formatRangeHms,
   formatDegradedRangeLine,
@@ -103,9 +104,13 @@ const sumPaused = computeJobsSummary([
   { id: 'd1', status: 'done' },
   { id: 'p1', status: 'paused' },
   { id: 'p2', status: 'paused' },
+  { id: 'f1', status: 'failed' },
+  { id: 'f2', status: 'export_failed' },
+  { id: 'c1', status: 'cancelled' },
 ]);
-assert.equal(sumPaused.text, '2 已暂停 · 共 3 项');
+assert.equal(sumPaused.text, '2 已暂停 · 共 6 项');
 assert.equal(sumPaused.windowTitle, '(2 已暂停) jav-sub');
+assert.equal(sumPaused.failed, 2);
 
 // Transient pausing flag stays true while a running job remains, clearing once it becomes paused.
 applyJobsSnapshot(
@@ -120,10 +125,15 @@ applyJobsSnapshot(
 );
 assert.equal(state.pausing, true);
 assert.equal(hasUnfinishedJobs(state), true);
+assert.equal(hasInflightJobs(state), true);
 applyJobEvent(state, { epoch: 200, revision: 11, job: { id: 'p2', status: 'paused', revision: 11 } });
 assert.equal(state.pausing, true);
+assert.equal(hasInflightJobs(state), true);
 applyJobEvent(state, { epoch: 200, revision: 12, job: { id: 'r1', status: 'paused', revision: 12 } });
 assert.equal(state.pausing, false);
+assert.equal(hasUnfinishedJobs(state), true);
+assert.equal(hasInflightJobs(state), false);
+
 // --- Degraded badge, range formatting, and report text ---
 assert.equal(
   computeDegradedBadge({ status: 'running', archive_available: false, asr_degraded_count: 2, asr_degraded_empty_count: 1 }),

@@ -214,7 +214,7 @@ uv sync
 uv run --no-sync python launcher.py
 ```
 
-无头命令行模式可直接运行 `uv run --no-sync python launcher.py doctor` 或 `uv run --no-sync python launcher.py run sample-a.mp4`。
+无头命令行模式可直接运行 `uv run --no-sync python launcher.py doctor` 或 `uv run --no-sync python launcher.py run sample-a.mp4`；完整任务管理（含 `jobs retry --mode`、`jobs retry --failed` 等参数）见 [API 文档](API.md#jobs查询任务读取结构化字幕重导出重试与删除)。
 
 ## 反馈问题
 

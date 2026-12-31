@@ -329,6 +329,7 @@
           <h1 class="workspace-title">任务列表</h1>
           <div class="toolbar-meta" id="job-area-header" hidden>
             <span class="summary-pill" id="jobs-summary-text"></span>
+            <button class="btn btn-secondary btn-sm" id="btn-retry-failed" type="button" hidden>重试失败</button>
             <button class="btn btn-secondary btn-sm" id="btn-toggle-pause-all" type="button" hidden>全部暂停</button>
             <button class="btn btn-ghost btn-sm" id="btn-clear-done" type="button">清理已结束</button>
           </div>
@@ -441,7 +442,7 @@
             <button class="btn btn-primary btn-sm" id="btn-model-start" type="button" hidden>更新模型</button>
           </div>
         </div>
-        <div class="update-blocked-hint" id="update-blocked-hint" hidden>队列中仍有未结束的任务，请完成或取消后再更新。</div>
+        <div class="update-blocked-hint" id="update-blocked-hint" hidden>队列中仍有运行中或排队中的任务，请等待完成或先点击「全部暂停」后再更新。</div>
       </div>
       <div class="modal-footer">
         <button class="btn btn-secondary btn-sm" id="btn-update-check" type="button">检查更新</button>

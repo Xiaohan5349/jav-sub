@@ -42,6 +42,7 @@ from core.errors import (
     format_exit_code,
     is_fatal_cuda_error,
     is_fatal_ntstatus_exit_code,
+    is_oom_error_text,
 )
 from core.gpu import (
     DEFAULT_MIN_PHYSICAL_VRAM_MB,
@@ -443,6 +444,8 @@ class AsrWorkerManager:
         if not resp.get("ok"):
             self.shutdown(force=True)
             err = str(resp.get("error") or "ASR worker 模型加载失败")
+            if is_oom_error_text(err):
+                raise AppError("OUT_OF_MEMORY", err)
             if resp.get("fatal_cuda") or is_fatal_cuda_error(RuntimeError(err)):
                 raise FatalCudaError(err)
             raise AppError("ASR_LOAD_FAILED", err)
@@ -869,6 +872,47 @@ class AsrWorkerManager:
                     on_stage("asr_transcribing", total, total)
                 return self._flatten_global_segments(chunks, global_map)
 
+        def _resolve_gpu_binding(dev: Any) -> tuple[str, int, str, str, int]:
+            b_name = str(getattr(dev, "backend", "") or "").strip().lower()
+            idx_val = (
+                int(dev.index)
+                if dev is not None
+                else (
+                    int(self.gpu_target.device_index)
+                    if self.gpu_target is not None
+                    else int(self.gpu_index)
+                )
+            )
+            shifted = (
+                dev is not None
+                and self.gpu_target is not None
+                and int(dev.index) != int(self.gpu_target.device_index)
+            )
+            if b_name == "cuda":
+                rt_name = (
+                    str(getattr(dev, "runtime_name", "") or "").strip()
+                    or f"CUDA{idx_val}"
+                )
+            else:
+                rt_name = str(getattr(dev, "runtime_name", "") or "").strip() or (
+                    ""
+                    if shifted
+                    else (str(self.gpu_target.runtime_name).strip() if self.gpu_target is not None else "")
+                )
+            vk_name = (
+                (str(self.gpu_target.name).strip() if self.gpu_target is not None else "")
+                or str(getattr(dev, "name", "") or "").strip()
+                if b_name == "vulkan"
+                else ""
+            )
+            vk_vram = (
+                (int(self.gpu_target.total_mb) if self.gpu_target is not None else 0)
+                or int(getattr(dev, "total_mb", 0) or 0)
+                if b_name == "vulkan"
+                else 0
+            )
+            return (b_name, idx_val, rt_name, vk_name, vk_vram)
+
         min_vram = int(snapshot.get("GPU_MIN_PHYSICAL_VRAM_MB", DEFAULT_MIN_PHYSICAL_VRAM_MB))
         selected_gpu = require_cuda_gpu(
             gpu_index=self.gpu_index,
@@ -876,36 +920,13 @@ class AsrWorkerManager:
             min_physical_vram_mb=min_vram,
             snapshot=snapshot,
         )
-        worker_backend = str(getattr(selected_gpu, "backend", "") or "").strip().lower()
-        worker_gpu_index = (
-            int(selected_gpu.index)
-            if selected_gpu is not None
-            else (
-                int(self.gpu_target.device_index)
-                if self.gpu_target is not None
-                else int(self.gpu_index)
-            )
-        )
-        worker_gpu_name = (
-            str(self.gpu_target.runtime_name).strip()
-            if (self.gpu_target is not None and str(self.gpu_target.runtime_name).strip())
-            else (
-                str(getattr(selected_gpu, "runtime_name", "") or "").strip()
-                or (f"CUDA{worker_gpu_index}" if worker_backend == "cuda" else "")
-            )
-        )
-        expected_vk_name = (
-            (str(self.gpu_target.name).strip() if self.gpu_target is not None else "")
-            or str(getattr(selected_gpu, "name", "") or "").strip()
-            if worker_backend == "vulkan"
-            else ""
-        )
-        expected_vk_vram = (
-            (int(self.gpu_target.total_mb) if self.gpu_target is not None else 0)
-            or int(getattr(selected_gpu, "total_mb", 0) or 0)
-            if worker_backend == "vulkan"
-            else 0
-        )
+        (
+            worker_backend,
+            worker_gpu_index,
+            worker_gpu_name,
+            expected_vk_name,
+            expected_vk_vram,
+        ) = _resolve_gpu_binding(selected_gpu)
 
         if on_stage is not None:
             on_stage("asr_loading", 0, 1)
@@ -999,6 +1020,13 @@ class AsrWorkerManager:
                     )
                     if refreshed is not None:
                         plan_gpu = refreshed
+                        (
+                            worker_backend,
+                            worker_gpu_index,
+                            worker_gpu_name,
+                            expected_vk_name,
+                            expected_vk_vram,
+                        ) = _resolve_gpu_binding(refreshed)
                 asr_plan = plan_asr_concurrency(
                     plan_gpu,
                     raw_asr_parallel,
@@ -1103,6 +1131,9 @@ class AsrWorkerManager:
                     if resp.get("ok"):
                         return (resp, "")
                     err_msg = str(resp.get("error") or "未知转写异常")
+                    if is_oom_error_text(err_msg):
+                        self.shutdown(force=True)
+                        raise AppError("OUT_OF_MEMORY", err_msg)
                     if resp.get("fatal_cuda") or is_fatal_cuda_error(RuntimeError(err_msg)):
                         self.shutdown(force=True)
                         raise FatalCudaError(err_msg)
@@ -1337,6 +1368,9 @@ class AsrWorkerManager:
                     )
                     if not batch_resp.get("ok"):
                         err_msg = str(batch_resp.get("error") or "批量转写异常")
+                        if is_oom_error_text(err_msg):
+                            self.shutdown(force=True)
+                            raise AppError("OUT_OF_MEMORY", err_msg)
                         if batch_resp.get("fatal_cuda") or is_fatal_cuda_error(RuntimeError(err_msg)):
                             self.shutdown(force=True)
                             raise FatalCudaError(err_msg)
