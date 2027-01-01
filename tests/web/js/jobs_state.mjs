@@ -14,10 +14,15 @@ const {
   computeJobsSummary,
   stageGroups,
   hasUnfinishedJobs,
+  hasInflightJobs,
   exportFormat,
   fileExt,
   isTextSource,
   jobMetaParts,
+  computeDegradedBadge,
+  formatRangeHms,
+  formatDegradedRangeLine,
+  buildDegradedReportText,
 } = await import('../../../src/web/static/js/jobs.js');
 
 const state = createJobsState();
@@ -91,13 +96,27 @@ const sumRun = computeJobsSummary(batch);
 assert.deepEqual(sumRun.parts, ['1 运行中', '117 排队', '共 119 项']);
 assert.equal(sumRun.windowTitle, '(75% · 2/119) SubSakura');
 
+const sumMultiGpu = computeJobsSummary([
+  { id: 'd1', status: 'done' },
+  { id: 'r1', status: 'running', progress: 40 },
+  { id: 'r2', status: 'running', progress: 80 },
+  { id: 'q1', status: 'queued' },
+]);
+assert.equal(sumMultiGpu.text, '2 运行中 · 1 排队 · 共 4 项');
+assert.equal(sumMultiGpu.windowTitle, '(2 运行中 · 1/4) SubSakura');
+
 const sumPaused = computeJobsSummary([
   { id: 'd1', status: 'done' },
   { id: 'p1', status: 'paused' },
   { id: 'p2', status: 'paused' },
+  { id: 'f1', status: 'failed' },
+  { id: 'f2', status: 'export_failed' },
+  { id: 'c1', status: 'cancelled' },
 ]);
-assert.deepEqual(sumPaused.parts, ['2 已暂停', '共 3 项']);
+assert.deepEqual(sumPaused.parts, ['2 已暂停', '共 6 项']);
+assert.equal(sumPaused.text, '2 已暂停 · 共 6 项');
 assert.equal(sumPaused.windowTitle, '(2 已暂停) SubSakura');
+assert.equal(sumPaused.failed, 2);
 
 // Transient pausing flag stays true while a running job remains, clearing once it becomes paused.
 applyJobsSnapshot(
@@ -112,10 +131,14 @@ applyJobsSnapshot(
 );
 assert.equal(state.pausing, true);
 assert.equal(hasUnfinishedJobs(state), true);
+assert.equal(hasInflightJobs(state), true);
 applyJobEvent(state, { epoch: 200, revision: 11, job: { id: 'p2', status: 'paused', revision: 11 } });
 assert.equal(state.pausing, true);
+assert.equal(hasInflightJobs(state), true);
 applyJobEvent(state, { epoch: 200, revision: 12, job: { id: 'r1', status: 'paused', revision: 12 } });
 assert.equal(state.pausing, false);
+assert.equal(hasUnfinishedJobs(state), true);
+assert.equal(hasInflightJobs(state), false);
 
 // Progress events carry the units shown next to the stage bar; the next stage starts without the old ones.
 applyJobEvent(state, { epoch: 200, revision: 13, job: { id: 'r2', status: 'running', job_kind: 'full', mode: 'zh', revision: 13 } });
@@ -153,6 +176,74 @@ assert.deepEqual(exportFormat(text('a.vtt', 'a.zh.vtt')), { ext: 'vtt', noun: '�
 assert.deepEqual(exportFormat(text('a.txt', 'a.zh.txt')), { ext: 'txt', noun: '文本' });
 assert.deepEqual(exportFormat(text('a.pdf', 'a.zh.pdf')), { ext: 'pdf', noun: '文本' });
 assert.deepEqual(exportFormat({ video_path: 'a.mkv', output_path: 'a.srt' }), { ext: 'srt', noun: '字幕' });
+
+// --- Degraded & unified review badge, range formatting, and report text ---
+assert.equal(
+  computeDegradedBadge({ status: 'running', archive_available: false, asr_degraded_count: 2, asr_degraded_empty_count: 1 }),
+  null
+);
+assert.equal(
+  computeDegradedBadge({ status: 'done', archive_available: false, asr_degraded_count: 2, asr_degraded_empty_count: 1 }),
+  null
+);
+assert.equal(
+  computeDegradedBadge({ status: 'failed', archive_available: true, asr_degraded_count: 2, asr_degraded_empty_count: 1 }),
+  null
+);
+assert.equal(computeDegradedBadge({ status: 'done', archive_available: true, asr_degraded_count: 0, asr_degraded_empty_count: 0 }), null);
+assert.equal(computeDegradedBadge({ status: 'done', archive_available: true }), null);
+assert.deepEqual(
+  computeDegradedBadge({ status: 'done', archive_available: true, asr_degraded_count: 2, asr_degraded_empty_count: 1 }),
+  { tone: 'warn', text: '1 段可能缺字幕' }
+);
+assert.deepEqual(
+  computeDegradedBadge({ status: 'done', archive_available: true, asr_degraded_count: 2, asr_degraded_empty_count: 1, review_count: 4 }),
+  { tone: 'warn', text: '1 段可能缺字幕' }
+);
+assert.deepEqual(
+  computeDegradedBadge({ status: 'done', archive_available: true, asr_degraded_count: 2, asr_degraded_empty_count: 0 }),
+  { tone: 'info', text: '2 段结果可能不完整' }
+);
+assert.deepEqual(
+  computeDegradedBadge({ status: 'done', archive_available: true, asr_degraded_count: 2, asr_degraded_empty_count: 0, review_count: 2 }),
+  { tone: 'info', text: '2 段结果可能不完整' }
+);
+assert.deepEqual(
+  computeDegradedBadge({ status: 'done', archive_available: true, asr_degraded_count: 0, asr_degraded_empty_count: 0, review_count: 3 }),
+  { tone: 'info', text: '3 处建议复核' }
+);
+assert.deepEqual(
+  computeDegradedBadge({ status: 'done', archive_available: true, asr_degraded_count: 1, asr_degraded_empty_count: 0, review_count: 4 }),
+  { tone: 'info', text: '4 处建议复核' }
+);
+
+assert.equal(formatRangeHms(0), '00:00:00');
+assert.equal(formatRangeHms(65.4), '00:01:05');
+assert.equal(formatRangeHms(3661), '01:01:01');
+assert.equal(formatRangeHms(null), '--:--:--');
+assert.equal(
+  formatDegradedRangeLine({ start: 10, end: 40, reason: 'loop_detected', empty: true }),
+  '00:00:10–00:00:40 · 重复循环 · 未产出字幕'
+);
+assert.equal(
+  formatDegradedRangeLine({ start: 60, end: 70, reason: 'truncated_at_cap', empty: false }),
+  '00:01:00–00:01:10 · 触顶 · 保留部分结果'
+);
+assert.equal(
+  formatDegradedRangeLine({ start: 12, end: 45, reason: '长空档检测到疑似人声' }),
+  '00:00:12–00:00:45 · 长空档检测到疑似人声'
+);
+assert.equal(
+  buildDegradedReportText(
+    { id: 'j1', video_name: 'sample.mp4' },
+    [
+      { start: 10, end: 40, reason: 'loop_detected', empty: true },
+      { start: 60, end: 70, reason: 'truncated_at_cap', empty: false },
+    ]
+  ),
+  '《sample.mp4》复核区间清单（2 段）：\n00:00:10–00:00:40 · 重复循环 · 未产出字幕\n00:01:00–00:01:10 · 触顶 · 保留部分结果'
+);
+
 console.log('ok - jobs_state.mjs reducer verified');
 
 // A late deletion of an earlier run does not remove the task that was started again.

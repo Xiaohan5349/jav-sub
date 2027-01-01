@@ -289,6 +289,12 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                 cues=[{"start": 0.5, "end": 2.5, "speaker": "S01", "text": "おはよう。"}],
                 translations=None if rec["mode"] == "ja_only" else ["早安。"],
                 run_log_path=None,
+                metadata={
+                    "asr_degraded_ranges": [
+                        {"start": 10.0, "end": 40.0, "reason": "loop_detected", "empty": True},
+                        {"start": 60.0, "end": 70.0, "reason": "truncated_at_cap", "empty": False},
+                    ]
+                },
             )
             done_rec = app.state.runtime.store.finish_run(
                 job_id,
@@ -581,7 +587,7 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                         "(() => {"
                         "  const el = document.getElementById('api-glossary');"
                         "  el.dispatchEvent(new MouseEvent('contextmenu', {bubbles:true, cancelable:true, clientX:20, clientY:20}));"
-                        "  const btns = Array.from(document.querySelectorAll('.ctx-paste-menu button')).map(b => b.textContent);"
+                        "  const btns = Array.from(document.querySelectorAll('.ctx-paste-menu button')).map(b => b.getAttribute('aria-label') || b.textContent);"
                         "  document.body.click();"
                         "  return btns;"
                         "})()"
@@ -615,6 +621,35 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                     assert "不弱化拒绝" in await _eval("(async () => (await (await fetch('/api/settings')).json()).translation_style)()")
                     assert "本地" in str(await _eval("document.querySelector('.job-meta-tag').textContent"))
                     assert "耗时 --" in str(await _eval("document.querySelector('.job-detail').textContent"))
+
+                    # Degraded badge: complete task with degraded ranges shows badge -> modal lists ranges -> copy.
+                    await _eval(
+                        "Object.defineProperty(navigator, 'clipboard', "
+                        "{value: {writeText: async (t) => { window.__copiedText = t; }}, configurable: true})"
+                    )
+                    assert await _wait_until("Boolean(document.querySelector('.job-degraded-badge'))") is True
+                    assert "1 段可能缺字幕" in str(await _eval("document.querySelector('.job-degraded-badge').textContent"))
+                    await _eval("document.querySelector('.job-degraded-badge').focus(); document.querySelector('.job-degraded-badge').click()")
+                    assert await _wait_until("!document.getElementById('degraded-modal').hidden") is True
+                    assert await _eval("document.activeElement && document.activeElement.id") == "btn-degraded-close"
+                    # Tab cycling stays trapped inside the open modal (never leaks to background job cards).
+                    await _eval("document.getElementById('btn-degraded-copy').focus(); document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Tab', bubbles: true, cancelable: true}))")
+                    assert await _eval("document.activeElement && document.activeElement.id") == "btn-degraded-close"
+                    assert await _eval("document.querySelectorAll('#degraded-range-list li').length") == 2
+                    first_line = str(await _eval("document.querySelector('#degraded-range-list li').textContent"))
+                    assert "00:00:10–00:00:40" in first_line and "重复循环" in first_line and "未识别出字幕" in first_line
+                    second_line = str(await _eval("document.querySelectorAll('#degraded-range-list li')[1].textContent"))
+                    assert "00:01:00–00:01:10" in second_line and "识别截断" in second_line and "识别不完整" in second_line
+                    await _eval("document.getElementById('btn-degraded-copy').click()")
+                    for _ in range(20):
+                        if await _eval("Boolean(window.__copiedText)"):
+                            break
+                        await asyncio.sleep(0.05)
+                    copied = str(await _eval("window.__copiedText || ''"))
+                    assert "复核区间清单" in copied and "00:00:10–00:00:40" in copied and "识别截断" in copied
+                    await _eval("document.getElementById('btn-degraded-close').click()")
+                    assert await _wait_until("document.getElementById('degraded-modal').hidden") is True
+                    assert await _eval("document.activeElement && document.activeElement.classList.contains('job-degraded-badge')") is True
 
                     # Verify completed card `···` archive menu: quick re-export bilingual, save-as modal, and retranslate.
                     await _eval("document.querySelector('.job-more-btn').click()")
@@ -881,6 +916,271 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                     assert await _eval("document.querySelectorAll('.toast-item.error').length") == 0
                     assert (rescue_dir / "sample-export-fail.srt").is_file()
 
+                    # Issue #41 E2E: 0-cue done card explains no empty SRT was written and hides `···` menu button.
+                    silent_vid = tmp_path / "sample-zero-cues.mp4"
+                    silent_vid.write_bytes(b"fake-silent-video")
+                    z_ids, _, _ = rt_e2e.store.submit_batch(
+                        [
+                            NewJobRequest(
+                                video_path=silent_vid,
+                                output_dir="",
+                                mode="zh",
+                                target_lang="简体中文",
+                                backend="llamacpp",
+                            )
+                        ]
+                    )
+                    z_jid = z_ids[0]
+                    z_started = rt_e2e.store.start_run(z_jid)
+                    assert z_started is not None
+                    z_pub = pub_mod.publish_job_outputs(
+                        ws,
+                        job_id=z_jid,
+                        run_id=str(z_started["run_id"]),
+                        video_path=silent_vid,
+                        target_srt_path=tmp_path / "sample-zero-cues.srt",
+                        mode="zh",
+                        target_lang="简体中文",
+                        cues=[],
+                        translations=None,
+                        run_log_path=None,
+                    )
+                    assert z_pub.skipped_empty_export is True
+                    assert not (tmp_path / "sample-zero-cues.srt").exists()
+                    z_job = rt_e2e.store.finish_run(
+                        z_jid,
+                        str(z_started["run_id"]),
+                        status="done",
+                        subtitle_cue_count=0,
+                        duration_s=12.3,
+                        generation_dir=str(z_pub.generation_dir),
+                    )
+                    assert z_job is not None
+                    rt_e2e.event_bus.publish(
+                        AppEvent(
+                            kind="job",
+                            job_id=z_jid,
+                            run_id=str(z_job["run_id"]),
+                            stage="done",
+                            label="已完成",
+                            percent=100.0,
+                            revision=int(z_job["revision"]),
+                            epoch=rt_e2e.store.epoch,
+                            extra={"job": z_job},
+                        )
+                    )
+                    for _ in range(40):
+                        z_detail = await _eval(
+                            f"document.querySelector('.job-card[data-job-id=\"{z_jid}\"] .job-detail')?.title || ''"
+                        )
+                        if "未检测到有效对白，未生成字幕文件" in str(z_detail):
+                            break
+                        await asyncio.sleep(0.05)
+                    assert "未检测到有效对白，未生成字幕文件" in str(z_detail)
+                    assert await _eval(
+                        f"document.querySelector('.job-card[data-job-id=\"{z_jid}\"] .job-more-btn') === null"
+                    ) is True
+                    assert await _eval(
+                        f"Array.from(document.querySelectorAll('.job-card[data-job-id=\"{z_jid}\"] .job-actions button'))"
+                        ".map(b => b.getAttribute('aria-label') || b.textContent)"
+                    ) == ["播放", "打开文件夹", "删除"]
+
+                    # Has-source but 0-exported card MUST retain `···` menu for original export / retranslate.
+                    stripped_vid = tmp_path / "sample-zero-export-with-source.mp4"
+                    stripped_vid.write_bytes(b"fake-stripped-video")
+                    zs_ids, _, _ = rt_e2e.store.submit_batch(
+                        [
+                            NewJobRequest(
+                                video_path=stripped_vid,
+                                output_dir="",
+                                mode="zh",
+                                target_lang="简体中文",
+                                backend="llamacpp",
+                            )
+                        ]
+                    )
+                    zs_jid = zs_ids[0]
+                    zs_started = rt_e2e.store.start_run(zs_jid)
+                    assert zs_started is not None
+                    zs_pub = pub_mod.publish_job_outputs(
+                        ws,
+                        job_id=zs_jid,
+                        run_id=str(zs_started["run_id"]),
+                        video_path=stripped_vid,
+                        target_srt_path=tmp_path / "sample-zero-export-with-source.srt",
+                        mode="zh",
+                        target_lang="简体中文",
+                        cues=[{"start": 0.5, "end": 1.5, "speaker": "S01", "text": "おはよう"}],
+                        translations=["……"],
+                        run_log_path=None,
+                        strip_punctuation=True,
+                    )
+                    assert zs_pub.skipped_empty_export is True and zs_pub.source_cue_count == 1
+                    zs_job = rt_e2e.store.finish_run(
+                        zs_jid,
+                        str(zs_started["run_id"]),
+                        status="done",
+                        subtitle_cue_count=0,
+                        duration_s=8.4,
+                        generation_dir=str(zs_pub.generation_dir),
+                    )
+                    assert zs_job is not None and zs_job["archive_has_source"] is True
+                    rt_e2e.event_bus.publish(
+                        AppEvent(
+                            kind="job",
+                            job_id=zs_jid,
+                            run_id=str(zs_job["run_id"]),
+                            stage="done",
+                            label="已完成",
+                            percent=100.0,
+                            revision=int(zs_job["revision"]),
+                            epoch=rt_e2e.store.epoch,
+                            extra={"job": zs_job},
+                        )
+                    )
+                    for _ in range(40):
+                        zs_detail = await _eval(
+                            f"document.querySelector('.job-card[data-job-id=\"{zs_jid}\"] .job-detail')?.title || ''"
+                        )
+                        if "当前模式无可导出字幕，未生成字幕文件" in str(zs_detail):
+                            break
+                        await asyncio.sleep(0.05)
+                    assert "当前模式无可导出字幕，未生成字幕文件" in str(zs_detail)
+                    assert await _eval(
+                        f"Array.from(document.querySelectorAll('.job-card[data-job-id=\"{zs_jid}\"] .job-actions button'))"
+                        ".map(b => b.getAttribute('aria-label') || b.textContent)"
+                    ) == ["播放", "打开文件夹", "更多操作", "删除"]
+
+                    # Issue #44: failed non-ja_only video job shows the `仅日文重试` menu item,
+                    # whereas failed SRT job does NOT; clicking `仅日文重试` switches tag to `仅原文` and exports `.ja.srt`.
+                    # Also verifies toolbar `重试全部失败 (N)` bulk button appears for failed jobs and clears after retry.
+                    fail_vid = tmp_path / "sample-api-refused.mp4"
+                    fail_vid.write_bytes(b"fake-api-refused-video")
+                    fail_srt = tmp_path / "sample-api-refused-src.srt"
+                    fail_srt.write_text("1\n00:00:00,000 --> 00:00:01,000\nおはよう\n", encoding="utf-8")
+                    f_started_vid = rt_e2e.store.submit_and_start(
+                        NewJobRequest(
+                            video_path=fail_vid,
+                            output_dir="",
+                            mode="zh",
+                            target_lang="简体中文",
+                            backend="api",
+                        )
+                    )
+                    f_started_srt = rt_e2e.store.submit_and_start(
+                        NewJobRequest(
+                            video_path=fail_srt,
+                            output_dir="",
+                            mode="zh",
+                            target_lang="简体中文",
+                            backend="api",
+                            job_kind="srt",
+                        )
+                    )
+                    f_vid_id = str(f_started_vid["id"])
+                    f_srt_id = str(f_started_srt["id"])
+                    for f_started in (f_started_vid, f_started_srt):
+                        fjid = str(f_started["id"])
+                        f_done = rt_e2e.store.finish_run(
+                            fjid,
+                            str(f_started["run_id"]),
+                            status="failed",
+                            error_code="API_ERROR",
+                            error_message="API refused content",
+                        )
+                        assert f_done is not None
+                        rt_e2e.event_bus.publish(
+                            AppEvent(
+                                kind="job",
+                                job_id=fjid,
+                                run_id=str(f_done["run_id"]),
+                                stage="failed",
+                                label="失败",
+                                percent=50.0,
+                                revision=int(f_done["revision"]),
+                                epoch=rt_e2e.store.epoch,
+                                extra={"job": f_done},
+                            )
+                        )
+                    vid_card = f'.job-card[data-job-id="{f_vid_id}"]'
+                    srt_card = f'.job-card[data-job-id="{f_srt_id}"]'
+                    assert await _wait_until(f"Boolean(document.querySelector('{vid_card} .job-retry-more.is-always'))")
+                    assert await _eval(f"document.querySelector('{srt_card} .job-retry-more.is-always') === null")
+                    for card in (vid_card, srt_card):
+                        actions = await _eval(
+                            f"Array.from(document.querySelectorAll('{card} .job-actions button')).map(b => b.getAttribute('aria-label') || b.textContent)"
+                        )
+                        assert "重试" in actions and "删除" in actions
+                    assert await _eval("!document.getElementById('btn-retry-failed').hidden") is True
+                    assert await _eval("document.getElementById('btn-retry-failed').textContent") == "重试全部失败 (2)"
+                    await _eval(f"document.querySelector('{vid_card} .job-retry-more').click()")
+                    ja_action = '[data-menu-action="retry-ja-only"]'
+                    assert await _eval(f"document.querySelector('{ja_action}').textContent") == "仅日文重试"
+                    await _eval(f"document.querySelector('{ja_action}').click()")
+                    for _ in range(60):
+                        retried_info = await _eval(
+                            f"(() => {{ const c = document.querySelector('.job-card[data-job-id=\"{f_vid_id}\"]'); "
+                            "return c ? { pill: c.querySelector('.status-pill')?.textContent, tag: c.querySelector('.job-meta-tag')?.textContent } : null; })()"
+                        )
+                        if retried_info and retried_info.get("pill") == "已完成":
+                            break
+                        await asyncio.sleep(0.05)
+                    assert retried_info == {"pill": "已完成", "tag": "仅原文"}
+                    assert (tmp_path / "sample-api-refused.ja.srt").is_file()
+                    assert await _eval("document.getElementById('btn-retry-failed').textContent") == "重试全部失败 (1)"
+
+                    # Click toolbar `重试全部失败 (1)` to retry remaining failed SRT job -> completes and hides toolbar button.
+                    await _eval("document.getElementById('btn-retry-failed').click()")
+                    for _ in range(60):
+                        srt_pill = await _eval(
+                            f"document.querySelector('.job-card[data-job-id=\"{f_srt_id}\"] .status-pill')?.textContent || ''"
+                        )
+                        if srt_pill == "已完成":
+                            break
+                        await asyncio.sleep(0.05)
+                    assert srt_pill == "已完成"
+                    assert await _eval("document.getElementById('btn-retry-failed').hidden") is True
+
+                    # Even when paused, this fork must not offer a program upgrade.
+                    paused_vid = tmp_path / "sample-paused-for-update.mp4"
+                    paused_vid.write_bytes(b"fake-paused-video")
+                    p_ids, _, p_rev = rt_e2e.store.submit_batch(
+                        [
+                            NewJobRequest(
+                                video_path=paused_vid,
+                                output_dir="",
+                                mode="ja_only",
+                                target_lang="简体中文",
+                                backend="llamacpp",
+                            )
+                        ],
+                        paused=True,
+                    )
+                    p_jid = p_ids[0]
+                    p_job, _, _, _ = rt_e2e.store.get_job(p_jid)
+                    assert p_job is not None and p_job["status"] == "paused"
+                    rt_e2e.event_bus.publish(
+                        AppEvent(
+                            kind="job",
+                            job_id=p_jid,
+                            run_id=str(p_job["run_id"]),
+                            stage="paused",
+                            label="已暂停",
+                            percent=0.0,
+                            revision=p_rev,
+                            epoch=rt_e2e.store.epoch,
+                            extra={"job": p_job},
+                        )
+                    )
+                    for _ in range(40):
+                        has_paused_card = await _eval(
+                            f"Boolean(document.querySelector('.job-card[data-job-id=\"{p_jid}\"]'))"
+                        )
+                        if has_paused_card:
+                            break
+                        await asyncio.sleep(0.05)
+                    assert has_paused_card is True
+
                     await _eval("document.getElementById('btn-update-trigger').click()")
                     await asyncio.sleep(0.2)
                     # The mock release server offers a newer version, but this fork never offers or installs it.
@@ -911,4 +1211,305 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
         srv_thread.join(timeout=4.0)
         rel_srv.shutdown()
         hf_srv.shutdown()
+        app.state.runtime.shutdown()
+
+
+@pytest.mark.e2e
+def test_browser_e2e_whats_new_modal_and_markdown_rendering(tmp_path: Path) -> None:
+    browser_exe = _find_chromium()
+    if browser_exe is None:
+        pytest.skip("No Edge/Chrome binary available")
+
+    import websockets
+
+    ws = WorkspacePaths(tmp_path / "e2e_whats_new")
+    ws.ensure_runtime_dirs()
+    (ws.root / "pyproject.toml").write_text('[project]\nname = "jav-sub"\nversion = "1.1.22"\n', encoding="utf-8")
+    ws_static = ws.root / "src" / "web" / "static"
+    ws_static.mkdir(parents=True, exist_ok=True)
+    (ws_static / "release-notes.md").write_text(
+        "### 核心改进\n"
+        "- **稳定性提升**：减少长视频异常中断。\n"
+        "- 支持 `auto` 智能并发调度。\n\n"
+        "### 队列体验\n"
+        "- 支持一键重试失败任务并保留原顺序。\n"
+        "- 支持暂停队列后直接在线升级。\n\n"
+        "### 其他优化\n"
+        "- 无有效对白时不生成空字幕文件。\n"
+        "- 升级后展示当前版本更新内容。\n\n"
+        "---\n\n"
+        "**进阶配置**\n"
+        "- 可在 `config/config.json` 中调整 `GPU_MAX_WORKERS`。\n",
+        encoding="utf-8",
+    )
+    ws.version_state_path.write_text(
+        json.dumps({"last_started_version": "1.1.21", "last_acknowledged_version": "1.1.21"}),
+        encoding="utf-8",
+    )
+    repo_assets = Path(__file__).resolve().parents[2] / "src" / "assets" / "images"
+    dst_assets = ws.root / "src" / "assets" / "images"
+    dst_assets.mkdir(parents=True, exist_ok=True)
+    for img in repo_assets.glob("*"):
+        (dst_assets / img.name).write_bytes(img.read_bytes())
+
+    app = create_app(paths=ws, start_background_probes=False, start_worker=False)
+    app_port = _free_port()
+    srv = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=app_port, log_level="error"))
+    srv_thread = threading.Thread(target=srv.run, daemon=True)
+    srv_thread.start()
+    deadline = time.monotonic() + 10.0
+    while not srv.started and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert srv.started
+
+    cdp_port = _free_port()
+    user_data = tmp_path / "edge_profile_wn"
+    proc = subprocess.Popen(
+        [
+            str(browser_exe),
+            "--headless=new",
+            "--disable-gpu",
+            "--no-sandbox",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-extensions",
+            "--disable-background-networking",
+            f"--user-data-dir={user_data}",
+            f"--remote-debugging-port={cdp_port}",
+            "--window-size=1280,820",
+            f"http://127.0.0.1:{app_port}/",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    try:
+        ws_url = ""
+        for _ in range(120):
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{cdp_port}/json/list", timeout=1) as resp:
+                    pages = json.loads(resp.read().decode("utf-8"))
+                    for p in pages:
+                        if (
+                            p.get("type") == "page"
+                            and str(p.get("url") or "").startswith(f"http://127.0.0.1:{app_port}")
+                            and p.get("webSocketDebuggerUrl")
+                        ):
+                            ws_url = p["webSocketDebuggerUrl"]
+                            break
+                if ws_url:
+                    break
+            except Exception:
+                time.sleep(0.1)
+        assert ws_url, "CDP page websocket did not become ready"
+
+        async def _drive_browser() -> None:
+            exceptions: list[str] = []
+            console_errors: list[str] = []
+            http_errors: list[tuple[int, str]] = []
+            msg_id = 0
+
+            async with websockets.connect(ws_url, max_size=16 * 1024 * 1024) as conn:
+                pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
+
+                async def _reader() -> None:
+                    async for raw in conn:
+                        data = json.loads(raw)
+                        if "id" in data:
+                            fut = pending.pop(data["id"], None)
+                            if fut and not fut.done():
+                                fut.set_result(data.get("result") or {})
+                            continue
+                        method = data.get("method", "")
+                        params = data.get("params") or {}
+                        if method == "Runtime.exceptionThrown":
+                            exceptions.append(str(params))
+                        elif method == "Runtime.consoleAPICalled" and params.get("type") == "error":
+                            console_errors.append(str(params.get("args")))
+                        elif method == "Network.responseReceived":
+                            resp_info = params.get("response") or {}
+                            status = int(resp_info.get("status") or 0)
+                            url = str(resp_info.get("url") or "")
+                            if status >= 400 and not url.endswith("/favicon.ico"):
+                                http_errors.append((status, url))
+
+                reader_task = asyncio.create_task(_reader())
+                try:
+                    async def _send(method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+                        nonlocal msg_id
+                        msg_id += 1
+                        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+                        pending[msg_id] = fut
+                        await conn.send(json.dumps({"id": msg_id, "method": method, "params": params or {}}))
+                        return await asyncio.wait_for(fut, timeout=10.0)
+
+                    async def _eval(expr: str) -> Any:
+                        res = await _send(
+                            "Runtime.evaluate",
+                            {"expression": expr, "returnByValue": True, "awaitPromise": True},
+                        )
+                        return (res.get("result") or {}).get("value")
+
+                    await _send("Runtime.enable")
+                    await _send("Network.enable")
+                    await _send("Page.enable")
+
+                    # 1. Wait for SSE connection AND auto-open of #whats-new-modal.
+                    for _ in range(80):
+                        ready = await _eval(
+                            "document.getElementById('conn-dot')?.classList.contains('connected') "
+                            "&& !document.getElementById('whats-new-modal')?.hidden"
+                        )
+                        if ready:
+                            break
+                        await asyncio.sleep(0.1)
+                    assert ready is True
+
+                    # 2. Verify heading, version subtitle, 520px dialog width, structured Markdown DOM, and check badge CSS.
+                    modal_info = await _eval(
+                        """(() => {
+                            const dialog = document.querySelector('.whats-new-dialog');
+                            const notes = document.getElementById('whats-new-notes');
+                            const check = document.querySelector('.whats-new-check');
+                            const cs = getComputedStyle(check);
+                            return {
+                                title: document.getElementById('whats-new-title')?.textContent || '',
+                                subtitle: document.getElementById('whats-new-subtitle')?.textContent || '',
+                                subtitleHidden: Boolean(document.getElementById('whats-new-subtitle')?.hidden),
+                                dialogWidth: Math.round(dialog.getBoundingClientRect().width),
+                                subCount: notes.querySelectorAll('.rn-subheading').length,
+                                liCount: notes.querySelectorAll('.rn-list li').length,
+                                codeCount: notes.querySelectorAll('.rn-code').length,
+                                hrCount: notes.querySelectorAll('.rn-divider').length,
+                                text: notes.textContent || '',
+                                checkBg: cs.backgroundColor,
+                                checkColor: cs.color,
+                            };
+                        })()"""
+                    )
+                    assert modal_info["title"] == "已成功更新至 v1.1.22"
+                    assert modal_info["subtitle"] == "v1.1.21 → v1.1.22"
+                    assert modal_info["subtitleHidden"] is False
+                    assert modal_info["dialogWidth"] >= 500
+                    assert modal_info["subCount"] >= 3
+                    assert modal_info["liCount"] >= 6
+                    assert modal_info["codeCount"] >= 2
+                    assert modal_info["hrCount"] >= 1
+                    assert "##" not in modal_info["text"]
+                    assert "**" not in modal_info["text"]
+                    assert modal_info["checkBg"] not in ("", "rgba(0, 0, 0, 0)", "transparent")
+                    assert modal_info["checkColor"] not in ("", "rgba(0, 0, 0, 0)", "transparent")
+
+                    # Toggle dark theme while modal is open and verify check badge remains styled.
+                    await _eval("document.getElementById('btn-theme-toggle').click()")
+                    dark_bg = await _eval("getComputedStyle(document.querySelector('.whats-new-check')).backgroundColor")
+                    assert dark_bg not in ("", "rgba(0, 0, 0, 0)", "transparent")
+
+                    # 3. Verify pure-DOM Markdown renderer escapes raw HTML/XSS safely.
+                    xss_check = await _eval(
+                        """(async () => {
+                            const mod = await import('/js/dom.js');
+                            const box = document.createElement('div');
+                            mod.renderReleaseNotesMarkdown(
+                                box,
+                                '## 标题\\n- <img src=x onerror="window.__wn_xss=1"> **加粗** `GPU_MAX_WORKERS` <script>window.__wn_xss=2</script>'
+                            );
+                            return {
+                                xssFlag: Boolean(window.__wn_xss),
+                                dangerousNodes: box.querySelectorAll('img,script,iframe').length,
+                                strongText: box.querySelector('strong')?.textContent || '',
+                                codeText: box.querySelector('code.rn-code')?.textContent || '',
+                                rawText: box.textContent || '',
+                            };
+                        })()"""
+                    )
+                    assert xss_check["xssFlag"] is False
+                    assert xss_check["dangerousNodes"] == 0
+                    assert xss_check["strongText"] == "加粗"
+                    assert xss_check["codeText"] == "GPU_MAX_WORKERS"
+                    assert "<img" in xss_check["rawText"]
+
+                    # 4. Verify focus-based cross-window sync & unknown-previous-version neutral title.
+                    # Simulate unknown previous_version (e.g. CLI created state.db or <= v1.1.21 upgrade):
+                    app.state.runtime.updater._whats_new_prev_version = ""
+                    await _eval("window.dispatchEvent(new Event('focus'))")
+                    for _ in range(40):
+                        t_now = await _eval("document.getElementById('whats-new-title')?.textContent || ''")
+                        if t_now == "v1.1.22 更新内容":
+                            break
+                        await asyncio.sleep(0.05)
+                    assert t_now == "v1.1.22 更新内容"
+                    assert await _eval("document.getElementById('whats-new-subtitle').hidden") is True
+
+                    # Simulate another window acknowledging on disk -> window focus closes this modal automatically.
+                    ws.version_state_path.write_text(
+                        json.dumps({"last_started_version": "1.1.22", "last_acknowledged_version": "1.1.22"}),
+                        encoding="utf-8",
+                    )
+                    await _eval("window.dispatchEvent(new Event('focus'))")
+                    for _ in range(40):
+                        if await _eval("document.getElementById('whats-new-modal').hidden") is True:
+                            break
+                        await asyncio.sleep(0.05)
+                    assert await _eval("document.getElementById('whats-new-modal').hidden") is True
+
+                    # Re-arm unacknowledged state, reload, and verify clicking "知道了" persists & stays hidden.
+                    ws.version_state_path.write_text(
+                        json.dumps({"last_started_version": "1.1.21", "last_acknowledged_version": "1.1.21"}),
+                        encoding="utf-8",
+                    )
+                    app.state.runtime.updater._whats_new_show = True
+                    app.state.runtime.updater._whats_new_prev_version = "1.1.21"
+                    await _send("Page.reload", {"ignoreCache": True})
+                    for _ in range(60):
+                        reopened = await _eval("!document.getElementById('whats-new-modal')?.hidden")
+                        if reopened:
+                            break
+                        await asyncio.sleep(0.1)
+                    assert reopened is True
+
+                    await _eval("document.getElementById('btn-whats-new-ok').click()")
+                    assert await _eval("document.getElementById('whats-new-modal').hidden") is True
+                    for _ in range(40):
+                        saved = json.loads(ws.version_state_path.read_text(encoding="utf-8"))
+                        if saved.get("last_acknowledged_version") == "1.1.22":
+                            break
+                        await asyncio.sleep(0.05)
+                    assert saved["last_acknowledged_version"] == "1.1.22"
+
+                    await _send("Page.reload", {"ignoreCache": True})
+                    await asyncio.sleep(0.3)
+                    for _ in range(60):
+                        reconnected = await _eval(
+                            "document.getElementById('conn-dot')?.classList.contains('connected')"
+                        )
+                        if reconnected:
+                            break
+                        await asyncio.sleep(0.1)
+                    assert reconnected is True
+                    assert await _eval("document.getElementById('whats-new-modal').hidden") is True
+
+                    # 5. Manual check via version badge shows current version release notes cleanly.
+                    await _eval("document.getElementById('btn-update-trigger').click()")
+                    for _ in range(40):
+                        has_current_notes = await _eval(
+                            "!document.getElementById('update-notes').hidden "
+                            "&& document.querySelectorAll('#update-notes .rn-list li').length >= 4"
+                        )
+                        if has_current_notes:
+                            break
+                        await asyncio.sleep(0.05)
+                    assert has_current_notes is True
+
+                    assert not exceptions, f"Uncaught JS exceptions: {exceptions}"
+                    assert not console_errors, f"Console errors: {console_errors}"
+                    assert not http_errors, f"HTTP >= 400 responses: {http_errors}"
+                finally:
+                    reader_task.cancel()
+
+        asyncio.run(_drive_browser())
+    finally:
+        proc.kill()
+        srv.should_exit = True
+        srv_thread.join(timeout=4.0)
         app.state.runtime.shutdown()

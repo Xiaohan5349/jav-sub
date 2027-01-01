@@ -260,6 +260,10 @@ def test_bootstrap_no_window_passthrough_and_detached_console_guard(monkeypatch,
         return 0
 
     monkeypatch.setattr(bootstrap.subprocess, "call", _fake_call)
+    def unexpected_update(*args, **kwargs):
+        raise AssertionError("must not apply a pending upstream update")
+
+    monkeypatch.setattr(bootstrap, "apply_pending_update_if_present", unexpected_update)
     assert bootstrap.main(["--no-window"]) == 0
     assert console_allocs == []
     assert len(recorded) == 1

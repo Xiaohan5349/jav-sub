@@ -9,8 +9,9 @@ import shutil
 import signal
 import sys
 import threading
-from dataclasses import replace
 import time
+from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -23,11 +24,15 @@ from core.errors import (
     redact_sensitive_text,
     redact_url_credentials,
 )
-from core.events import EventBus
+from core.events import AppEvent, EventBus
 from core.gpu import (
     DEFAULT_MIN_PHYSICAL_VRAM_MB,
-    resolve_gpu_backend_preference,
-    supports_cuda13,
+    GpuPoolCoordinator,
+    GpuTarget,
+    SlotFileLockGuard,
+    WorkspaceGpuLock,
+    build_gpu_inventory,
+    resolve_gpu_worker_limit,
 )
 from core.hub import (
     build_sync_http_client,
@@ -62,6 +67,7 @@ from core.model_updater import (
 from core.paths import WorkspaceInstanceLock, WorkspacePaths, default_paths, read_app_version
 from core.settings import (
     SPEC_BY_KEY,
+    VALID_ASR_DEGRADED_TOLERANCES,
     VALID_GPU_BACKENDS,
     VALID_PROXY_PROTOCOLS,
     VALID_SUBTITLE_MODES,
@@ -91,16 +97,22 @@ from core.store import (
     next_translation_path,
     plan_batch_outputs,
 )
-from pipeline.job_options import document_options, freeze_job_options, pinned_model_files
-from subtitles.documents import load_document
 from llm.transport import fetch_available_models
+from pipeline.dispatcher import (
+    DispatchSlot,
+    JobDispatcher,
+    finalize_unhandled_claimed_job,
+    safe_release_foreground,
+)
+from pipeline.job_options import document_options, freeze_job_options, pinned_model_files, retry_options
 from pipeline.prefetch import AudioScheduler, PrefetchCandidate
 from pipeline.publisher import (
     build_job_subtitles_payload,
+    extract_source_cues_from_archive,
     reexport_from_generation,
-    verify_generation_dir,
 )
 from pipeline.runner import PipelineRunner
+from subtitles.documents import load_document
 
 _STREAMING_FIRST_TOKENS = frozenset({"run"})
 
@@ -198,6 +210,14 @@ def _parse_set_pairs(pairs: list[str]) -> dict[str, str]:
                 raise _CliUsageError(
                     "INVALID_ARGS",
                     f"无效的 GPU_BACKEND {raw_val!r}，允许取值：{', '.join(VALID_GPU_BACKENDS)}",
+                )
+        elif key == "ASR_DEGRADED_TOLERANCE":
+            raw_val = val
+            val = val.lower()
+            if val not in VALID_ASR_DEGRADED_TOLERANCES:
+                raise _CliUsageError(
+                    "INVALID_ARGS",
+                    f"无效的 ASR_DEGRADED_TOLERANCE {raw_val!r}，允许取值：{', '.join(VALID_ASR_DEGRADED_TOLERANCES)}",
                 )
         updates[key] = val
     return updates
@@ -618,8 +638,15 @@ def _build_parser() -> _JsonFriendlyArgumentParser:
     p_jrt.add_argument("--dry-run", action="store_true", help="仅预演重译目标路径与生效参数，不执行推理")
     p_jrt.add_argument("--json", action="store_true", dest="json_output", help="输出结构化 JSONL 事件")
 
-    p_jretry = jobs_sub.add_parser("retry", help="重试失败、导出失败或已取消的任务（导出失败直接复用已有归档）")
-    p_jretry.add_argument("job_id", help="要重试的任务 ID")
+    p_jretry = jobs_sub.add_parser("retry", help="重试失败、导出失败或已取消的任务（支持 --failed 按原顺序批量重试全部失败任务）")
+    p_jretry.add_argument("job_id", nargs="?", default="", help="要重试的单个任务 ID（与 --failed 二选一）")
+    p_jretry.add_argument("--failed", action="store_true", help="按原队列顺序批量重试全部失败与导出失败任务（与 job_id 二选一）")
+    p_jretry.add_argument(
+        "--mode",
+        choices=VALID_SUBTITLE_MODES,
+        default="",
+        help="重试时切换字幕输出模式（zh / bilingual / ja_only，默认沿用原任务模式）",
+    )
     _add_common_override_args(p_jretry, include_asr=True)
     p_jretry.add_argument("--dry-run", action="store_true", help="仅预演重试目标路径与生效参数，不执行任务")
     p_jretry.add_argument("--json", action="store_true", dest="json_output", help="输出结构化 JSONL 事件（--dry-run 输出单个 JSON）")
@@ -733,25 +760,20 @@ def build_doctor_report(paths: WorkspacePaths, settings: SettingsManager) -> dic
         (snap.raw("LOCAL_TRANSLATION_GGUF_PATH"),),
     )
 
-    pref = resolve_gpu_backend_preference(snap)
     min_asr = int(snap.get("GPU_MIN_PHYSICAL_VRAM_MB", DEFAULT_MIN_PHYSICAL_VRAM_MB))
     min_vram = max(min_asr, 8000 if snap.translation_backend == "llamacpp" else min_asr)
+    inventory = build_gpu_inventory(snap, min_physical_vram_mb=min_asr, gpus=gpus)
     gpu_warning = ""
-    if not gpus:
+    if not inventory.detected:
         gpu_ok = False
-    elif pref == "cuda" and gpus[0].backend == "cuda" and not supports_cuda13(gpus[0]):
+    elif inventory.primary is None:
         gpu_ok = False
-        cap_label = gpus[0].compute_cap or "未知"
-        gpu_warning = (
-            f"显卡 {gpus[0].name}（计算能力 {cap_label}）不支持 CUDA 13；"
-            "请将 GPU_BACKEND 设为 auto 或 vulkan 以自动使用 Vulkan 后端。"
-        )
-    elif gpus[0].total_mb < min_asr:
-        gpu_ok = False
-        gpu_warning = f"显卡 {gpus[0].name} ({gpus[0].total_mb} MB) 低于最低显存要求 ({min_asr} MB，需 ≥ 8 GB 显存)。"
+        gpu_warning = inventory.ineligible_reason
     else:
         gpu_ok = True
-    active_backend = gpus[0].backend if gpus else spec.backend
+    active_backend = inventory.backend or spec.backend
+    eligible_gpu_count = len(inventory.eligible)
+    parallel_gpu_workers = resolve_gpu_worker_limit(eligible_gpu_count, snap) if eligible_gpu_count > 0 else 0
 
     return {
         "ok": bool(ffmpeg_ok and ffprobe_ok and gpu_ok and not settings.file_error),
@@ -761,6 +783,8 @@ def build_doctor_report(paths: WorkspacePaths, settings: SettingsManager) -> dic
             "ok": gpu_ok,
             "backend": active_backend,
             "recommended_vram_mb": min_vram,
+            "eligible_count": eligible_gpu_count,
+            "parallel_gpu_workers": parallel_gpu_workers,
             "warning": gpu_warning,
             "devices": [
                 {
@@ -870,6 +894,14 @@ def _handle_doctor(ws: WorkspacePaths, settings: SettingsManager, args: argparse
             else:
                 gpu_label = "NVIDIA GPU       "
             print(f"  {gpu_label}: {d0['name']} ({d0['total_mb']} MiB, 空闲 {d0['free_mb']} MiB)")
+            for extra_i, d_extra in enumerate(devs[1:], start=2):
+                print(
+                    f"  GPU #{extra_i:<12}: {d_extra['name']} "
+                    f"({d_extra['total_mb']} MiB, 空闲 {d_extra['free_mb']} MiB)"
+                )
+            par_gpus = int(report["cuda"].get("parallel_gpu_workers") or 0)
+            if par_gpus >= 2:
+                print(f"  多卡并行调度     : {par_gpus} 卡并行（统一 FIFO 队列，单卡独立任务）")
             if report["cuda"].get("warning"):
                 print(f"  [WARN] GPU       : {report['cuda']['warning']}")
         else:
@@ -1362,6 +1394,7 @@ def _handle_jobs(ws: WorkspacePaths, settings: SettingsManager, args: argparse.N
                     "INVALID_OUTPUT_PATH",
                     "OUTPUT_CONFLICT",
                     "CORRUPT_GENERATION",
+                    "EMPTY_ARCHIVE",
                     "NO_TRANSLATION_IN_ARCHIVE",
                     "MUX_UNSUPPORTED_SOURCE",
                     "SOURCE_VIDEO_MISSING",
@@ -1586,6 +1619,7 @@ def _handle_jobs(ws: WorkspacePaths, settings: SettingsManager, args: argparse.N
                     "INVALID_MODE",
                     "INVALID_OUTPUT_PATH",
                     "CORRUPT_GENERATION",
+                    "EMPTY_ARCHIVE",
                     "NO_TRANSLATION_IN_ARCHIVE",
                     "TARGET_EXISTS",
                 )
@@ -1642,10 +1676,20 @@ def _plan_retranslate_request(
         return (None, None, rc)
     gen_dir_str = str(src_job.get("generation_dir") or "").strip()
     gen_dir = Path(gen_dir_str) if gen_dir_str else None
-    if gen_dir is None or verify_generation_dir(gen_dir) is None:
+    if gen_dir is None:
         rc = _emit_error(
             "源任务内部归档已被清理或校验失败，无法重新翻译。",
             code="CORRUPT_GENERATION",
+            json_output=args.json_output,
+            stream=stream,
+        )
+        return (None, None, rc)
+    try:
+        extract_source_cues_from_archive(gen_dir)
+    except AppError as exc:
+        rc = _emit_error(
+            exc.user_message,
+            code=exc.code,
             json_output=args.json_output,
             stream=stream,
         )
@@ -1824,10 +1868,145 @@ def _handle_jobs_retranslate(ws: WorkspacePaths, settings: SettingsManager, args
 
 def _handle_jobs_retry(ws: WorkspacePaths, settings: SettingsManager, args: argparse.Namespace) -> int:
     stream = not bool(args.dry_run)
+    jid_arg = str(getattr(args, "job_id", "") or "").strip()
+    retry_all_failed = bool(getattr(args, "failed", False))
+    if bool(jid_arg) == retry_all_failed:
+        return _emit_error(
+            "请指定单个 job_id 或 --failed（二选一）。",
+            code="INVALID_ARGS",
+            json_output=args.json_output,
+            stream=stream,
+        )
+
     snap = settings.current()
     backend, overrides, eff_snap = _resolve_effective_backend_and_overrides(args, ws, snap)
     target_lang = args.target_lang or eff_snap.target_lang
     workers = args.max_workers if args.max_workers > 0 else int(eff_snap.get("TRANSLATION_MAX_WORKERS", 4))
+    req_mode = str(getattr(args, "mode", "") or "").strip()
+
+    # Runtime tuning (e.g. GPU concurrency) must not switch the translation profile.
+    refresh = bool(args.target_lang or overrides.keys() & {
+        "TRANSLATION_BACKEND", "TARGET_LANG", "LLM_MODEL_NAME", "LOCAL_TRANSLATION_GGUF_PATH",
+        "LOCAL_TRANSLATION_MODEL_REPO", "LOCAL_TRANSLATION_MODEL_FILE", "HYMT_WORK_ID", "SAKURA_WORK_ID",
+    })
+
+    def _retry_settings(job: dict[str, Any]) -> tuple[str, str, int]:
+        enable_translation = job["mode"] == "ja_only" and req_mode and req_mode != "ja_only"
+        if job["status"] == "export_failed" or (job["options"] is not None and not refresh and not enable_translation):
+            retry_workers = args.max_workers if args.max_workers > 0 else job["max_workers"]
+            return job["backend"], job["target_lang"], retry_workers
+        return backend, target_lang, workers
+
+    def _prepare_retry(
+        store: JobStore,
+        job: dict[str, Any],
+        selected: tuple[str, str, int],
+        mode: str,
+        expected_run_id: str,
+    ) -> dict[str, Any] | None:
+        retry_backend, retry_lang, retry_workers = selected
+        options = None
+        if job["status"] != "export_failed":
+            retry_snap = eff_snap.with_overrides(
+                TRANSLATION_BACKEND=retry_backend, TARGET_LANG=retry_lang, TRANSLATION_MAX_WORKERS=retry_workers,
+            )
+            options = retry_options(
+                ws, retry_snap, store.get_job_options(job["job_id"]),
+                original_mode=job["mode"], mode=mode, refresh=refresh or job["options"] is None,
+            )
+            for key in options["settings"].keys() & overrides.keys():
+                options["settings"][key] = overrides[key]
+        return store.prepare_retry(
+            job["job_id"],
+            backend=retry_backend,
+            target_lang=retry_lang,
+            max_workers=retry_workers,
+            mode=mode,
+            options=options,
+            paused=False,
+            start_immediately=True,
+            expected_run_id=expected_run_id,
+            allow_done=False,
+        )
+
+    if retry_all_failed:
+        # Snapshot candidate failed/export_failed jobs BEFORE any interrupted-job recovery so
+        # `--dry-run` and real execution always select the exact same candidate set.
+        ro_store = JobStore(ws.web_db_path, recover_interrupted=False, advance_epoch=False)
+        try:
+            planned, skipped = ro_store.plan_retry_failed(
+                backend=backend,
+                target_lang=target_lang,
+                max_workers=workers,
+                mode=req_mode,
+                retry_settings=_retry_settings,
+            )
+        finally:
+            ro_store.close()
+
+        if args.dry_run:
+            payload = {
+                "ok": True,
+                "dry_run": True,
+                "failed_batch": True,
+                "count": len(planned),
+                "skipped_count": len(skipped),
+                "items": planned,
+                "skipped": skipped,
+                "overrides": _mask_overrides_for_output(overrides),
+            }
+            if args.json_output:
+                _emit_json(payload)
+            else:
+                print(
+                    f"[DRY-RUN] 将按原队列顺序重试 {len(planned)} 个失败任务"
+                    + (f"（跳过 {len(skipped)} 个冲突/不支持项）" if skipped else "")
+                )
+                for item in planned:
+                    print(f"  - {item['job_id']} (order={item['queue_order']}, {item['mode']}) -> {item['output_path']}")
+            return 0
+
+        skipped_results = [
+            {
+                "job_id": str(item["job_id"]),
+                "run_id": "",
+                "status": "skipped",
+                "srt_path": "",
+                "cue_count": 0,
+                "duration_s": 0.0,
+                "error_code": str(item.get("code") or ""),
+                "error_message": str(item.get("reason") or ""),
+            }
+            for item in skipped
+        ]
+        if not planned:
+            if args.json_output:
+                _emit_json({"kind": "summary", "ok": True, "results": skipped_results}, stream=True)
+            elif skipped:
+                print(f"未重试任何失败任务（跳过 {len(skipped)} 个冲突/不支持项）。", flush=True)
+            else:
+                print("当前没有可重试的失败任务。", flush=True)
+            return 0
+
+        def _claim_planned(store: JobStore, item: dict[str, Any]) -> dict[str, Any] | None:
+            job, *_ = store.get_job(item["job_id"])
+            if job is None:
+                return None
+            return _prepare_retry(
+                store, job, (item["backend"], item["target_lang"], item["max_workers"]),
+                item["mode"], item["run_id"],
+            )
+
+        return _run_cli_session(
+            ws,
+            settings,
+            None,
+            lazy_retry_specs=planned,
+            lazy_retry_claimer=_claim_planned,
+            pre_skipped_results=skipped_results,
+            snapshot_overrides=overrides,
+            json_output=args.json_output,
+        )
 
     def _validate_retryable(store: JobStore) -> tuple[dict[str, Any] | None, int]:
         src_job, err_rc = _load_job_or_error(
@@ -1857,25 +2036,28 @@ def _handle_jobs_retry(ws: WorkspacePaths, settings: SettingsManager, args: argp
             return (None, rc)
         return (src_job, 0)
 
-    def _retry_settings(job: dict[str, Any]) -> tuple[str, str, int, bool]:
-        use_current = job["options"] is None or bool(overrides or args.target_lang)
-        if job["status"] == "export_failed" or not use_current:
-            return job["backend"], job["target_lang"], args.max_workers or job["max_workers"], False
-        return backend, target_lang, workers, True
-
     if args.dry_run:
         ro_store = JobStore(ws.web_db_path, recover_interrupted=False, advance_epoch=False)
         try:
             src_job, err_rc = _validate_retryable(ro_store)
             if err_rc != 0 or src_job is None:
                 return err_rc
-            retry_backend, retry_lang, retry_workers, _ = _retry_settings(src_job)
-            _, plan = ro_store.plan_retry(
-                args.job_id,
-                backend=retry_backend,
-                target_lang=retry_lang,
-                max_workers=retry_workers,
-            )
+            retry_backend, retry_lang, retry_workers = _retry_settings(src_job)
+            try:
+                _, plan = ro_store.plan_retry(
+                    args.job_id,
+                    backend=retry_backend,
+                    target_lang=retry_lang,
+                    max_workers=retry_workers,
+                    mode=req_mode,
+                )
+            except AppError as exc:
+                return _emit_error(
+                    exc.user_message,
+                    code=exc.code,
+                    json_output=args.json_output,
+                    stream=False,
+                )
             if plan is None:
                 return _emit_error(
                     f"找不到任务 ID：{args.job_id}",
@@ -1884,10 +2066,10 @@ def _handle_jobs_retry(ws: WorkspacePaths, settings: SettingsManager, args: argp
                     stream=False,
                 )
             is_export_retry = bool(plan["is_export_retry"])
+            eff_mode = str(plan["mode"])
             eff_backend = str(plan["backend"])
             eff_lang = str(plan["target_lang"])
             eff_workers = int(plan["max_workers"])
-            orig_mode = str(src_job.get("mode") or "zh")
             expected_srt = str(plan["output_path"])
             has_conflict = bool(plan["conflict"])
         finally:
@@ -1899,7 +2081,7 @@ def _handle_jobs_retry(ws: WorkspacePaths, settings: SettingsManager, args: argp
             "job_id": str(src_job["job_id"]),
             "previous_status": str(src_job["status"]),
             "is_export_retry": is_export_retry,
-            "mode": orig_mode,
+            "mode": eff_mode,
             "backend": eff_backend,
             "target_lang": eff_lang,
             "max_workers": eff_workers,
@@ -1910,7 +2092,11 @@ def _handle_jobs_retry(ws: WorkspacePaths, settings: SettingsManager, args: argp
         if args.json_output:
             _emit_json(plan_payload)
         else:
-            kind_note = "复用已有归档重新导出" if is_export_retry else f"{eff_backend} / {eff_lang}"
+            kind_note = (
+                "复用已有归档重新导出"
+                if is_export_retry
+                else ("仅日文" if eff_mode == "ja_only" else f"{eff_mode} / {eff_backend} / {eff_lang}")
+            )
             conflict_note = " [CONFLICT]" if has_conflict else ""
             print(f"[DRY-RUN] 重试任务 {src_job['job_id']} ({kind_note}): -> {expected_srt}{conflict_note}")
         return 0 if not has_conflict else 2
@@ -1920,24 +2106,8 @@ def _handle_jobs_retry(ws: WorkspacePaths, settings: SettingsManager, args: argp
         if err_rc != 0 or src_job is None:
             return ([], [], err_rc)
         try:
-            retry_backend, retry_lang, retry_workers, refresh = _retry_settings(src_job)
-            options = None
-            if refresh:
-                options = freeze_job_options(ws, eff_snap.with_overrides(TARGET_LANG=retry_lang), mode=src_job["mode"])
-                previous = store.get_job_options(args.job_id)
-                for key in ("document_fields", "pdf_ocr"):
-                    if key in previous:
-                        options[key] = previous[key]
-            claimed = store.prepare_retry(
-                args.job_id,
-                backend=retry_backend,
-                target_lang=retry_lang,
-                max_workers=retry_workers,
-                options=options,
-                paused=False,
-                start_immediately=True,
-                expected_run_id=str(src_job["run_id"]),
-                allow_done=False,
+            claimed = _prepare_retry(
+                store, src_job, _retry_settings(src_job), req_mode or src_job["mode"], src_job["run_id"],
             )
         except OutputConflictError as exc:
             rc = _emit_error(
@@ -1947,6 +2117,8 @@ def _handle_jobs_retry(ws: WorkspacePaths, settings: SettingsManager, args: argp
                 stream=True,
             )
             return ([], [], rc)
+        except AppError as exc:
+            return ([], [], _emit_error(exc.user_message, code=exc.code, json_output=args.json_output, stream=True))
         except ValueError as exc:
             msg = str(exc)
             code = (
@@ -2469,16 +2641,25 @@ def _run_cli_session(
     snapshot_overrides: dict[str, str],
     json_output: bool,
     direct_claimer: Any = None,
+    lazy_retry_specs: list[dict[str, Any]] | None = None,
+    lazy_retry_claimer: Callable[[JobStore, dict[str, Any]], dict[str, Any] | None] | None = None,
+    pre_skipped_results: list[dict[str, Any]] | None = None,
 ) -> int:
     bus = EventBus()
+    emit_lock = threading.Lock()
     if json_output:
-        bus.subscribe_sync(
-            lambda ev: print(json.dumps(ev.to_dict(), ensure_ascii=False), flush=True)
-        )
+        def _emit_ev(ev: Any) -> None:
+            with emit_lock:
+                print(json.dumps(ev.to_dict(), ensure_ascii=False), flush=True)
+
+        bus.subscribe_sync(_emit_ev)
     else:
-        bus.subscribe_sync(
-            lambda ev: print(ev.message, flush=True) if ev.kind == "log" and ev.message else None
-        )
+        def _emit_log(ev: Any) -> None:
+            if ev.kind == "log" and ev.message:
+                with emit_lock:
+                    print(ev.message, flush=True)
+
+        bus.subscribe_sync(_emit_log)
 
     instance_lock = WorkspaceInstanceLock(ws)
     try:
@@ -2486,7 +2667,7 @@ def _run_cli_session(
     except RuntimeError as exc:
         return _emit_error(str(exc), code="WORKSPACE_BUSY", json_output=json_output, stream=True)
     store: JobStore | None = None
-    runner: PipelineRunner | None = None
+    runners: list[PipelineRunner] = []
     prefetch: AudioScheduler | None = None
     prev_sigint = signal.getsignal(signal.SIGINT)
 
@@ -2496,39 +2677,66 @@ def _run_cli_session(
             ws.web_db_path,
             recover_interrupted=instance_lock.active_peer_count() == 0,
         )
-        if direct_claimer is not None:
-            claimed_jobs, pre_skipped, plan_rc = direct_claimer(store)
+        if lazy_retry_specs is not None:
+            claimed_jobs: list[dict[str, Any]] = []
+            pre_skipped = list(pre_skipped_results or [])
             reqs: list[NewJobRequest] = []
+            plan_rc = 0
+        elif direct_claimer is not None:
+            claimed_jobs, pre_skipped, plan_rc = direct_claimer(store)
+            reqs = []
         else:
             reqs, pre_skipped, plan_rc = planner(store)
             claimed_jobs = []
         if plan_rc != 0:
             return plan_rc
 
-        indexed_reqs = [(f"cli-{idx}", req) for idx, req in enumerate(reqs)]
+        retry_specs_list = list(lazy_retry_specs or [])
         next_req_idx = [0]
-        eff_session_snap = settings.current().with_overrides(**(snapshot_overrides or {}))
+        fifo_lock = threading.Lock()
+        eff_session_snap = settings.current().with_overrides(**snapshot_overrides)
 
-        if len(indexed_reqs) >= 2 and eff_session_snap.audio_prefetch_concurrency != 0:
+        # Prefetch and all GPU slots must see the same settings, even across a long batch.
+        indexed_reqs: list[tuple[str, NewJobRequest, ConfigSnapshot]] = []
+        frozen: dict[tuple[str, str, int, str], tuple[ConfigSnapshot, dict[str, Any]]] = {}
+        for idx, req in enumerate(reqs):
+            key = (req.backend, req.target_lang, req.max_workers, req.mode)
+            if key not in frozen:
+                job_snap = eff_session_snap.with_overrides(
+                    TRANSLATION_BACKEND=req.backend, TARGET_LANG=req.target_lang, TRANSLATION_MAX_WORKERS=req.max_workers,
+                )
+                try:
+                    frozen[key] = job_snap, freeze_job_options(ws, job_snap, mode=req.mode)
+                except AppError as exc:
+                    return _emit_error(exc.user_message, code=exc.code, json_output=json_output, stream=True)
+            job_snap, options = frozen[key]
+            queued = replace(req, options={**options, **(req.options or {})})
+            indexed_reqs.append((f"cli-{idx}", queued, job_snap))
+
+        gpu_inventory = build_gpu_inventory(eff_session_snap)
+        eligible_targets = gpu_inventory.worker_targets(8)
+        total_work = len(claimed_jobs) + len(retry_specs_list) + len(indexed_reqs)
+        max_allowed_workers = resolve_gpu_worker_limit(len(eligible_targets), eff_session_snap)
+        worker_count = (
+            min(total_work, max_allowed_workers)
+            if total_work >= 2 and len(eligible_targets) >= 2
+            else 1
+        )
+        slot_targets: list[GpuTarget | None] = (
+            list(eligible_targets)
+            if eligible_targets
+            else [None]
+        )
+
+        use_bg_prefetch = len(indexed_reqs) >= 2 and eff_session_snap.audio_prefetch_concurrency != 0
+        if use_bg_prefetch or worker_count >= 2:
             _CLI_PREFETCH_WINDOW = 16
 
             def _cli_candidates() -> list[PrefetchCandidate]:
-                base_snap = settings.current()
-                snap_cache: dict[tuple[str, str, int], ConfigSnapshot] = {}
                 cands: list[PrefetchCandidate] = []
-                start = next_req_idx[0]
-                for pf_key, r in indexed_reqs[start : start + _CLI_PREFETCH_WINDOW]:
-                    cache_key = (str(r.backend), str(r.target_lang), int(r.max_workers))
-                    job_snap = snap_cache.get(cache_key)
-                    if job_snap is None:
-                        merged: dict[str, Any] = dict(snapshot_overrides or {})
-                        merged.update(
-                            TRANSLATION_BACKEND=r.backend,
-                            TARGET_LANG=r.target_lang,
-                            TRANSLATION_MAX_WORKERS=r.max_workers,
-                        )
-                        job_snap = base_snap.with_overrides(**merged)
-                        snap_cache[cache_key] = job_snap
+                with fifo_lock:
+                    start = next_req_idx[0]
+                for pf_key, r, job_snap in indexed_reqs[start : start + _CLI_PREFETCH_WINDOW]:
                     cands.append(
                         PrefetchCandidate(
                             key=pf_key,
@@ -2544,79 +2752,238 @@ def _run_cli_session(
             prefetch = AudioScheduler(
                 ws,
                 event_bus=bus,
-                candidate_provider=_cli_candidates,
+                candidate_provider=_cli_candidates if use_bg_prefetch else None,
             )
 
-        runner = PipelineRunner(ws, settings, store, event_bus=bus, prefetch_manager=prefetch)
+        gpu_pool = GpuPoolCoordinator(slot_count=len(slot_targets))
+        ws_gpu_lock = WorkspaceGpuLock(ws)
+
+        def _has_peers() -> bool:
+            return instance_lock.active_peer_count() > 0
+
+        dispatch_slots: list[DispatchSlot] = []
+        for slot_idx, target in enumerate(slot_targets):
+            probe_idx = target.probe_index if target is not None else 0
+            gpu_lbl = (
+                f"GPU #{slot_idx + 1} ({target.name})"
+                if (target is not None and worker_count > 1)
+                else ""
+            )
+            slot_lock = SlotFileLockGuard(ws_gpu_lock, target, fallback_slot=slot_idx)
+            runner = PipelineRunner(
+                ws,
+                settings,
+                store,
+                gpu=gpu_pool.slot(slot_idx),
+                event_bus=bus,
+                prefetch_manager=prefetch,
+                gpu_index=probe_idx,
+                gpu_target=target,
+                gpu_label=gpu_lbl,
+                slot_lock=slot_lock,
+                has_peers_fn=_has_peers,
+            )
+            runners.append(runner)
+            dispatch_slots.append(
+                DispatchSlot(
+                    slot_index=slot_idx,
+                    runner=runner,
+                    target=target,
+                    lock_guard=slot_lock,
+                )
+            )
         cancel_ev = threading.Event()
+        stop_dispatch_ev = threading.Event()
 
         def _on_sigint(*_a: Any) -> None:
             cancel_ev.set()
+            stop_dispatch_ev.set()
             if prefetch is not None:
                 prefetch.signal_cancel()
 
         signal.signal(signal.SIGINT, _on_sigint)
         results = list(pre_skipped)
+        results_lock = threading.Lock()
+        conflict_err: list[str] = []
+        unhandled_err: list[str] = []
 
-        def _execute_claimed(claimed: dict[str, Any], *, prefetch_key: str | None = None) -> bool:
+        work_items: list[tuple[str, Any, str | None, int]] = (
+            [("claimed", c, None, -1) for c in claimed_jobs]
+            + [("retry_spec", spec, None, -1) for spec in retry_specs_list]
+            + [("req", req, pf_key, idx) for idx, (pf_key, req, _) in enumerate(indexed_reqs)]
+        )
+        cursor = [0]
+
+        def _cli_has_pending() -> bool:
+            with fifo_lock:
+                return cursor[0] < len(work_items)
+
+        def _cli_claim_next(_slot: DispatchSlot) -> tuple[str, dict[str, Any], str | None] | None:
+            while True:
+                with fifo_lock:
+                    if cancel_ev.is_set() or stop_dispatch_ev.is_set() or cursor[0] >= len(work_items):
+                        return None
+                    kind, item_obj, pf_key, req_idx = work_items[cursor[0]]
+                    cursor[0] += 1
+                    if kind == "req":
+                        next_req_idx[0] = max(next_req_idx[0], req_idx + 1)
+                if kind == "claimed":
+                    return ("claimed", item_obj, None)
+                if kind == "retry_spec":
+                    spec = item_obj
+                    jid = str(spec["job_id"])
+                    try:
+                        assert lazy_retry_claimer is not None
+                        claimed_retry = lazy_retry_claimer(store, spec)
+                    except (OutputConflictError, AppError, ValueError) as exc:
+                        err_code = exc.code if isinstance(exc, AppError) else "SKIPPED"
+                        err_msg = exc.user_message if isinstance(exc, AppError) else str(exc)
+                        with results_lock:
+                            results.append(
+                                {
+                                    "job_id": jid,
+                                    "run_id": "",
+                                    "status": "skipped",
+                                    "srt_path": "",
+                                    "cue_count": 0,
+                                    "duration_s": 0.0,
+                                    "error_code": err_code,
+                                    "error_message": err_msg,
+                                }
+                            )
+                        continue
+                    if claimed_retry is None:
+                        continue
+                    return ("retry_spec", claimed_retry, None)
+                req = item_obj
+                try:
+                    claimed = store.submit_and_start(req)
+                except OutputConflictError as exc:
+                    msg = (
+                        f"[{req.video_path.name}] 与队列中未结束任务输出路径冲突：{exc.output_path}。"
+                        "请先等待/取消对应任务，或改用 --on-exists rename / skip。"
+                    )
+                    with fifo_lock:
+                        conflict_err.append(msg)
+                    cancel_ev.set()
+                    stop_dispatch_ev.set()
+                    raise
+                try:
+                    if prefetch is not None and pf_key is not None:
+                        prefetch.claim_foreground(
+                            pf_key,
+                            needs_audio=(str(req.job_kind or "video") == "video"),
+                        )
+                except BaseException as exc:
+                    safe_release_foreground(prefetch, pf_key)
+                    finalize_unhandled_claimed_job(store, bus, claimed, exc)
+                    raise
+                return ("req", claimed, pf_key)
+
+        def _cli_on_claim_error(_slot: DispatchSlot, exc: BaseException) -> None:
             nonlocal exit_code
+            if isinstance(exc, OutputConflictError):
+                return
+            msg = f"提交或领取任务失败：{redact_sensitive_text(str(exc)) or type(exc).__name__}"
+            with results_lock:
+                unhandled_err.append(msg)
+                if exit_code == 0:
+                    exit_code = 1
+            cancel_ev.set()
+            stop_dispatch_ev.set()
+
+        def _cli_execute_item(
+            slot: DispatchSlot,
+            work: tuple[str, dict[str, Any], str | None],
+        ) -> Any:
+            _kind, claimed, pf_key = work
             exec_kw: dict[str, Any] = {
                 "cancel_event": cancel_ev,
                 "claimed_job": claimed,
             }
             if snapshot_overrides:
                 exec_kw["snapshot_overrides"] = snapshot_overrides
-            if prefetch_key is not None:
-                exec_kw["prefetch_key"] = prefetch_key
-            res = runner.execute_job(str(claimed["job_id"]), **exec_kw)
+            if prefetch is not None and pf_key is not None:
+                exec_kw["prefetch_key"] = pf_key
+            return slot.runner.execute_job(str(claimed["job_id"]), **exec_kw)
+
+        def _cli_on_item_done(
+            _slot: DispatchSlot,
+            work: tuple[str, dict[str, Any], str | None],
+            res: Any,
+            exc: BaseException | None,
+        ) -> None:
+            nonlocal exit_code
+            kind, claimed, pf_key = work
+            if kind == "req":
+                safe_release_foreground(prefetch, pf_key)
+            if exc is not None:
+                finalize_unhandled_claimed_job(store, bus, claimed, exc)
+                label = Path(str(claimed.get("video_path") or "")).name or str(claimed.get("job_id") or "")
+                msg = f"[{label}] 执行发生未预期异常：{redact_sensitive_text(str(exc)) or type(exc).__name__}"
+                with results_lock:
+                    unhandled_err.append(msg)
+                    if exit_code == 0:
+                        exit_code = 1
+                cancel_ev.set()
+                stop_dispatch_ev.set()
+                return
             if res is not None:
-                results.append(res.__dict__)
-                if res.status == "cancelled":
-                    exit_code = 130
-                    return False
-                if res.status != "done":
+                with results_lock:
+                    results.append(res.__dict__)
+                    if res.status == "cancelled":
+                        exit_code = 130
+                        stop_dispatch_ev.set()
+                    elif res.status != "done" and exit_code == 0:
+                        exit_code = 4
+
+        def _cli_on_slot_isolated(slot: DispatchSlot, reason: str) -> None:
+            msg = f"[WARN] {slot.label} 发生硬件异常，已自动隔离该设备，其余显卡将继续处理：{reason}"
+            if json_output:
+                bus.publish(AppEvent(kind="log", message=msg, level="warn"))
+            else:
+                with emit_lock:
+                    print(msg, flush=True)
+
+        def _cli_on_all_slots_isolated(reason: str) -> None:
+            nonlocal exit_code
+            with results_lock:
+                if exit_code == 0:
                     exit_code = 4
-            return True
+            stop_dispatch_ev.set()
+            msg = f"[ERROR] 所有可用显卡均发生硬件或驱动异常，已停止继续领取剩余任务，请检查显卡连接与驱动：{reason}"
+            if json_output:
+                bus.publish(AppEvent(kind="log", message=msg, level="stage-error"))
+            else:
+                with emit_lock:
+                    print(msg, file=sys.stderr, flush=True)
 
-        for claimed in claimed_jobs:
-            if cancel_ev.is_set():
-                exit_code = 130
-                break
-            if not _execute_claimed(claimed):
-                break
+        dispatcher = JobDispatcher(
+            dispatch_slots,
+            get_worker_limit=lambda: worker_count,
+            has_pending=_cli_has_pending,
+            claim_next=_cli_claim_next,
+            execute_item=_cli_execute_item,
+            on_item_done=_cli_on_item_done,
+            on_claim_error=_cli_on_claim_error,
+            on_slot_isolated=_cli_on_slot_isolated,
+            on_all_slots_isolated=_cli_on_all_slots_isolated,
+            has_peers=_has_peers,
+            should_stop=lambda: cancel_ev.is_set() or stop_dispatch_ev.is_set(),
+            stop_when_idle=True,
+            idle_poll_s=0.2,
+            lock_retry_s=0.2,
+            thread_name="cli-dispatcher",
+        )
+        dispatcher.run_blocking()
 
-        for idx, (pf_key, req) in enumerate(indexed_reqs):
-            if prefetch is not None:
-                prefetch.claim_foreground(
-                    pf_key,
-                    needs_audio=(str(req.job_kind or "video") == "video"),
-                )
-            try:
-                next_req_idx[0] = idx + 1
-                if cancel_ev.is_set():
-                    exit_code = 130
-                    break
-                snap = settings.current().with_overrides(
-                    **{**snapshot_overrides, "TRANSLATION_BACKEND": req.backend, "TARGET_LANG": req.target_lang}
-                )
-                try:
-                    options = freeze_job_options(ws, snap, mode=req.mode)
-                    options.update(req.options or {})
-                except AppError as exc:
-                    return _emit_error(exc.user_message, code=exc.code, json_output=json_output, stream=True)
-                try:
-                    claimed = store.submit_and_start(replace(req, options=options))
-                except OutputConflictError as exc:
-                    msg = (
-                        f"[{req.video_path.name}] 与队列中未结束任务输出路径冲突：{exc.output_path}。"
-                        "请先等待/取消对应任务，或改用 --on-exists rename / skip。"
-                    )
-                    return _emit_error(msg, code="OUTPUT_CONFLICT", json_output=json_output, stream=True)
-                if not _execute_claimed(claimed, prefetch_key=pf_key if prefetch is not None else None):
-                    break
-            finally:
-                if prefetch is not None:
-                    prefetch.release_foreground(pf_key)
+        if conflict_err:
+            return _emit_error(conflict_err[0], code="OUTPUT_CONFLICT", json_output=json_output, stream=True)
+        if unhandled_err:
+            return _emit_error(unhandled_err[0], code="CLI_EXECUTION_ERROR", json_output=json_output, stream=True, exit_code=max(1, exit_code))
+        if cancel_ev.is_set() and exit_code == 0:
+            exit_code = 130
+
         if json_output:
             _emit_json({"kind": "summary", "ok": exit_code == 0, "results": results}, stream=True)
     finally:
@@ -2625,8 +2992,8 @@ def _run_cli_session(
         can_sweep = False
         if prefetch is not None:
             prefetch.shutdown()
-        if runner is not None:
-            runner.shutdown()
+        for slot_runner in runners:
+            slot_runner.shutdown()
         if store is not None:
             try:
                 failed_ids = store.failed_job_ids()

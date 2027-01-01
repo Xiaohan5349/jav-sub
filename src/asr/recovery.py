@@ -30,7 +30,7 @@ def recover_short_ranges(ch, response, total, decode, warn):
         candidates = []
         for seg in retry.get("segments", []):
             left, right = round(seg["start"] + offset, 4), round(seg["end"] + offset, 4)
-            if lo <= left < right <= b:
+            if lo <= left < right <= b and seg["text"].strip():
                 candidates.append(dict(seg, start=left, end=right))
         text = "".join(s["text"] for s in candidates)
         if not re.search("[ぁ-んァ-ヶ]", text) or len(set(text)) < 4 or detect_moss_repetition_loop(text):
@@ -48,7 +48,8 @@ def recover_short_ranges(ch, response, total, decode, warn):
             added.append(s)
         if not added:
             continue
-        remaining[-1] = dict(item, empty=False)
+        # A successful insertion does not prove coverage of the rest of this range.
+        remaining[-1] = dict(item, empty=False, recovered_count=len(added))
         response["used_enhanced_retry"] = True
         warn(f"短片段移位重试 {absolute:.1f}s–{ch.start_s+b:.1f}s 补入 {len(added)} 条，请复核。")
     response["segments"] = sorted(rows, key=lambda s: s["start"])

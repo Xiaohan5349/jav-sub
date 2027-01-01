@@ -140,6 +140,7 @@ export function applyJobEvent(state, ev) {
 }
 
 export const UNFINISHED_STATUSES = new Set(['queued', 'running', 'cancelling', 'paused']);
+const INFLIGHT_STATUSES = new Set(['queued', 'running', 'cancelling']);
 const PENDING_STATUSES = new Set(['queued', 'paused']);
 
 const STATUS_TEXT = {
@@ -180,6 +181,7 @@ export function computeJobsSummary(jobs) {
   let cancelling = 0;
   let queued = 0;
   let paused = 0;
+  let failed = 0;
   let runningJob = null;
   for (const job of list) {
     if (job.status === 'running') {
@@ -191,6 +193,8 @@ export function computeJobsSummary(jobs) {
       queued += 1;
     } else if (job.status === 'paused') {
       paused += 1;
+    } else if (job.status === 'failed' || job.status === 'export_failed') {
+      failed += 1;
     }
   }
   const unfinished = running + cancelling + queued + paused;
@@ -202,7 +206,9 @@ export function computeJobsSummary(jobs) {
   parts.push(`共 ${list.length} 项`);
 
   let windowTitle = 'SubSakura';
-  if (runningJob) {
+  if (running > 1) {
+    windowTitle = `(${running} 运行中 · ${finished}/${list.length}) SubSakura`;
+  } else if (runningJob) {
     const pct = Math.round(Math.max(0, Math.min(100, Number(runningJob.progress || 0))));
     const currentIdx = Math.min(list.length, finished + 1);
     windowTitle = `(${pct}% · ${currentIdx}/${list.length}) SubSakura`;
@@ -211,12 +217,20 @@ export function computeJobsSummary(jobs) {
   } else if (paused > 0) {
     windowTitle = `(${paused} 已暂停) SubSakura`;
   }
-  return { running, cancelling, queued, paused, unfinished, finished, parts, windowTitle };
+  return { running, cancelling, queued, paused, failed, unfinished, finished, parts, text: parts.join(' · '), windowTitle };
 }
 
 export function hasUnfinishedJobs(state) {
   for (const job of state.byId.values()) {
     if (UNFINISHED_STATUSES.has(job.status)) return true;
+  }
+  return false;
+}
+
+export function hasInflightJobs(state) {
+  if (state && state.pausing) return true;
+  for (const job of state.byId.values()) {
+    if (INFLIGHT_STATUSES.has(job.status)) return true;
   }
   return false;
 }
@@ -257,8 +271,6 @@ export function stageGroups(job) {
   }
   return groups;
 }
-
-
 function formatDuration(sec) {
   if (sec === null || sec === undefined || Number.isNaN(Number(sec)) || Number(sec) < 0) {
     return '--';
@@ -315,6 +327,73 @@ function describeJobOptions(job) {
 }
 
 const RETRY_CURRENT = { label: '按当前设置重试', title: '改用现在保存的模型、作品词表和过滤设置' };
+
+function isZeroCuesJob(job) {
+  return (
+    Boolean(job) &&
+    job.subtitle_cue_count !== null &&
+    job.subtitle_cue_count !== undefined &&
+    Number(job.subtitle_cue_count) === 0
+  );
+}
+
+function canRetryJaOnly(job) {
+  return (
+    Boolean(job) &&
+    (job.status === 'failed' || job.status === 'cancelled') &&
+    !isTextSourceJob(job) &&
+    job.job_kind !== 'retranslate' &&
+    job.mode !== 'ja_only'
+  );
+}
+
+const DEGRADED_REASON_LABELS = { loop_detected: '重复循环', truncated_at_cap: '触顶' };
+
+function normalizeCount(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.floor(n);
+}
+
+export function computeDegradedBadge(job) {
+  if (!job || job.status !== 'done' || !job.archive_available) return null;
+  const total = normalizeCount(job.asr_degraded_count);
+  const empty = normalizeCount(job.asr_degraded_empty_count);
+  const review = normalizeCount(job.review_count);
+  if (empty > 0) return { tone: 'warn', text: `${empty} 段可能缺字幕` };
+  if (review > total) return { tone: 'info', text: `${review} 处建议复核` };
+  if (total > 0) return { tone: 'info', text: `${total} 段结果可能不完整` };
+  return null;
+}
+
+export function formatRangeHms(seconds) {
+  if (seconds === null || seconds === undefined || seconds === '') return '--:--:--';
+  const s = Number(seconds);
+  if (!Number.isFinite(s) || s < 0) return '--:--:--';
+  const total = Math.round(s);
+  const hours = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  return `${String(hours).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+export function formatDegradedRangeLine(range) {
+  const r = range && typeof range === 'object' ? range : {};
+  const span = `${formatRangeHms(r.start)}–${formatRangeHms(r.end)}`;
+  const rawReason = typeof r.reason === 'string' ? r.reason.trim() : '';
+  const reason = DEGRADED_REASON_LABELS[rawReason] || rawReason || '未知原因';
+  if (typeof r.empty === 'boolean') {
+    const state = r.empty ? '未产出字幕' : '保留部分结果';
+    return `${span} · ${reason} · ${state}`;
+  }
+  return `${span} · ${reason}`;
+}
+
+export function buildDegradedReportText(job, ranges) {
+  const list = Array.isArray(ranges) ? ranges : [];
+  const name = (job && (job.video_name || job.id)) || '任务';
+  return [`《${name}》复核区间清单（${list.length} 段）：`, ...list.map(formatDegradedRangeLine)].join('\n');
+}
 
 let activeJobMenuEl = null;
 let activeJobMenuAnchor = null;
@@ -453,7 +532,31 @@ function openJobMoreMenu(anchorBtn, job, handlers = {}) {
   };
 
   if (job.status !== 'done') {
-    addItem({ ...RETRY_CURRENT, action: 'retry-current', onClick: () => handlers.onRetryWithCurrent(job) });
+    if (job.options && !anchorBtn.parentElement.querySelector('.job-retry-current')?.offsetWidth) {
+      addItem({ ...RETRY_CURRENT, action: 'retry-current', onClick: () => handlers.onRetryWithCurrent(job) });
+    }
+    if (canRetryJaOnly(job)) {
+      addItem({
+        label: '仅日文重试',
+        title: '切换为仅日文模式并重试（自动复用已有语音识别缓存）',
+        action: 'retry-ja-only',
+        onClick: async () => {
+          if (typeof handlers.onRetryJaOnly === 'function') {
+            await handlers.onRetryJaOnly(job);
+            return;
+          }
+          try {
+            await requestJson(`/api/jobs/${encodeURIComponent(job.id)}/retry`, {
+              method: 'POST',
+              body: { mode: 'ja_only' },
+            });
+            if (handlers.onRefreshNeeded) handlers.onRefreshNeeded();
+          } catch (err) {
+            showToast(err.message, 'error');
+          }
+        },
+      });
+    }
   } else if (!job.archive_available) {
     const empty = document.createElement('div');
     empty.className = 'job-more-empty';
@@ -582,6 +685,10 @@ function createJobRow() {
   pick.type = 'checkbox';
   const box = el('label', 'ck', pick);
   const title = el('div', 'job-title');
+  const degradedBadge = el('button', 'job-degraded-badge');
+  degradedBadge.type = 'button';
+  degradedBadge.hidden = true;
+  const titleRow = el('div', 'job-title-row', title, degradedBadge);
   const pill = el('span', 'status-pill');
   const metaTag = el('span', 'job-meta-tag');
   const error = el('span', 'job-error');
@@ -589,8 +696,8 @@ function createJobRow() {
   const actions = el('div', 'job-actions');
   const line = el('div', 'job-line', metaTag, error);
   const stages = STAGE_KINDS.map(() => el('i', ''));
-  const row = el('li', 'row job-card', box, pill, el('div', 'tx', title, line), el('div', 'mini', ...stages), detail, actions);
-  row._refs = { pick, title, pill, detail, metaTag, error, line, actions, stages };
+  const row = el('li', 'row job-card', box, pill, el('div', 'tx', titleRow, line), el('div', 'mini', ...stages), detail, actions);
+  row._refs = { pick, title, degradedBadge, pill, detail, metaTag, error, line, actions, stages };
   return row;
 }
 
@@ -656,14 +763,30 @@ function populateJobActions(
   actionsEl,
   job,
   onRefreshNeeded,
-  { isFirstPending = false, onOpenSaveAs = null, onOpenMux = null, onOpenCompare = null, onRetranslate = null, onRetryWithCurrent = null } = {}
+  {
+    isFirstPending = false,
+    onOpenSaveAs = null,
+    onOpenMux = null,
+    onOpenCompare = null,
+    onRetranslate = null,
+    onRetryWithCurrent = null,
+    onRetryJaOnly = null,
+  } = {}
 ) {
   actionsEl.textContent = '';
 
   const makeMoreBtn = (title) => {
     const btn = makeIconBtn('更多操作', 'more', (ev) => {
       ev.stopPropagation();
-      openJobMoreMenu(btn, job, { onRefreshNeeded, onOpenSaveAs, onOpenMux, onOpenCompare, onRetranslate, onRetryWithCurrent });
+      openJobMoreMenu(btn, job, {
+        onRefreshNeeded,
+        onOpenSaveAs,
+        onOpenMux,
+        onOpenCompare,
+        onRetranslate,
+        onRetryWithCurrent,
+        onRetryJaOnly,
+      });
     });
     btn.classList.add('job-more-btn');
     btn.title = title;
@@ -673,6 +796,7 @@ function populateJobActions(
   };
 
   if (job.status === 'done') {
+    const hideMoreForEmpty = isZeroCuesJob(job) && !job.archive_has_source;
     if (!isTextSourceJob(job)) {
       const btnPlay = makeIconBtn('播放', 'play', async () => {
         try {
@@ -690,7 +814,10 @@ function populateJobActions(
         showToast(err.message, 'error');
       }
     });
-    actionsEl.append(btnFolder, makeMoreBtn('重新导出或重新翻译'));
+    actionsEl.appendChild(btnFolder);
+    if (!hideMoreForEmpty) {
+      actionsEl.appendChild(makeMoreBtn('重新导出或重新翻译'));
+    }
   }
 
   if (job.status === 'failed' || job.status === 'cancelled' || job.status === 'export_failed') {
@@ -699,22 +826,37 @@ function populateJobActions(
     }
     const retryLabel = job.status === 'export_failed' ? '重试导出' : '重试';
     const btnRetry = makeBtn(retryLabel, '', async () => {
+      btnRetry.disabled = true;
       try {
         await requestJson(`/api/jobs/${encodeURIComponent(job.id)}/retry`, { method: 'POST' });
         if (onRefreshNeeded) onRefreshNeeded();
       } catch (err) {
+        btnRetry.disabled = false;
         showToast(err.message, 'error');
       }
     });
     btnRetry.title = job.status === 'export_failed' ? '' : describeJobOptions(job);
     actionsEl.appendChild(btnRetry);
-    if (job.status !== 'export_failed' && job.options) {
+    const hasRetryCurrent = job.status !== 'export_failed' && Boolean(job.options);
+    const hasRetryJaOnly = canRetryJaOnly(job);
+    if (hasRetryCurrent) {
       // Narrow windows have no room for this button and show the menu instead, see style.css.
-      const btnRetryCurrent = makeBtn(RETRY_CURRENT.label, 'job-retry-current', () => onRetryWithCurrent(job));
+      const btnRetryCurrent = makeBtn(RETRY_CURRENT.label, 'job-retry-current', async () => {
+        btnRetryCurrent.disabled = true;
+        try {
+          await onRetryWithCurrent(job);
+        } finally {
+          btnRetryCurrent.disabled = false;
+        }
+      });
       btnRetryCurrent.title = RETRY_CURRENT.title;
-      const btnMore = makeMoreBtn(RETRY_CURRENT.label);
+      actionsEl.appendChild(btnRetryCurrent);
+    }
+    if (hasRetryCurrent || hasRetryJaOnly) {
+      const btnMore = makeMoreBtn(hasRetryJaOnly ? '更多重试方式' : RETRY_CURRENT.label);
       btnMore.classList.add('job-retry-more');
-      actionsEl.append(btnRetryCurrent, btnMore);
+      if (hasRetryJaOnly) btnMore.classList.add('is-always');
+      actionsEl.appendChild(btnMore);
     }
   }
 
@@ -759,6 +901,12 @@ function describeProgress(job) {
   const pct = Math.round(Math.max(0, Math.min(100, Number(job.progress || 0))));
   if (job.status === 'done') {
     const cues = job.subtitle_cue_count;
+    if (isZeroCuesJob(job)) {
+      const emptyHint = job.archive_has_source
+        ? '当前模式无可导出字幕，未生成字幕文件'
+        : '未检测到有效对白，未生成字幕文件';
+      return [emptyHint, `耗时 ${formatDuration(job.duration_s)}`];
+    }
     return [cues !== null && cues !== undefined && `${cues} ${DOCUMENTS.has(exportFormat(job).ext) ? '段文本' : '条字幕'}`, `耗时 ${formatDuration(job.duration_s)}`].filter(Boolean);
   }
   // A second window can run a job of its own, which is then listed here with its stage.
@@ -779,7 +927,7 @@ function patchCard(card, job, isFirstPending, onRefreshNeeded, handlers) {
   card._job = job;
   card._isFirstPending = isFirstPending;
 
-  const { pick, title, metaTag, pill, detail, error, actions, percent, stages, line } = card._refs;
+  const { pick, title, degradedBadge, metaTag, pill, detail, error, actions, percent, stages, line } = card._refs;
   const pct = Math.max(0, Math.min(100, Number(job.progress || 0)));
 
   title.lang = 'ja';
@@ -789,6 +937,21 @@ function patchCard(card, job, isFirstPending, onRefreshNeeded, handlers) {
   pill.className = `status-pill ${job.status}`;
   pill.textContent = STATUS_TEXT[job.status] || job.status;
   card.dataset.status = job.status;
+
+  if (degradedBadge) {
+    const degraded = computeDegradedBadge(job);
+    degradedBadge.hidden = !degraded;
+    degradedBadge.className = `job-degraded-badge${degraded ? ` ${degraded.tone}` : ''}`;
+    degradedBadge.textContent = degraded ? degraded.text : '';
+    degradedBadge.title = degraded ? '查看可能缺失、不完整或建议复核的区间' : '';
+    degradedBadge.onclick =
+      degraded && typeof handlers.onShowDegraded === 'function'
+        ? (ev) => {
+            ev.stopPropagation();
+            handlers.onShowDegraded(job);
+          }
+        : null;
+  }
 
   const facts = jobMetaParts(job).join('，');
 
@@ -800,7 +963,8 @@ function patchCard(card, job, isFirstPending, onRefreshNeeded, handlers) {
     const failed = hasFailed(job);
     const parts = describeProgress(job);
     pick.setAttribute('aria-label', `选择 ${title.textContent}`);
-    setParts(detail, parts);
+    const empty = job.status === 'done' && isZeroCuesJob(job);
+    setParts(detail, empty ? [job.archive_has_source ? '无可导出字幕' : '未检测到对白', '未生成文件'] : parts);
     error.hidden = !failed;
     error.textContent = failed ? job.error || '处理失败' : '';
     stageGroups(job).forEach(({ name, state }, i) => {
@@ -818,7 +982,7 @@ function patchCard(card, job, isFirstPending, onRefreshNeeded, handlers) {
     ].filter(Boolean).join('\n');
   }
 
-  const actionKey = `${job.status}:${isFirstPending ? '1' : '0'}:${job.mode || ''}:${job.target_lang || ''}:${job.archive_available ? '1' : '0'}:${job.archive_has_translation ? '1' : '0'}:${isTextSourceJob(job) ? '1' : '0'}`;
+  const actionKey = `${job.status}:${isFirstPending ? '1' : '0'}:${job.mode || ''}:${job.target_lang || ''}:${job.job_kind || ''}:${job.options ? '1' : '0'}:${job.archive_available ? '1' : '0'}:${job.archive_has_translation ? '1' : '0'}:${job.archive_has_source ? '1' : '0'}:${job.generation_id ? '1' : '0'}:${isTextSourceJob(job) ? '1' : '0'}:${isAudioSourceJob(job) ? '1' : '0'}:${isZeroCuesJob(job) ? '0' : '1'}`;
   if (card.dataset.renderedStatus !== actionKey) {
     populateJobActions(actions, job, onRefreshNeeded, {
       isFirstPending,
@@ -827,6 +991,7 @@ function patchCard(card, job, isFirstPending, onRefreshNeeded, handlers) {
       onOpenCompare: handlers.onOpenCompare,
       onRetranslate: handlers.onRetranslate,
       onRetryWithCurrent: handlers.onRetryWithCurrent,
+      onRetryJaOnly: handlers.onRetryJaOnly,
     });
     card.dataset.renderedStatus = actionKey;
   }
@@ -894,7 +1059,8 @@ export function renderJobsView(state, onRefreshNeeded, handlers = {}) {
 
   const blockedHint = byId('update-blocked-hint');
   if (blockedHint) {
-    blockedHint.hidden = summary.unfinished === 0;
+    const inflight = Boolean(state.pausing) || summary.running + summary.cancelling + summary.queued > 0;
+    blockedHint.hidden = !inflight;
   }
 
   if (typeof document !== 'undefined' && document.title !== summary.windowTitle) {

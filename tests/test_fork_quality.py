@@ -36,6 +36,7 @@ def test_broken_speaker_tail_preserves_end_for_recovery(loop):
     assert [(s["start"], s["end"]) for s in result["segments"]] == [
         (0.18, 0.74), (2.94, 3.1), (7.98, 9.74), (9.84, 13.82),
     ]
+    assert result["degraded_ranges"] == [dict(start=0, end=14.25, empty=False, recovered_count=2)]
 
 
 @pytest.mark.parametrize("speakers, count", [("1111", 1), ("1212", 4)])
@@ -54,7 +55,12 @@ def test_repair_does_not_invent_missing_time_or_speech():
 
     out = SimpleNamespace(text="[1][S01]こんにちは[S02", truncated_at_cap=True)
     rows = _extract_segments_from_decode(out, 14.25, loop_detected=False)
-    assert rows[0]["end"] == 14.25
+    # No end timestamp to preserve. Use upstream's bounded estimate without inventing a second speaker.
+    assert len(rows) == 1 and rows[0]["start"] == 1
+    assert 1 < rows[0]["end"] < 14.25
+    assert rows == _extract_segments_from_decode(
+        SimpleNamespace(text=out.text, truncated_at_cap=False), 14.25, loop_detected=False,
+    )
     out.text = "[3.12][S02"
     assert not _extract_segments_from_decode(out, 14.25, loop_detected=False)
     chunk = SimpleNamespace(start_s=0, start_frame=0, duration_s=14.25)
@@ -72,11 +78,64 @@ def test_retry_keeps_prefix_and_uses_local_time():
         assert (a, b) == (1, 46)
         return {"segments": [dict(start=0, end=2, text="こんばんは"),
                              dict(start=2, end=5, text="行きましょう"),
+                             dict(start=6, end=8, text="  "),
                              dict(start=14, end=17, text="さようなら")]}
 
     recover_short_ranges(chunk, response, 90, decode, lambda _: None)
     assert response["segments"] == [prefix, dict(start=3, end=6, text="行きましょう")]
     assert response["degraded_ranges"] and response["used_enhanced_retry"]
+    assert response["degraded_ranges"] == [dict(start=0, end=15, empty=False, recovered_count=1)]
+
+
+def test_batch_retry_after_stream_before_strict_empty_check(tmp_path, monkeypatch):
+    from asr import worker
+    from core.gpu import GpuCoordinator, GpuDeviceInfo
+
+    ws = WorkspacePaths(tmp_path)
+    ws.ensure_runtime_dirs()
+    snap = SettingsManager(ws).current().with_overrides(ASR_PARALLEL=2, ASR_DEGRADED_TOLERANCE="strict")
+    mgr = worker.AsrWorkerManager(ws, gpu=GpuCoordinator())
+    wav = tmp_path / "input.wav"
+    wav.write_bytes(b"fake")
+    pair = SimpleNamespace(model_path=wav, mmproj_path=wav, model_sha256="a"*64, mmproj_sha256="b"*64)
+    gpu = GpuDeviceInfo(index=0, name="Test GPU", total_mb=16384, free_mb=14000, used_mb=2384, backend="vulkan")
+    monkeypatch.setattr(worker, "inspect_local_asr_pair", lambda *a, **kw: pair)
+    monkeypatch.setattr(worker, "ensure_llama_runtime", lambda *a, **kw: tmp_path)
+    monkeypatch.setattr(worker, "require_cuda_gpu", lambda **kw: gpu)
+    monkeypatch.setattr(mgr, "_schedule_idle_shutdown", lambda *a: None)
+    events = []
+
+    def load(*args, **kwargs):
+        mgr._loaded_parallel = 2
+        return SimpleNamespace(poll=lambda: None)
+
+    def batch(proc, payload, *, on_chunk_done, **kwargs):
+        on_chunk_done(dict(item_id=1, segments=[], degraded_ranges=[
+            dict(start=5, end=20, reason="loop_detected", empty=True)
+        ]))
+        on_chunk_done(dict(item_id=0, segments=[]))
+        events.append("batch_done")
+        return dict(ok=True)
+
+    def retry(proc, payload, **kwargs):
+        assert events == ["batch_done"]
+        assert (payload["start_frame"], payload["end_frame"]) == (60 * 16000, 105 * 16000)
+        events.append("retry")
+        return dict(ok=True, segments=[dict(start=7, end=10, text="行きましょう")])
+
+    monkeypatch.setattr(mgr, "_ensure_worker_loaded", load)
+    monkeypatch.setattr(mgr, "_send_batch_command", batch)
+    monkeypatch.setattr(mgr, "_send_command", retry)
+    chunks = [
+        worker.AudioChunkSpec(i, i*60, (i+1)*60, wav, f"h{i}", 60,
+                              start_frame=i*960000, end_frame=(i+1)*960000)
+        for i in range(2)
+    ]
+    degraded = []
+    rows = mgr.transcribe_chunks(chunks, snap, out_degraded_ranges=degraded)
+    assert events == ["batch_done", "retry"]
+    assert [(r["start"], r["end"]) for r in rows] == [(67, 70)]
+    assert degraded == [dict(start=65, end=80, reason="loop_detected", empty=False, recovered_count=1)]
 
 
 @pytest.mark.parametrize("text", ["うん" * 10, "字幕翻訳", "え"])
@@ -163,7 +222,7 @@ def test_sakura_memory_plan(tmp_path, monkeypatch):
 
     geom = replace(vram.DEFAULT_HYMT3_GEOMETRY, weights_mib=11560, n_layer=40, sakura=True)
     monkeypatch.setattr(vram, "inspect_gguf_geometry", lambda p: geom)
-    device = SimpleNamespace(backend="cuda", index=0, total_mb=16303, free_mb=11590)
+    device = SimpleNamespace(backend="cuda", index=0, runtime_name="CUDA0", total_mb=16303, free_mb=11590)
     plan = vram.plan_llama_vram(tmp_path, {}, device=device)
     assert plan.auto_fit and plan.parallel == 1
     device.free_mb = 15000

@@ -39,6 +39,10 @@ GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/jaykwok/jav-sub/releas
 PYPI_UV_JSON_URL = "https://pypi.org/pypi/uv/json"
 PYPI_PROBE_HOST_URL = "https://pypi.org/simple/"
 CN_PYPI_SIMPLE_URL = "https://pypi.tuna.tsinghua.edu.cn/simple"
+CN_PYPI_SIMPLE_MIRRORS = (
+    CN_PYPI_SIMPLE_URL,
+    "https://mirrors.cloud.tencent.com/pypi/simple",
+)
 CN_PYPI_UV_SIMPLE_URL = "https://pypi.tuna.tsinghua.edu.cn/simple/uv/"
 CN_PYTHON_INSTALL_MIRRORS = (
     "https://mirror.nju.edu.cn/github-release/astral-sh/python-build-standalone/",
@@ -294,7 +298,7 @@ def read_local_version(base: Path = ROOT) -> str:
             return m.group(1).strip()
     except OSError:
         pass
-    return "1.1.20"
+    return "1.1.23"
 
 
 def _user_agent(base: Path = ROOT) -> str:
@@ -860,22 +864,30 @@ def _sync_environment_with_cn_mirror(
             if not venv_ok:
                 raise RuntimeError("通过国内镜像准备 Python 运行时失败")
 
-        install_cmd = [
-            str(uv_exe),
-            "pip",
-            "install",
-            "--python",
-            str(venv_python_exe(base)),
-            "--require-hashes",
-            "--default-index",
-            CN_PYPI_SIMPLE_URL,
-            *no_cache_args,
-            "-r",
-            str(req_path),
-        ]
-        inst_res = subprocess.run(install_cmd, cwd=str(base), env=env, **sync_kw)
-        if inst_res.returncode != 0:
-            raise RuntimeError(f"国内镜像安装依赖失败 (退出码 {inst_res.returncode})")
+        pypi_candidates: tuple[str, ...] = (*CN_PYPI_SIMPLE_MIRRORS, "")
+        last_rc = 1
+        for idx, index_url in enumerate(pypi_candidates):
+            install_cmd = [
+                str(uv_exe),
+                "pip",
+                "install",
+                "--python",
+                str(venv_python_exe(base)),
+                "--require-hashes",
+                *(("--default-index", index_url) if index_url else ()),
+                *no_cache_args,
+                "-r",
+                str(req_path),
+            ]
+            inst_res = subprocess.run(install_cmd, cwd=str(base), env=env, **sync_kw)
+            last_rc = int(inst_res.returncode)
+            if last_rc == 0:
+                break
+            if idx + 1 < len(pypi_candidates):
+                next_label = "备用国内 PyPI 镜像" if pypi_candidates[idx + 1] else "官方 PyPI"
+                print(f"当前 PyPI 镜像安装依赖失败，自动回退至{next_label}...", flush=True)
+        else:
+            raise RuntimeError(f"国内镜像与官方源安装依赖均失败 (退出码 {last_rc})")
     finally:
         req_path.unlink(missing_ok=True)
 
@@ -1280,7 +1292,7 @@ def _has_unfinished_jobs_in_db(base: Path) -> bool:
     try:
         conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
         row = conn.execute(
-            "SELECT 1 FROM jobs WHERE status IN ('queued', 'running', 'cancelling', 'paused') LIMIT 1"
+            "SELECT 1 FROM jobs WHERE status IN ('queued', 'running', 'cancelling') LIMIT 1"
         ).fetchone()
         return row is not None
     except sqlite3.OperationalError as exc:
@@ -1292,6 +1304,69 @@ def _has_unfinished_jobs_in_db(base: Path) -> bool:
     finally:
         if conn is not None:
             conn.close()
+
+
+def _safe_print_cli(text: str) -> None:
+    try:
+        print(text, flush=True)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+        safe = text.encode(enc, errors="replace").decode(enc, errors="replace")
+        print(safe, flush=True)
+
+
+def _format_release_notes_for_cli(raw_notes: str) -> str:
+    cleaned = str(raw_notes or "").replace("\r\n", "\n").strip()
+    if not cleaned:
+        return ""
+
+    def _strip_inline(s: str) -> str:
+        s = re.sub(r"`([^`\n]+)`", r"\1", s)
+        s = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", s)
+        return s
+
+    out: list[str] = []
+    for raw_line in cleaned.split("\n"):
+        line = raw_line.strip()
+        if not line:
+            if out and out[-1] != "":
+                out.append("")
+            continue
+        if re.fullmatch(r"-{3,}", line):
+            continue
+        m_h3 = re.match(r"^###\s+(.+)$", line)
+        if m_h3:
+            if out and out[-1] != "":
+                out.append("")
+            out.append(f"[{_strip_inline(m_h3.group(1).strip())}]")
+            continue
+        m_h2 = re.match(r"^#{1,2}\s+(.+)$", line)
+        if m_h2:
+            heading = _strip_inline(m_h2.group(1).strip())
+            if not out and heading == "本次更新":
+                continue
+            if out and out[-1] != "":
+                out.append("")
+            out.append(f"[{heading}]")
+            continue
+        m_bullet = re.match(r"^[-*·]\s+(.+)$", line)
+        if m_bullet:
+            out.append(f"  - {_strip_inline(m_bullet.group(1).strip())}")
+            continue
+        out.append(f"  {_strip_inline(line)}")
+    while out and out[-1] == "":
+        out.pop()
+    return "\n".join(out)
+
+
+def _print_cli_release_notes(version: str, raw_notes: str) -> bool:
+    formatted = _format_release_notes_for_cli(raw_notes)
+    if not formatted:
+        return False
+    _safe_print_cli(f"\n--- v{version} 更新内容 ---")
+    _safe_print_cli(formatted)
+    _safe_print_cli("------------------------\n")
+    return True
 
 
 def run_cli_online_update(
@@ -1308,7 +1383,7 @@ def run_cli_online_update(
         print("请先关闭正在运行的 jav-sub 窗口后再执行 --update。", file=sys.stderr)
         return 1
     if _has_unfinished_jobs_in_db(base):
-        print("队列中仍有未结束的任务，请完成或取消后再更新。", file=sys.stderr)
+        print("队列中仍有运行中或排队中的任务，请等待完成或先在界面点击「全部暂停」后再更新。", file=sys.stderr)
         return 1
 
     cur_ver = read_local_version(base)
@@ -1331,8 +1406,10 @@ def run_cli_online_update(
         return 0
 
     remote_ver = f"{remote_sem[0]}.{remote_sem[1]}.{remote_sem[2]}"
+    print(f"发现新版本 v{remote_ver}（当前 v{cur_ver}）", flush=True)
+    notes_printed = _print_cli_release_notes(remote_ver, str(rel.get("body") or ""))
     if not yes and sys.stdin and sys.stdin.isatty():
-        print(f"发现新版本 v{remote_ver}，是否立即下载并升级？[Y/n]: ", end="", flush=True)
+        print("是否立即下载并升级？[Y/n]: ", end="", flush=True)
         ans = sys.stdin.readline().strip().lower()
         if ans not in ("", "y", "yes"):
             print("已取消升级。")
@@ -1478,6 +1555,16 @@ def run_cli_online_update(
     if out_applied is not None:
         out_applied.append(True)
     print(f"已成功升级至 v{remote_ver}。", flush=True)
+    if not notes_printed:
+        bundled_notes_path = base / "src" / "web" / "static" / "release-notes.md"
+        try:
+            if bundled_notes_path.is_file():
+                _print_cli_release_notes(
+                    remote_ver,
+                    bundled_notes_path.read_text(encoding="utf-8"),
+                )
+        except (OSError, UnicodeError):
+            pass
     return 0
 
 
@@ -1568,16 +1655,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
-        if (ROOT / "tmp" / "updates" / PENDING_UPDATE_NAME).is_file():
-            _ensure_interactive_console()
-        if apply_pending_update_if_present(ROOT) == "applied":
-            if args.install_only:
-                return 0
-            _release_allocated_console()
-            return relaunch_clean_executable(ROOT, raw_args)
-
-        sweep_upgrade_leftovers(ROOT)
-
+        # Never install a pending upstream package left by an older build.
         cfg = read_saved_config(ROOT)
         proxy = resolve_effective_proxy(args.proxy, cfg)
         if args.proxy.strip():
@@ -1625,13 +1703,6 @@ def main(argv: list[str] | None = None) -> int:
                 cwd=str(ROOT),
                 **_no_window_kwargs(),
             )
-        if rc == RESTART_FOR_UPDATE_EXIT_CODE:
-            if not args.no_window:
-                _ensure_interactive_console()
-            if apply_pending_update_if_present(ROOT) == "applied":
-                _release_allocated_console()
-                return relaunch_clean_executable(ROOT, raw_args)
-            return 0
         if rc != 0 and FROZEN:
             if not args.no_window:
                 _ensure_interactive_console()

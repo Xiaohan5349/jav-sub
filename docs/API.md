@@ -65,7 +65,8 @@
 # --on-exists: overwrite | skip | rename（已有文件默认自动编号另存）
 .\jav-sub-cli.cmd run sample-a.mp4 --mode bilingual --on-exists skip --json
 
-# 递归扫描目录中全部音视频，预演执行计划后再正式运行（支持 --set AUDIO_PREFETCH_CONCURRENCY=2 叠加云盘/NAS 多路音频预取）
+# 递归扫描目录中全部音视频，预演执行计划后再正式运行
+# 支持 --set AUDIO_PREFETCH_CONCURRENCY=2 叠加云盘/NAS 预取；多卡主机默认按统一 FIFO 队列并行执行，可用 --set GPU_MAX_WORKERS=1 限制单卡；大量连续非对白影片可用 --set ASR_DEGRADED_TOLERANCE=relaxed 放宽异常空段容错
 .\jav-sub-cli.cmd run D:\media\batch --recursive --output-dir D:\subs --dry-run --json
 .\jav-sub-cli.cmd run D:\media\batch --recursive --output-dir D:\subs --on-exists skip --json
 
@@ -153,8 +154,13 @@
 .\jav-sub-cli.cmd jobs retranslate <job_id> --mode zh --target-lang English --json
 
 # 重试默认沿用入队快照。指定后端、目标语言或模型等覆盖参数时，使用当前设置与指定参数。导出失败直接复用归档。
+# 重试保留原队列顺序。--failed 批量处理失败和导出失败任务，--mode 切换输出模式（导出失败不能切换）。
 .\jav-sub-cli.cmd jobs retry <job_id> --dry-run --json
 .\jav-sub-cli.cmd jobs retry <job_id> --json
+.\jav-sub-cli.cmd jobs retry <job_id> --mode ja_only --dry-run --json
+.\jav-sub-cli.cmd jobs retry <job_id> --mode ja_only --json
+.\jav-sub-cli.cmd jobs retry --failed --dry-run --json
+.\jav-sub-cli.cmd jobs retry --failed --json
 
 # 删除单条已结束任务记录，或批量清除全部已结束任务记录（不删除已导出字幕与内部归档）
 .\jav-sub-cli.cmd jobs delete <job_id> --json
@@ -227,7 +233,8 @@
 | `POST /api/jobs/{job_id}/mux` | 基于内部归档启动单槽后台 MKV 软字幕封装（音视频零重编码，支持 `zh` / `bilingual` / `ja_only` / `dual`） |
 | `GET /api/mux/status` / `POST /api/mux/cancel` | 查询当前 MKV 封装进度状态或取消进行中的封装 |
 | `POST /api/jobs/{job_id}/retranslate` | 基于内部归档跳过识别，按当前翻译设置新建重译任务 |
-| `POST /api/jobs/{job_id}/retry` | 重试失败、导出失败或已取消的任务 |
+| `POST /api/jobs/retry-failed` | 默认重试全部失败和导出失败任务。传 `runs`（任务 ID 到运行 ID 的映射）仅重试选中项，可含已取消任务。跳过已变化项，按原队列顺序处理。可选 `mode`、`use_current_settings` 同下 |
+| `POST /api/jobs/{job_id}/retry` | 默认沿用入队快照与队列顺序。`use_current_settings: true` 改用当前设置，导出失败始终复用归档。`mode` 可选 `zh`、`bilingual`、`ja_only`。从仅原文切回翻译时沿用识别设置，按当前配置新建翻译快照 |
 | `POST /api/jobs/{job_id}/move-next` | 将排队中或已暂停的任务提前到队首 |
 | `POST /api/jobs/pause-all` / `POST /api/jobs/resume-all` | 批量暂停或恢复队列 |
 | `DELETE /api/jobs/{job_id}` | 取消进行中/排队中/已暂停任务，或删除已结束任务记录 |
@@ -287,6 +294,9 @@
 | `subtitle_cue_count` | integer \| null | 导出字幕条数 |
 | `archive_available` | boolean | 内部双语归档当前是否可用于读取、重导出或重译 |
 | `archive_has_translation` | boolean | 内部归档是否包含译文 |
+| `asr_degraded_count` | integer | 归档记录中未完全恢复的语音识别异常区间总数；含部分补入，旧归档若无汇总则从双语归档读取并缓存 |
+| `review_count` | integer | 复核清单总数，包含异常区间和重复、时长、长空档等独立提示 |
+| `asr_degraded_empty_count` | integer | 上述异常区间中未产出有效字幕的数量；Web 任务卡片据此仅在异常任务上显示降级徽标，点开可查看区间时间轴并复制清单 |
 | `error_code` / `error` | string | 失败时的错误码与说明 |
 
 > **关于 `generation_id` 与判重约定**
@@ -329,7 +339,7 @@
      }
      ```
    - 任务删除时携带 `"stage": "deleted"` 与 `"deleted": true`。
-   - 队列重排 / 批量提交 / 批量暂停恢复 / 清除已结束时推送 `stage: "reordered" | "submitted_batch" | "paused_all" | "resumed_all" | "cleared_finished"`（不附带单个 `job`，客户端可按需调用 `GET /api/jobs` 同步）。
+   - 队列重排 / 批量提交 / 批量暂停恢复 / 批量重试失败 / 清除已结束时推送 `stage: "reordered" | "submitted_batch" | "paused_all" | "resumed_all" | "retried_failed" | "cleared_finished"`（不附带单个 `job`，客户端可按需调用 `GET /api/jobs` 同步）。
 3. **其他事件**：`kind: "log"`（实时日志）、`kind: "gpu"`、`kind: "mux"`（MKV 无损软字幕封装进度与结果）、`kind: "update"`、`kind: "model_update"`、`kind: "storage"`。
 
 ### 断线恢复与防丢事件做法
@@ -368,6 +378,7 @@ GET /api/jobs/{job_id}/subtitles
   "has_translation": true,
   "asr_degraded": false,
   "asr_degraded_ranges": [],
+  "review_ranges": [],
   "cue_count": 2,
   "exported_cue_count": 2,
   "cues": [
@@ -408,7 +419,8 @@ GET /api/jobs/{job_id}/subtitles
 | `target_lang` | string | 目标语言名称 |
 | `has_translation` | boolean | 归档中是否包含有效译文 |
 | `asr_degraded` | boolean | 是否存在经细分与重试后仍未完全恢复的语音识别异常区间（正常任务或不含该元数据的历史归档返回 `false`） |
-| `asr_degraded_ranges` | array | 语音识别异常区间列表，每项包含 `start` / `end`（相对整片起点的秒数）、`reason`（`loop_detected` 或 `truncated_at_cap`）与 `empty`（`true` 表示该区间未产出有效字幕，`false` 表示保留了部分结果但可能不完整）；历史归档未记录该元数据时返回 `[]` 且无法追溯此前的异常；基于降级任务重新翻译时会继承该记录 |
+| `asr_degraded_ranges` | array | 语音识别异常区间列表，每项包含 `start` / `end`（相对整片起点的秒数）、`reason`（`loop_detected` 或 `truncated_at_cap`）与 `empty`（`true` 表示该区间未产出有效字幕，`false` 表示保留了部分结果但可能不完整）；历史归档未记录该元数据时返回 `[]` 且无法追溯此前的异常；重新翻译时继承。部分补入时附带 `recovered_count`，保留完整区间并设 `empty=false` |
+| `review_ranges` | array | 统一复核提示。每项包含 `start`、`end` 及中文 `reason`。容错只计算识别异常空段 |
 | `cue_count` | integer | `cues` 数组总条数 |
 | `exported_cue_count` | integer | `exported == true` 的条数 |
 | `cues[].id` | integer | 当前版本内从 `0` 开始的句子序号 |

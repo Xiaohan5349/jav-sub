@@ -179,15 +179,23 @@ def split_long_japanese_sentence(
     if len(src) <= max_chars and duration_s <= max_duration_s:
         return [src]
 
+    extreme_dur = max_duration_s > 0 and duration_s > max_duration_s * 3.0
+    fallback_hard_max = max(48, int(max_chars) * 2) if extreme_dur else hard_max
+    fallback_target = max_chars if extreme_dur else max_chars * 2
+
     char_chunks = max(1, (len(src) + max_chars - 1) // max_chars)
     dur_chunks = max(1, math.ceil(duration_s / max_duration_s)) if max_duration_s > 0 else 1
     target_parts = max(char_chunks, dur_chunks)
     if target_parts <= 1:
-        return _force_split_extreme_piece(src, hard_max_chars=hard_max, target_chars=max_chars * 2)
+        return _force_split_extreme_piece(
+            src, hard_max_chars=fallback_hard_max, target_chars=fallback_target
+        )
 
     cands = _clause_cut_candidates(src)
     if not cands:
-        return _force_split_extreme_piece(src, hard_max_chars=hard_max, target_chars=max_chars * 2)
+        return _force_split_extreme_piece(
+            src, hard_max_chars=fallback_hard_max, target_chars=fallback_target
+        )
 
     # Greedily pick balanced clause cuts closest to ideal equal-length milestones.
     ideal_step = len(src) / float(target_parts)
@@ -207,7 +215,9 @@ def split_long_japanese_sentence(
         last_cut = best
 
     if not chosen:
-        return _force_split_extreme_piece(src, hard_max_chars=hard_max, target_chars=max_chars * 2)
+        return _force_split_extreme_piece(
+            src, hard_max_chars=fallback_hard_max, target_chars=fallback_target
+        )
 
     points = [0, *chosen, len(src)]
     raw_parts = [
@@ -218,7 +228,9 @@ def split_long_japanese_sentence(
     bounded: list[str] = []
     for part in raw_parts:
         bounded.extend(
-            _force_split_extreme_piece(part, hard_max_chars=hard_max, target_chars=max_chars * 2)
+            _force_split_extreme_piece(
+                part, hard_max_chars=fallback_hard_max, target_chars=fallback_target
+            )
         )
     return bounded
 

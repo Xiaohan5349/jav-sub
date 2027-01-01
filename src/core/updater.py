@@ -32,6 +32,7 @@ from core.paths import (
     WorkspacePaths,
     default_paths,
     read_app_version,
+    read_bundled_release_notes,
     sha256_file as _stream_sha256,
     write_bytes_atomic,
     write_json_atomic,
@@ -239,6 +240,154 @@ def verify_staged_manifest(staged_dir: Path, manifest: dict[str, Any]) -> list[s
     return indexed_files
 
 
+def _read_version_state_file(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _with_optional_gate(gate_holder: Any | None):
+    if gate_holder is not None and hasattr(gate_holder, "gate_lock"):
+        try:
+            return gate_holder.gate_lock(timeout_s=2.0)
+        except Exception:
+            pass
+    from contextlib import nullcontext
+
+    return nullcontext()
+
+
+def reconcile_startup_version_state(
+    paths: WorkspacePaths,
+    current_version: str,
+    *,
+    had_prior_workspace: bool = False,
+    has_notes: bool = True,
+    gate_holder: Any | None = None,
+) -> tuple[bool, str]:
+    """Compare `current_version` against `cache/web/version-state.json` and return `(show_whats_new, previous_version)`.
+
+    - Fresh install (`version-state.json` absent and no prior `state.db` / `outputs/`): marks current
+      version acknowledged immediately and returns `(False, "")`.
+    - First upgrade from `<= v1.1.21` (`version-state.json` absent but workspace already existed):
+      returns `(has_notes, "")` without guessing the old version.
+    - Subsequent upgrade (`current_version > last_started_version`): returns `(has_notes, last_started_version)`.
+    - Same version restart: shows only if still unacknowledged.
+    - Downgrade: resets acknowledged version to current and never shows "upgraded".
+    """
+    cur_ver = str(current_version or "").strip()
+    cur_tuple = parse_strict_semver(cur_ver)
+    state_path = paths.version_state_path
+    show = False
+    prev_version = ""
+
+    def _persist(payload: dict[str, str]) -> None:
+        try:
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            write_json_atomic(state_path, payload)
+        except OSError:
+            logger.debug("Unable to persist %s", state_path, exc_info=True)
+
+    try:
+        with _with_optional_gate(gate_holder):
+            file_exists = state_path.is_file()
+            existing = _read_version_state_file(state_path) if file_exists else None
+            if not file_exists:
+                if had_prior_workspace and cur_tuple is not None:
+                    show = bool(has_notes)
+                    prev_version = ""
+                    _persist(
+                        {
+                            "last_started_version": cur_ver,
+                            "last_acknowledged_version": "",
+                            "pending_previous_version": "",
+                        }
+                    )
+                else:
+                    _persist(
+                        {
+                            "last_started_version": cur_ver,
+                            "last_acknowledged_version": cur_ver,
+                            "pending_previous_version": "",
+                        }
+                    )
+                return (show, prev_version)
+
+            if existing is None:
+                _persist(
+                    {
+                        "last_started_version": cur_ver,
+                        "last_acknowledged_version": cur_ver,
+                        "pending_previous_version": "",
+                    }
+                )
+                return (False, "")
+
+            last_started = str(existing.get("last_started_version") or "").strip()
+            last_ack = str(existing.get("last_acknowledged_version") or "").strip()
+            pending_prev = str(existing.get("pending_previous_version") or "").strip()
+            started_tuple = parse_strict_semver(last_started)
+            ack_tuple = parse_strict_semver(last_ack)
+
+            if cur_tuple is not None and started_tuple is not None and cur_tuple > started_tuple:
+                show = bool(has_notes)
+                prev_version = last_started
+                _persist(
+                    {
+                        "last_started_version": cur_ver,
+                        "last_acknowledged_version": last_ack,
+                        "pending_previous_version": last_started,
+                    }
+                )
+            elif cur_tuple is not None and last_started == cur_ver:
+                already_ack = ack_tuple is not None and ack_tuple >= cur_tuple
+                if not already_ack:
+                    show = bool(has_notes)
+                    prev_version = pending_prev if parse_strict_semver(pending_prev) else ""
+            else:
+                _persist(
+                    {
+                        "last_started_version": cur_ver,
+                        "last_acknowledged_version": cur_ver,
+                        "pending_previous_version": "",
+                    }
+                )
+    except Exception:
+        logger.debug("Startup version-state check skipped", exc_info=True)
+        return (False, "")
+
+    return (show, prev_version)
+
+
+def acknowledge_version_state(
+    paths: WorkspacePaths,
+    current_version: str,
+    *,
+    gate_holder: Any | None = None,
+) -> bool:
+    cur_ver = str(current_version or "").strip()
+    state_path = paths.version_state_path
+    try:
+        with _with_optional_gate(gate_holder):
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            write_json_atomic(
+                state_path,
+                {
+                    "last_started_version": cur_ver,
+                    "last_acknowledged_version": cur_ver,
+                    "pending_previous_version": "",
+                },
+            )
+        return True
+    except Exception as exc:
+        logger.warning("Failed persisting acknowledged version state (%s): %s", state_path, exc)
+        return False
+
+
 class UpdateManager:
     """Manages online release checks, verified staging, and restart handoff."""
 
@@ -252,12 +401,15 @@ class UpdateManager:
         on_ready_to_restart: Callable[[], None] | None = None,
         release_api_url: str = "",
         release_latest_page_url: str = "",
+        had_prior_workspace: bool = False,
+        gate_holder: Any | None = None,
     ) -> None:
         self.paths = paths or default_paths()
         self.settings = settings or SettingsManager(self.paths)
         self.event_bus = event_bus
         self._can_apply = can_apply or (lambda: (True, ""))
         self._on_ready_to_restart = on_ready_to_restart
+        self._gate_holder = gate_holder
         self.release_api_url = (
             release_api_url
             or os.getenv("JAV_SUB_RELEASE_API_URL", "").strip()
@@ -268,10 +420,23 @@ class UpdateManager:
             if release_latest_page_url.strip()
             else (GITHUB_RELEASES_LATEST_PAGE_URL if self.release_api_url == GITHUB_LATEST_RELEASE_URL else "")
         )
+        current_ver = read_app_version(self.paths.root)
+        self._current_release_notes = read_bundled_release_notes(self.paths.root)
+        self._current_release_url = ""  # Bundled notes describe SubSakura, not an upstream installer.
+        wn_show, wn_prev = reconcile_startup_version_state(
+            self.paths,
+            current_ver,
+            had_prior_workspace=had_prior_workspace,
+            has_notes=bool(self._current_release_notes),
+            gate_holder=gate_holder,
+        )
         self._lock = threading.Lock()
+        self._check_seq = 0
         self._cancel_event: threading.Event | None = None
+        self._whats_new_show = wn_show
+        self._whats_new_prev_version = wn_prev
         self._state: dict[str, Any] = {
-            "current_version": read_app_version(self.paths.root),
+            "current_version": current_ver,
             "latest_version": "",
             "update_available": False,
             "is_git_checkout": (self.paths.root / ".git").exists(),
@@ -294,11 +459,48 @@ class UpdateManager:
         with self._lock:
             return self._state["state"] in ("downloading", "ready")
 
+    def _sync_whats_new_acknowledged_from_disk(self, current_ver: str) -> bool:
+        cur_tuple = parse_strict_semver(current_ver)
+        if cur_tuple is None:
+            return False
+        existing = _read_version_state_file(self.paths.version_state_path)
+        if not existing:
+            return False
+        ack_tuple = parse_strict_semver(str(existing.get("last_acknowledged_version") or ""))
+        return ack_tuple is not None and ack_tuple >= cur_tuple
+
+    def acknowledge_whats_new(self) -> dict[str, Any]:
+        with self._lock:
+            current_ver = str(self._state["current_version"])
+            self._whats_new_show = False
+            self._whats_new_prev_version = ""
+        acknowledge_version_state(self.paths, current_ver, gate_holder=self._gate_holder)
+        self._emit()
+        return self.status()
+
     def status(self) -> dict[str, Any]:
         snap = self.settings.current()
         with self._lock:
             out = dict(self._state)
+            wn_show = self._whats_new_show
+            wn_prev = self._whats_new_prev_version
+        current_ver = str(out["current_version"])
+        if wn_show and self._sync_whats_new_acknowledged_from_disk(current_ver):
+            with self._lock:
+                self._whats_new_show = False
+                self._whats_new_prev_version = ""
+            wn_show = False
+            wn_prev = ""
         out["auto_check_enabled"] = not bool(snap.get("JAV_SUB_DISABLE_UPDATE_CHECK", False))
+        out["current_release_notes"] = self._current_release_notes
+        out["current_release_url"] = self._current_release_url
+        out["whats_new"] = {
+            "show": bool(wn_show and self._current_release_notes),
+            "version": current_ver,
+            "previous_version": wn_prev,
+            "notes": self._current_release_notes,
+            "release_url": self._current_release_url,
+        }
         return out
 
     def start_background_check_if_enabled(self) -> None:
@@ -354,16 +556,30 @@ class UpdateManager:
     def check_for_updates(self) -> dict[str, Any]:
         with self._lock:
             if self._state["state"] in ("downloading", "ready"):
-                return dict(self._state)
-            self._state["state"] = "checking"
-            self._state["message"] = "正在检查新版本..."
-            self._state["error_detail"] = ""
+                in_progress = True
+                seq = self._check_seq
+            else:
+                in_progress = False
+                self._check_seq += 1
+                seq = self._check_seq
+                self._state["state"] = "checking"
+                self._state["message"] = "正在检查新版本..."
+                self._state["error_detail"] = ""
+        if in_progress:
+            return self.status()
         self._emit()
 
         snap = self.settings.current()
         current_ver = read_app_version(self.paths.root)
         current_tuple = parse_strict_semver(current_ver) or (0, 0, 0)
         fallback_note = ""
+
+        def _commit_if_current(updates: dict[str, Any]) -> bool:
+            with self._lock:
+                if self._check_seq != seq or self._state["state"] in ("downloading", "ready"):
+                    return False
+                self._state.update(updates)
+                return True
 
         try:
             if not is_allowed_release_url(self.release_api_url):
@@ -387,29 +603,31 @@ class UpdateManager:
                     data = resp.json()
 
             if not isinstance(data, dict) or data.get("draft") or data.get("prerelease"):
-                with self._lock:
-                    self._state.update(
-                        state="up_to_date",
-                        current_version=current_ver,
-                        update_available=False,
-                        error_detail="",
-                        message=f"当前已是最新版本 (v{current_ver})",
-                    )
-                self._emit()
+                if _commit_if_current(
+                    {
+                        "state": "up_to_date",
+                        "current_version": current_ver,
+                        "update_available": False,
+                        "error_detail": "",
+                        "message": f"当前已是最新版本 (v{current_ver})",
+                    }
+                ):
+                    self._emit()
                 return self.status()
 
             tag = str(data.get("tag_name") or "").strip()
             remote_tuple = parse_strict_semver(tag)
             if remote_tuple is None:
-                with self._lock:
-                    self._state.update(
-                        state="up_to_date",
-                        current_version=current_ver,
-                        update_available=False,
-                        error_detail="",
-                        message=f"当前已是最新稳定版 (v{current_ver})",
-                    )
-                self._emit()
+                if _commit_if_current(
+                    {
+                        "state": "up_to_date",
+                        "current_version": current_ver,
+                        "update_available": False,
+                        "error_detail": "",
+                        "message": f"当前已是最新稳定版 (v{current_ver})",
+                    }
+                ):
+                    self._emit()
                 return self.status()
 
             remote_ver = f"{remote_tuple[0]}.{remote_tuple[1]}.{remote_tuple[2]}"
@@ -434,36 +652,40 @@ class UpdateManager:
                 if via_redirect
                 else f"发现新版本 v{remote_ver}"
             )
-            with self._lock:
-                self._state.update(
-                    current_version=current_ver,
-                    latest_version=remote_ver,
-                    update_available=available,
-                    state="available" if available else "up_to_date",
-                    message=avail_msg if available else f"当前已是最新版本 (v{current_ver})",
-                    error_detail="",
-                    release_notes=str(data.get("body") or "").strip(),
-                    html_url=str(data.get("html_url") or ""),
-                    download_url=str(zip_asset.get("browser_download_url") or ""),
-                    sha256_url=str(sha_asset.get("browser_download_url") or ""),
-                    light_download_url=str(light_zip_asset.get("browser_download_url") or ""),
-                    light_sha256_url=str(light_sha_asset.get("browser_download_url") or ""),
-                    light_expected_sha256=light_digest_sha,
-                    manifest_url=str(man_asset.get("browser_download_url") or ""),
-                    expected_sha256=digest_sha,
-                )
-            self._emit()
+            if _commit_if_current(
+                {
+                    "current_version": current_ver,
+                    "latest_version": remote_ver,
+                    "update_available": available,
+                    "state": "available" if available else "up_to_date",
+                    "message": avail_msg if available else f"当前已是最新版本 (v{current_ver})",
+                    "error_detail": "",
+                    "release_notes": str(data.get("body") or "").strip(),
+                    "html_url": str(data.get("html_url") or ""),
+                    "download_url": str(zip_asset.get("browser_download_url") or ""),
+                    "sha256_url": str(sha_asset.get("browser_download_url") or ""),
+                    "light_download_url": str(light_zip_asset.get("browser_download_url") or ""),
+                    "light_sha256_url": str(light_sha_asset.get("browser_download_url") or ""),
+                    "light_expected_sha256": light_digest_sha,
+                    "manifest_url": str(man_asset.get("browser_download_url") or ""),
+                    "expected_sha256": digest_sha,
+                }
+            ):
+                self._emit()
             return self.status()
         except Exception as exc:
             msg, detail = format_network_error(exc, action="检查更新")
             with self._lock:
-                self._state.update(
-                    state="error",
-                    message=msg,
-                    error_detail=f"{detail}{fallback_note}",
-                    html_url=self._state.get("html_url") or GITHUB_RELEASES_PAGE_URL,
-                )
-            self._emit()
+                stale = self._check_seq != seq or self._state["state"] in ("downloading", "ready")
+                if not stale:
+                    self._state.update(
+                        state="error",
+                        message=msg,
+                        error_detail=f"{detail}{fallback_note}",
+                        html_url=self._state.get("html_url") or GITHUB_RELEASES_PAGE_URL,
+                    )
+            if not stale:
+                self._emit()
             return self.status()
 
     def cancel_download(self) -> dict[str, Any]:
@@ -493,6 +715,7 @@ class UpdateManager:
             if not dl_url or not man_url:
                 raise AppError("MISSING_RELEASE_ASSETS", "该发行版缺少完整的升级压缩包或校验清单。")
             cancel_ev = threading.Event()
+            self._check_seq += 1
             self._cancel_event = cancel_ev
             self._state["state"] = "downloading"
             self._state["progress"] = 1.0

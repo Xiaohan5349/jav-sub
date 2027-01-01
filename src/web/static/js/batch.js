@@ -6,14 +6,22 @@ import { closeJobMoreMenu, openMenu } from './jobs.js';
 
 const WAITING = new Set(['queued', 'paused']);
 const hasText = (job) => (job.status === 'export_failed' ? job.mode !== 'ja_only' : Boolean(job.archive_has_translation));
+const isEmptyDone = (j) =>
+  j.status === 'done' &&
+  j.subtitle_cue_count !== null &&
+  j.subtitle_cue_count !== undefined &&
+  Number(j.subtitle_cue_count) === 0 &&
+  !j.archive_has_source;
 
 /** Which of the chosen tasks an action is for. */
 export const APPLIES = {
   cancel: (j) => WAITING.has(j.status),
   retry: (j) => ['failed', 'cancelled', 'export_failed'].includes(j.status),
   retryCurrent: (j) => ['failed', 'cancelled'].includes(j.status) && Boolean(j.options),
-  export: (j) => (j.status === 'done' && Boolean(j.archive_available)) || (j.status === 'export_failed' && Boolean(j.generation_id)),
-  retranslate: (j) => j.status === 'done' && Boolean(j.archive_available),
+  export: (j) =>
+    (j.status === 'done' && Boolean(j.archive_available) && !isEmptyDone(j)) ||
+    (j.status === 'export_failed' && Boolean(j.generation_id)),
+  retranslate: (j) => j.status === 'done' && Boolean(j.archive_available) && !isEmptyDone(j),
   remove: (j) => !WAITING.has(j.status) && !['running', 'cancelling'].includes(j.status),
 };
 
@@ -65,7 +73,59 @@ async function forEach(label, name, jobs, send, report) {
   if (parts.length) showToast(parts.join('。'), errors.length ? 'error' : 'ok', errors.length ? 8000 : 3400);
 }
 
-const retryAll = (jobs) => forEach('正在重试', 'retry', jobs, (j) => requestJson(url(j, '/retry'), { method: 'POST' }), (n) => `已重新提交 ${n} 个`);
+async function retryAll(jobs, { useCurrentSettings = false } = {}) {
+  if (working) return;
+  const rule = useCurrentSettings ? APPLIES.retryCurrent : APPLIES.retry;
+  const runs = {};
+  for (const item of jobs || []) {
+    if (!item || !item.id) continue;
+    const live = env?.getJob?.(item.id);
+    if (live && live.run_id !== item.run_id) continue;
+    const target = live || item;
+    if (!rule(target)) continue;
+    runs[target.id] = target.run_id ?? '';
+  }
+  if (!Object.keys(runs).length) {
+    showToast('当前没有可重试的任务', 'info');
+    return;
+  }
+  closeJobMoreMenu();
+  asking = null;
+  working = '正在重试';
+  sync();
+  let data = null;
+  let failedErr = null;
+  try {
+    ({ data } = await requestJson('/api/jobs/retry-failed', {
+      method: 'POST',
+      body: { runs, use_current_settings: Boolean(useCurrentSettings) },
+    }));
+  } catch (err) {
+    failedErr = err;
+  } finally {
+    working = '';
+    if (!failedErr) chosen.clear();
+    if (env?.refresh) await env.refresh();
+    sync();
+  }
+  if (failedErr) {
+    showToast(failedErr.message, 'error', 8000);
+    return;
+  }
+  const count = Number(data?.retried || 0);
+  const skipped = Number(data?.skipped_count || 0);
+  const prefix = useCurrentSettings ? '已按当前设置重新排队' : '已按原顺序重新排队';
+  if (count > 0 && skipped > 0) {
+    showToast(`${prefix} ${count} 个任务（跳过 ${skipped} 个冲突）`, 'warn', 4500);
+  } else if (count > 0) {
+    showToast(`${prefix} ${count} 个任务`, 'ok');
+  } else if (skipped > 0) {
+    const firstReason = Array.isArray(data?.skipped) && data.skipped[0]?.reason ? `：${data.skipped[0].reason}` : '';
+    showToast(`未重试任何任务（跳过 ${skipped} 个${firstReason}）`, 'warn', 4500);
+  } else {
+    showToast('当前没有可重试的任务', 'info');
+  }
+}
 
 export const retryJobs = (jobs) => retryAll(jobs);
 
@@ -125,7 +185,7 @@ function openMoreMenu(button) {
       label: `按当前设置重试 (${again.length})`,
       title: '改用现在保存的模型、作品词表和过滤设置',
       action: 'batch-retry-current',
-      onClick: withSettings(() => forEach('正在重试', 'retryCurrent', again, (j) => requestJson(url(j, '/retry'), { method: 'POST', body: { use_current_settings: true } }), (n) => `已按当前设置重新提交 ${n} 个`)),
+      onClick: withSettings(() => retryAll(again, { useCurrentSettings: true })),
     },
     redo.length && {
       label: `重新翻译，按当前翻译设置 (${redo.length})`,

@@ -25,7 +25,7 @@ from core.events import (
     StageId,
     compute_overall_percent,
 )
-from core.gpu import GpuCoordinator
+from core.gpu import GpuCoordinator, GpuTarget, SlotFileLockGuard
 from core.media import (
     DOCUMENT_EXTENSIONS,
     SUBTITLE_EXTENSIONS,
@@ -45,6 +45,7 @@ from pipeline.prefetch import AudioScheduler
 from pipeline.publisher import (
     export_verified_generation,
     extract_source_cues_from_archive,
+    merge_review_ranges,
     publish_job_outputs,
     verify_generation_dir,
 )
@@ -96,22 +97,50 @@ class PipelineRunner:
         gpu: GpuCoordinator | None = None,
         event_bus: EventBus | None = None,
         prefetch_manager: AudioScheduler | None = None,
+        *,
+        gpu_index: int = 0,
+        gpu_target: GpuTarget | None = None,
+        gpu_label: str = "",
+        slot_lock: SlotFileLockGuard | None = None,
+        has_peers_fn: Any | None = None,
     ) -> None:
         self.paths = paths
         self.settings = settings
         self.store = store
         self.gpu = gpu or GpuCoordinator()
+        self.gpu_target = gpu_target
+        self.gpu_index = (
+            max(0, int(gpu_target.probe_index)) if gpu_target is not None else max(0, int(gpu_index))
+        )
+        self.gpu_label = str(gpu_label or "").strip()
+        self.slot_lock = slot_lock
         self.event_bus = event_bus or EventBus()
         self.prefetch_manager = prefetch_manager
-        self.asr_worker = AsrWorkerManager(self.paths, self.gpu)
-        self.llama_server = LlamaServerManager(self.paths, self.gpu)
+        self.asr_worker = AsrWorkerManager(
+            self.paths,
+            self.gpu,
+            gpu_index=self.gpu_index,
+            gpu_target=self.gpu_target,
+            slot_lock=self.slot_lock,
+            has_peers_fn=has_peers_fn,
+        )
+        self.llama_server = LlamaServerManager(
+            self.paths,
+            self.gpu,
+            gpu_index=self.gpu_index,
+            gpu_target=self.gpu_target,
+        )
         self.translator = SubtitleTranslator(
             self.paths, self.gpu, local_server=self.llama_server
         )
 
     def shutdown(self) -> None:
-        self.asr_worker.shutdown()
-        self.llama_server.shutdown()
+        try:
+            self.asr_worker.shutdown()
+            self.llama_server.shutdown()
+        finally:
+            if self.slot_lock is not None:
+                self.slot_lock.force_release()
 
     def execute_job(
         self,
@@ -149,6 +178,8 @@ class PipelineRunner:
         # Settings frozen at submission win over today's settings; CLI flags win over both.
         options = self.store.get_job_options(job_id)
         merged_overrides: dict[str, Any] = {**options.get("settings", {}), **(snapshot_overrides or {})}
+        if options:
+            merged_overrides.setdefault("ASR_DEGRADED_TOLERANCE", "auto")
         merged_overrides.update(
             TRANSLATION_BACKEND=job["backend"],
             TARGET_LANG=job["target_lang"],
@@ -296,7 +327,8 @@ class PipelineRunner:
             if not options:
                 # Queued by an older version: follow the current settings, as that version did.
                 options = freeze_job_options(self.paths, snapshot, mode=mode)
-            check_api_endpoint(options, snapshot)
+            if not skip_translation:
+                check_api_endpoint(options, snapshot)
             # Jobs queued by older builds may carry a work together with another target language.
             work = options.get("work") if is_chinese_target(snapshot.target_lang) else None
 
@@ -311,12 +343,13 @@ class PipelineRunner:
             else:
                 model_note = f"，模型={Path(snapshot.raw('LOCAL_TRANSLATION_GGUF_PATH') or snapshot.get('LOCAL_TRANSLATION_MODEL_FILE')).name}"
 
+            gpu_note = f"，设备={self.gpu_label}" if self.gpu_label else ""
             if job_kind == "retranslate":
                 if skip_translation:
                     raise AppError("INVALID_MODE", "重新翻译仅支持译文或双语模式。")
                 if not source_gen_str:
                     raise AppError("CORRUPT_GENERATION", "缺少源任务归档路径，无法重新翻译。")
-                _log(f"开始重新翻译任务（模式={mode}，后端={snapshot.translation_backend}{model_note}，跳过语音识别）")
+                _log(f"开始重新翻译任务（模式={mode}，后端={snapshot.translation_backend}{model_note}{gpu_note}，跳过语音识别）")
                 _report_stage(StageId.PROBING.value, 0, 1)
                 cues, orig_meta = extract_source_cues_from_archive(Path(source_gen_str))
                 if "document" in orig_meta:
@@ -341,7 +374,7 @@ class PipelineRunner:
                 if not video_path.is_file():
                     raise AppError("SRT_NOT_FOUND", f"找不到源文件：{video_path}")
                 fmt = video_path.suffix[1:].upper()
-                _log(f"开始日文 {fmt} 翻译任务（模式={mode}，后端={snapshot.translation_backend}{model_note}）")
+                _log(f"开始日文 {fmt} 翻译任务（模式={mode}，后端={snapshot.translation_backend}{model_note}{gpu_note}）")
                 _report_stage(StageId.PROBING.value, 0, 1)
                 if fmt == "SRT":
                     cues = load_srt_file(video_path)
@@ -358,7 +391,7 @@ class PipelineRunner:
                 if not video_path.is_file():
                     raise AppError("VIDEO_NOT_FOUND", f"找不到源媒体文件：{video_path}")
 
-                _log(f"开始任务（模式={mode}，后端={'跳过翻译' if skip_translation else snapshot.translation_backend}{model_note}）")
+                _log(f"开始任务（模式={mode}，后端={'跳过翻译' if skip_translation else snapshot.translation_backend}{model_note}{gpu_note}）")
                 _report_stage(StageId.PROBING.value, 0, 1)
 
                 def _on_extract_progress(frac: float) -> None:
@@ -458,11 +491,10 @@ class PipelineRunner:
                     marks = []
                 if not (self.paths.models_dir / "silero_vad_16k_op15.onnx").is_file():
                     _log("未安装 Silero VAD，跳过长空档人声检测。")
-                marks.extend(dict(start=r["start"], end=r["end"], reason="解码异常或移位重试")
-                             for r in asr_degraded_ranges)
+                marks = merge_review_ranges(marks, asr_degraded_ranges)
                 if marks:
-                    publish_meta["review_ranges"] = sorted(marks, key=lambda r: r["start"])
-                    _log(f"字幕有 {len(marks)} 处建议复核，前五处如下\n" + review_text(publish_meta["review_ranges"][:5]), level="warn")
+                    publish_meta["review_ranges"] = marks
+                    _log(f"字幕有 {len(marks)} 处建议复核，前五处如下\n" + review_text(marks[:5]), level="warn")
 
                 _report_stage(StageId.PLANNING_CUES.value, 0, 1)
                 filter_vocalisations = snapshot.filter_vocalisations
@@ -504,6 +536,14 @@ class PipelineRunner:
 
             publish_meta["source_lang"] = snapshot.asr_source_lang or "ja"
 
+            def _log_empty_before_archive(src_count: int) -> None:
+                if src_count > 0:
+                    _log(f"当前模式下无可导出字幕（归档保留 {src_count} 条原文），将跳过生成外部字幕文件")
+                else:
+                    _log("未检测到有效对白（共 0 条字幕），将跳过生成外部字幕文件")
+                if log_handler is not None:
+                    log_handler.flush()
+
             published = publish_job_outputs(
                 self.paths,
                 job_id=job_id,
@@ -521,10 +561,11 @@ class PipelineRunner:
                 reserved_output_norms=self.store.active_output_srt_norms(exclude_job_id=job_id),
                 strip_punctuation=snapshot.strip_punctuation,
                 source_lang=snapshot.asr_source_lang,
+                on_empty_export_log=_log_empty_before_archive,
             )
 
             elapsed = round(time.perf_counter() - started_t, 2)
-            if publish_meta.get("review_ranges"):
+            if publish_meta.get("review_ranges") or publish_meta.get("asr_degraded_ranges"):
                 _log(f"字幕复核清单已保存到 {published.generation_dir / 'review.txt'}")
             if published.export_error:
                 err_code = published.export_error_code or "EXPORT_FAILED"
@@ -552,8 +593,43 @@ class PipelineRunner:
                 )
 
             shutil.rmtree(job_tmp_dir, ignore_errors=True)
+            if published.skipped_empty_export:
+                if published.source_cue_count > 0:
+                    _log(
+                        f"任务完成：当前模式无可导出字幕（归档保留 {published.source_cue_count} 条原文），"
+                        f"未生成字幕文件（耗时 {elapsed:.1f}s）"
+                    )
+                else:
+                    _log(f"任务完成：未检测到有效对白（共 0 条字幕），未生成字幕文件（耗时 {elapsed:.1f}s）")
+                rec = self.store.finish_run(
+                    job_id,
+                    run_id,
+                    status="done",
+                    subtitle_cue_count=0,
+                    duration_s=elapsed,
+                    generation_dir=str(published.generation_dir),
+                )
+                self._emit_terminal(rec)
+                return JobRunResult(
+                    job_id=job_id,
+                    run_id=run_id,
+                    status="done",
+                    srt_path="",
+                    cue_count=0,
+                    duration_s=elapsed,
+                )
+
             final_srt = published.exported_srt_path
-            _log(f"任务完成：共导出 {published.cue_count} {cue_unit} -> {final_srt.name}（耗时 {elapsed:.1f}s）")
+            degraded_meta = publish_meta.get("asr_degraded_ranges")
+            degraded_note = ""
+            if isinstance(degraded_meta, list) and degraded_meta:
+                deg_total_s = sum(
+                    max(0.0, float(r.get("end", 0.0)) - float(r.get("start", 0.0)))
+                    for r in degraded_meta
+                    if isinstance(r, dict)
+                )
+                degraded_note = f"；含 {len(degraded_meta)} 处未完全恢复识别区间（共 {deg_total_s:.1f}s，详见日志告警）"
+            _log(f"任务完成：共导出 {published.cue_count} {cue_unit} -> {final_srt.name}（耗时 {elapsed:.1f}s{degraded_note}）")
             rec = self.store.finish_run(
                 job_id,
                 run_id,

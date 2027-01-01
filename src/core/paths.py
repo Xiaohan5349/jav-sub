@@ -132,7 +132,26 @@ def read_app_version(root: Path | None = None) -> str:
             return match.group(1).strip()
     except OSError:
         pass
-    return "1.1.20"
+    return "1.1.23"
+
+
+def read_bundled_release_notes(root: Path | None = None) -> str:
+    """Read the bundled single-source Markdown release notes shipped inside `src/web/static/`."""
+    candidates: list[Path] = []
+    if root is not None:
+        candidates.append(Path(root).expanduser().resolve() / "src" / "web" / "static" / "release-notes.md")
+    candidates.append(Path(__file__).resolve().parents[1] / "web" / "static" / "release-notes.md")
+    seen: set[Path] = set()
+    for path in candidates:
+        if path in seen:
+            continue
+        seen.add(path)
+        try:
+            if path.is_file():
+                return path.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeError):
+            return ""
+    return ""
 
 
 @dataclass(frozen=True)
@@ -189,6 +208,10 @@ class WorkspacePaths:
     @property
     def web_db_path(self) -> Path:
         return self.web_cache_dir / "state.db"
+
+    @property
+    def version_state_path(self) -> Path:
+        return self.web_cache_dir / "version-state.json"
 
     @property
     def logs_dir(self) -> Path:

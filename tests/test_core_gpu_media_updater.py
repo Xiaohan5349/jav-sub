@@ -567,6 +567,8 @@ def _make_mock_release_fixture(
     light_status: int = 200,
     corrupt_light_sha: bool = False,
     include_light_asset: bool = True,
+    body: str | None = None,
+    extra_files: dict[str, bytes] | None = None,
 ) -> tuple[Any, str, list[str]]:
     import http.server
     import io
@@ -589,6 +591,8 @@ def _make_mock_release_fixture(
         "src/core/paths.py": f"# paths {version}\n".encode("utf-8"),
         "bin/ffmpeg.exe": bin_bytes,
     }
+    if extra_files:
+        files.update(extra_files)
     files[RELEASE_INDEX_NAME] = json.dumps(
         {"schema": RELEASE_INDEX_SCHEMA, "files": sorted([*files.keys(), RELEASE_INDEX_NAME])}
     ).encode("utf-8")
@@ -670,7 +674,7 @@ def _make_mock_release_fixture(
             "draft": False,
             "prerelease": False,
             "html_url": f"{base}/release",
-            "body": f"v{version}",
+            "body": f"v{version}" if body is None else body,
             "assets": assets,
         }
     ).encode("utf-8")
@@ -923,6 +927,69 @@ def test_lightweight_update_web_and_cli_paths_and_fallbacks(
         srv.shutdown()
 
 
+def test_cli_online_update_echoes_release_notes_and_bundled_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import io
+
+    # 1. Remote GitHub Markdown release notes are formatted cleanly and printed once before upgrade.
+    md_body = (
+        "## 本次更新\n\n"
+        "### 多显卡并行处理\n"
+        "- 新增 `GPU_MAX_WORKERS` 与 **多卡 FIFO** 调度。\n"
+        "- 修复若干问题。\n"
+    )
+    srv, url, _reqs = _make_mock_release_fixture(version="1.2.0", body=md_body)
+    try:
+        ws = _seed_install(tmp_path / "cli_notes_remote")
+        monkeypatch.setattr(bootstrap, "GITHUB_LATEST_RELEASE_URL", url)
+        assert bootstrap.run_cli_online_update(ws.root, yes=True) == 0
+        out = capsys.readouterr().out
+        assert "--- v1.2.0 更新内容 ---" in out
+        assert "[多显卡并行处理]" in out
+        assert "  - 新增 GPU_MAX_WORKERS 与 多卡 FIFO 调度。" in out
+        assert "###" not in out
+        assert "**" not in out
+        assert "`" not in out
+        assert out.count("--- v1.2.0 更新内容 ---") == 1
+        assert "已成功升级至 v1.2.0。" in out
+    finally:
+        srv.shutdown()
+
+    # 2. Empty remote body falls back to echoing bundled release-notes.md after applying update.
+    bundled_md = "## 本次更新\n\n### 随包回退\n- 离线仍可查看 `release-notes.md`。\n"
+    srv2, url2, _reqs2 = _make_mock_release_fixture(
+        version="1.2.1",
+        body="",
+        extra_files={"src/web/static/release-notes.md": bundled_md.encode("utf-8")},
+    )
+    try:
+        ws2 = _seed_install(tmp_path / "cli_notes_bundled")
+        monkeypatch.setattr(bootstrap, "GITHUB_LATEST_RELEASE_URL", url2)
+        assert bootstrap.run_cli_online_update(ws2.root, yes=True) == 0
+        out2 = capsys.readouterr().out
+        assert "已成功升级至 v1.2.1。" in out2
+        assert "[随包回退]" in out2
+        assert "  - 离线仍可查看 release-notes.md。" in out2
+        assert out2.index("已成功升级至 v1.2.1。") < out2.index("[随包回退]")
+    finally:
+        srv2.shutdown()
+
+    # 3. Unencodable Unicode characters under a GBK console degrade cleanly instead of crashing.
+    class _GbkBuffer(io.TextIOWrapper):
+        pass
+
+    raw_buf = io.BytesIO()
+    gbk_stream = _GbkBuffer(raw_buf, encoding="gbk", errors="strict")
+    monkeypatch.setattr("sys.stdout", gbk_stream)
+    bootstrap._safe_print_cli("更新完成 \U0001f680 GPU_MAX_WORKERS")
+    gbk_stream.flush()
+    decoded = raw_buf.getvalue().decode("gbk")
+    assert "更新完成" in decoded and "GPU_MAX_WORKERS" in decoded
+
+
 def test_asr_model_updater_check_race_does_not_clobber_update_or_newer_check(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1094,23 +1161,213 @@ def test_updater_rate_limit_redirect_fallback_and_friendly_errors(
     assert "超时" in msg_to and "ReadTimeout" in det_to
     assert "代理" in msg_px and "ProxyError" in det_px
 
-    # 6. CLI online update blocks when state.db still holds paused/unfinished jobs.
+    # 6. CLI online update allows paused-only state.db (preserving paused rows) while still blocking queued/running jobs.
     import bootstrap
     from core.store import JobStore, NewJobRequest
 
-    cli_ws = WorkspacePaths(tmp_path / "cli_upd_paused")
-    cli_ws.ensure_runtime_dirs()
     vid = tmp_path / "sample-a.mp4"
     vid.write_bytes(b"v")
-    st_db = JobStore(cli_ws.web_db_path)
+
+    cli_ws_paused = _seed_install(tmp_path / "cli_upd_paused")
+    st_db = JobStore(cli_ws_paused.web_db_path)
     try:
-        st_db.submit_batch(
+        paused_ids, _, _ = st_db.submit_batch(
             [NewJobRequest(video_path=vid, output_dir="", mode="ja_only", target_lang="简体中文", backend="llamacpp")],
             paused=True,
         )
     finally:
         st_db.close()
-    assert bootstrap.run_cli_online_update(cli_ws.root, yes=True) == 1
+    assert bootstrap._has_unfinished_jobs_in_db(cli_ws_paused.root) is False
+    srv_p, url_p, _ = _make_mock_release_fixture(version="1.2.0")
+    try:
+        monkeypatch.setattr(bootstrap, "GITHUB_LATEST_RELEASE_URL", url_p)
+        assert bootstrap.run_cli_online_update(cli_ws_paused.root, yes=True) == 0
+    finally:
+        srv_p.shutdown()
+    st_after = JobStore(cli_ws_paused.web_db_path, recover_interrupted=True)
+    try:
+        rec_after, _, _, _ = st_after.get_job(paused_ids[0])
+        assert rec_after is not None and rec_after["status"] == "paused"
+    finally:
+        st_after.close()
+
+    cli_ws_queued = WorkspacePaths(tmp_path / "cli_upd_queued")
+    cli_ws_queued.ensure_runtime_dirs()
+    st_db_q = JobStore(cli_ws_queued.web_db_path)
+    try:
+        st_db_q.submit_batch(
+            [NewJobRequest(video_path=vid, output_dir="", mode="ja_only", target_lang="简体中文", backend="llamacpp")],
+            paused=False,
+        )
+    finally:
+        st_db_q.close()
+    assert bootstrap._has_unfinished_jobs_in_db(cli_ws_queued.root) is True
+    assert bootstrap.run_cli_online_update(cli_ws_queued.root, yes=True) == 1
+
+
+def test_vulkan_luid_filter_drops_idd_virtual_display_clones() -> None:
+    from core import gpu as gpu_mod
+
+    # 1. Single Intel Arc A770 + Windows IDD virtual display clone (same name/VRAM, different LUID)
+    #    must collapse to the 1 real physical GPU matching Vulkan's deviceLUID.
+    dxgi_single_plus_idd = [
+        {
+            "name": "Intel(R) Arc(TM) A770 Graphics",
+            "vendor_id": 0x8086,
+            "vendor": "intel",
+            "total_mb": 16256,
+            "free_mb": 14800,
+            "used_mb": 1456,
+            "device_id": "luid:0:52942",
+        },
+        {
+            "name": "Intel(R) Arc(TM) A770 Graphics",
+            "vendor_id": 0x8086,
+            "vendor": "intel",
+            "total_mb": 16256,
+            "free_mb": 14800,
+            "used_mb": 1456,
+            "device_id": "luid:0:98233",
+        },
+    ]
+    vk_single = [
+        {
+            "name": "Intel(R) Arc(TM) A770 Graphics",
+            "vendor_id": 0x8086,
+            "vendor": "intel",
+            "device_type": 2,
+            "total_mb": 16256,
+            "device_id": "luid:0:52942",
+        }
+    ]
+    filtered_one = gpu_mod._filter_dxgi_adapters_by_vulkan(dxgi_single_plus_idd, vk_single)
+    assert len(filtered_one) == 1
+    assert filtered_one[0]["device_id"] == "luid:0:52942"
+    assert filtered_one[0]["free_mb"] == 14800
+
+    # 2. Genuine dual A770 + 1 IDD virtual clone -> keeps exactly the 2 real physical A770s.
+    dxgi_dual_plus_idd = [
+        *dxgi_single_plus_idd,
+        {
+            "name": "Intel(R) Arc(TM) A770 Graphics",
+            "vendor_id": 0x8086,
+            "vendor": "intel",
+            "total_mb": 16256,
+            "free_mb": 15900,
+            "used_mb": 356,
+            "device_id": "luid:0:77777",
+        },
+    ]
+    vk_dual = [
+        *vk_single,
+        {
+            "name": "Intel(R) Arc(TM) A770 Graphics",
+            "vendor_id": 0x8086,
+            "vendor": "intel",
+            "device_type": 2,
+            "total_mb": 16256,
+            "device_id": "luid:0:77777",
+        },
+    ]
+    filtered_two = gpu_mod._filter_dxgi_adapters_by_vulkan(dxgi_dual_plus_idd, vk_dual)
+    assert [d["device_id"] for d in filtered_two] == ["luid:0:52942", "luid:0:77777"]
+
+    # 3. Headless discrete Vulkan GPU absent from DXGI is preserved; empty Vulkan list falls back cleanly.
+    vk_headless = [
+        *vk_single,
+        {
+            "name": "AMD Radeon RX 7900 XTX",
+            "vendor_id": 0x1002,
+            "vendor": "amd",
+            "device_type": 2,
+            "total_mb": 24576,
+            "device_id": "luid:0:88888",
+        },
+    ]
+    filtered_headless = gpu_mod._filter_dxgi_adapters_by_vulkan(dxgi_single_plus_idd, vk_headless)
+    assert [d["device_id"] for d in filtered_headless] == ["luid:0:52942", "luid:0:88888"]
+    assert gpu_mod._filter_dxgi_adapters_by_vulkan(dxgi_single_plus_idd, []) == dxgi_single_plus_idd
+
+    # 4. P2: Incomplete Vulkan LUID coverage (e.g. iGPU has LUID, dGPU exposes UUID only) MUST fall back
+    #    conservatively to the full DXGI list so real discrete GPUs are never dropped.
+    vk_partial_luid = [
+        {
+            "name": "Intel UHD Graphics",
+            "vendor_id": 0x8086,
+            "vendor": "intel",
+            "device_type": 1,
+            "total_mb": 128,
+            "device_id": "luid:0:10001",
+        },
+        {
+            "name": "Intel(R) Arc(TM) A770 Graphics",
+            "vendor_id": 0x8086,
+            "vendor": "intel",
+            "device_type": 2,
+            "total_mb": 16256,
+            "device_id": "vk:abcdef0123456789abcdef0123456789",
+        },
+    ]
+    assert gpu_mod._filter_dxgi_adapters_by_vulkan(dxgi_single_plus_idd, vk_partial_luid) == dxgi_single_plus_idd
+
+
+def test_update_manager_check_seq_prevents_stale_check_clobbering_download(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import threading
+
+    from core.updater import UpdateManager
+
+    ws = _seed_install(tmp_path / "upd_seq_race")
+    srv, url, _reqs = _make_mock_release_fixture(version="1.9.0")
+    try:
+        mgr = UpdateManager(paths=ws, release_api_url=url)
+        st0 = mgr.check_for_updates()
+        assert st0["state"] == "available"
+
+        entered = threading.Event()
+        release = threading.Event()
+        real_build = __import__("core.updater", fromlist=["build_sync_http_client"]).build_sync_http_client
+
+        class _DelayedClient:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            def __enter__(self) -> Any:
+                self._inner.__enter__()
+                return self
+
+            def __exit__(self, *a: Any) -> Any:
+                return self._inner.__exit__(*a)
+
+            def get(self, *a: Any, **kw: Any) -> Any:
+                entered.set()
+                release.wait(timeout=5.0)
+                return self._inner.get(*a, **kw)
+
+        import core.updater as upd_mod
+
+        monkeypatch.setattr(upd_mod, "build_sync_http_client", lambda *a, **kw: _DelayedClient(real_build(*a, **kw)))
+
+        stale_thread = threading.Thread(target=mgr.check_for_updates, daemon=True)
+        stale_thread.start()
+        assert entered.wait(timeout=3.0)
+
+        # Transition into `downloading` while the earlier check is still in flight.
+        dl_block = threading.Event()
+        monkeypatch.setattr(mgr, "_run_download_and_stage", lambda *_a, **_kw: dl_block.wait(timeout=5.0))
+        mgr.start_upgrade()
+        assert mgr.is_updating() is True
+        assert mgr.status()["state"] == "downloading"
+
+        # Now let the stale check complete -> MUST NOT overwrite `downloading` back to `available`.
+        release.set()
+        stale_thread.join(timeout=5.0)
+        assert mgr.is_updating() is True
+        assert mgr.status()["state"] == "downloading"
+        dl_block.set()
+    finally:
+        srv.shutdown()
 
 
 def test_multitrack_audio_selection_prefers_japanese_main_track_and_maps_ffmpeg(
@@ -1558,8 +1815,9 @@ def test_hub_vulkan_runtime_selection_legacy_cuda_compat_and_install(
         backend: str = "",
         allow_non_amd_vulkan: bool = False,
         timeout_s: float = 120.0,
+        **_extra: object,
     ) -> None:
-        del gpu_index, backend, timeout_s
+        del gpu_index, backend, timeout_s, _extra
         seen_trial_flags.append(bool(allow_non_amd_vulkan))
 
     monkeypatch.setattr(mu_mod, "trial_load_asr_model_subprocess", _fake_subproc_trial)
@@ -3020,13 +3278,15 @@ def test_cn_mirror_hf_endpoint_precedence_range_resume_modelscope_and_bootstrap(
         assert got_uv.read_bytes() == b"FAKE-UV-0.14.0"
         assert bootstrap.PYPI_UV_JSON_URL in case_urls
 
-    # `sync_environment(..., cn_mirror=True)` exports locked hashes, tries NJU -> npmmirror, and installs via Tsinghua.
+    # `sync_environment(..., cn_mirror=True)` exports locked hashes, tries NJU -> npmmirror, and falls back
+    # Tsinghua -> Tencent -> official PyPI when CN PyPI mirrors fail.
     sync_dir = tmp_path / "boot_sync_cn"
     sync_dir.mkdir(parents=True)
     (sync_dir / "pyproject.toml").write_text('[project]\nname = "jav-sub"\nversion = "1.1.16"\n', encoding="utf-8")
     (sync_dir / "uv.lock").write_text("version = 1\n", encoding="utf-8")
     seen_sync_calls: list[tuple[list[str], str]] = []
     venv_attempts = [0]
+    pip_attempts = [0]
 
     class _RunRes:
         def __init__(self, rc: int) -> None:
@@ -3047,6 +3307,11 @@ def test_cn_mirror_hf_endpoint_precedence_range_resume_modelscope_and_bootstrap(
             py.parent.mkdir(parents=True, exist_ok=True)
             py.write_bytes(b"py")
             return _RunRes(0)
+        if len(cmd) >= 3 and cmd[1:3] == ["pip", "install"]:
+            pip_attempts[0] += 1
+            if pip_attempts[0] <= 2:
+                return _RunRes(1)  # Simulate Tsinghua + Tencent failure -> falls back to official PyPI
+            return _RunRes(0)
         return _RunRes(0)
 
     monkeypatch.setattr(bootstrap, "find_or_bootstrap_uv", lambda *_a, **_kw: Path("uv.exe"))
@@ -3056,10 +3321,13 @@ def test_cn_mirror_hf_endpoint_precedence_range_resume_modelscope_and_bootstrap(
     assert seen_sync_calls[0][0][1:5] == ["export", "--frozen", "--no-dev", "--no-emit-project"]
     assert seen_sync_calls[1][1] == bootstrap.CN_PYTHON_INSTALL_MIRRORS[0]
     assert seen_sync_calls[2][1] == bootstrap.CN_PYTHON_INSTALL_MIRRORS[1]
-    pip_cmd = seen_sync_calls[3][0]
-    assert "--require-hashes" in pip_cmd
-    assert bootstrap.CN_PYPI_SIMPLE_URL in pip_cmd
-    assert "--no-cache" in pip_cmd
+    pip_cmd_tsinghua = seen_sync_calls[3][0]
+    pip_cmd_tencent = seen_sync_calls[4][0]
+    pip_cmd_official = seen_sync_calls[5][0]
+    assert "--require-hashes" in pip_cmd_tsinghua and bootstrap.CN_PYPI_SIMPLE_MIRRORS[0] in pip_cmd_tsinghua
+    assert "--no-cache" in pip_cmd_tsinghua
+    assert "--require-hashes" in pip_cmd_tencent and bootstrap.CN_PYPI_SIMPLE_MIRRORS[1] in pip_cmd_tencent
+    assert "--require-hashes" in pip_cmd_official and "--default-index" not in pip_cmd_official
 
     # 5. Offline hint appears on llama.cpp runtime download failure.
     with pytest.raises(AppError) as rt_err:

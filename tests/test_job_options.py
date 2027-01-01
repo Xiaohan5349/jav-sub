@@ -59,13 +59,8 @@ class Desk:
 
     def runtime(self, *, idle: bool = True) -> WebRuntime:
         """An idle runtime never starts queued jobs by itself, so the test decides when they run."""
-        rt = WebRuntime(paths=self.ws)
+        rt = WebRuntime(paths=self.ws, start_worker=not idle)
         self._runtimes.append(rt)
-        if idle:
-            with rt._queue_cv:
-                rt._closed = True
-                rt._queue_cv.notify_all()
-            rt._worker_thread.join(timeout=5.0)
         return rt
 
     def srt(self, name: str, text: str = LINE) -> Path:
@@ -470,8 +465,8 @@ def test_prefetch_uses_queued_audio_language(desk: Desk, monkeypatch: pytest.Mon
     document.write_text("test", encoding="utf-8")
     rt.submit_user_paths([audio, desk.srt("dialog.srt"), document], mode="zh")
     rt.settings.save({"ASR_SOURCE_LANG": "en"})
-    # The queue worker has exited. Allow only the candidate lookup.
-    monkeypatch.setattr(rt, "_closed", False)
+    # Enable candidate lookup without starting an actual dispatch loop.
+    monkeypatch.setattr(WebRuntime, "_worker_thread", threading.current_thread())
     media, subtitle, book = rt._prefetch_candidates()
     assert media.job_kind == "video" and media.snapshot.asr_source_lang == "ja"
     assert subtitle.job_kind == book.job_kind == "srt"
@@ -486,3 +481,109 @@ def test_prefetch_blocks_idle_action(desk: Desk, monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(rt.prefetch, "has_active_workers", lambda: False)
     assert rt.when_idle(lambda: calls.append("done"))
     assert calls == ["done"]
+
+
+@pytest.mark.parametrize("current", [False, True])
+def test_selected_retry_keeps_order_and_individual_snapshots(desk: Desk, current: bool) -> None:
+    rt = desk.runtime()
+    work = _works(rt)[0]
+    rt.settings.save({**ANIME, "SAKURA_WORK_ID": work["id"], "ASR_DEGRADED_TOLERANCE": "strict"})
+    first = desk.submit(rt, "one.srt")
+    rt.settings.save({**JAV, "ASR_DEGRADED_TOLERANCE": "relaxed"})
+    data = desk.root / "lines.json"
+    data.write_text('{"name":"花"}', encoding="utf-8")
+    [second] = rt.submit_user_paths([data], mode="zh", json_fields="name")["ids"]
+    third = desk.submit(rt, "three.srt")
+    runs = {}
+    for jid in (first, second, third):
+        runs[jid] = rt.store.start_run(jid)["run_id"]
+        rt.store.finish_run(jid, runs[jid], status="cancelled" if jid == second else "failed")
+    frozen = {jid: rt.store.get_job_options(jid) for jid in runs}
+    rt.settings.save({"ASR_DEGRADED_TOLERANCE": "auto", "TARGET_LANG": "English"})
+    rt.works.delete(work["id"], revision=work["revision"])
+    result = rt.retry_failed_jobs(
+        runs={third: "stale", second: runs[second], first: runs[first]}, use_current_settings=current,
+    )
+    assert result["ids"] == [first, second]
+    assert result["skipped_count"] == 1 and result["skipped"][0]["code"] == "JOB_CHANGED"
+    assert rt.store.get_job(third)[0]["status"] == "failed"
+    for jid in (first, second):
+        options = rt.store.get_job_options(jid)
+        if current:
+            assert options["profile"] == "jav" and options["settings"]["ASR_DEGRADED_TOLERANCE"] == "auto"
+            assert rt.store.get_job(jid)[0]["target_lang"] == "English"
+        else:
+            assert options == frozen[jid]
+            assert rt.store.get_job(jid)[0]["target_lang"] == "简体中文"
+    assert rt.store.get_job_options(second)["document_fields"] == "name"
+    assert Path(rt.store.get_job(second)[0]["output_path"]).suffix == ".json"
+
+
+def test_retry_source_only_ignores_changed_api_and_keeps_asr(desk: Desk) -> None:
+    rt = desk.runtime()
+    rt.settings.save({
+        "TRANSLATION_BACKEND": "openai", "OPENAI_COMPATIBILITY_BASE_URL": "https://a.example/v1",
+        "ASR_DEGRADED_TOLERANCE": "strict", "ASR_SOURCE_LANG": "ja", "ASR_GGUF_PATH": "original.gguf",
+    })
+    video = desk.root / "clip.mp4"
+    video.write_bytes(b"video")
+    [jid] = rt.submit_user_paths([video], mode="zh")["ids"]
+    run = rt.store.start_run(jid)
+    rt.store.finish_run(jid, run["run_id"], status="failed", error_code="API_ERROR")
+    rt.settings.save({
+        "TRANSLATION_BACKEND": "llamacpp", "OPENAI_COMPATIBILITY_BASE_URL": "https://b.example/v1",
+        "ASR_DEGRADED_TOLERANCE": "relaxed", "ASR_SOURCE_LANG": "en", "ASR_GGUF_PATH": "current.gguf",
+    })
+    rt.retry_job(jid, mode="ja_only")
+    options = rt.store.get_job_options(jid)
+    assert options["settings"]["ASR_DEGRADED_TOLERANCE"] == "strict"
+    assert options["settings"]["ASR_SOURCE_LANG"] == "ja"
+    assert options["settings"]["ASR_GGUF_PATH"] == "original.gguf"
+    assert not options["profile"] and not options["api_endpoint"]
+    assert "LLM_MODEL_NAME" not in options["settings"]
+    assert rt.store.get_job(jid)[0]["output_path"].endswith(".ja.srt")
+    run = rt.store.start_run(jid)
+    rt.store.finish_run(jid, run["run_id"], status="failed")
+    rt.retry_job(jid, mode="zh")
+    options = rt.store.get_job_options(jid)
+    assert options["profile"] == "jav" and not options["api_endpoint"]
+    assert options["settings"]["ASR_DEGRADED_TOLERANCE"] == "strict"
+
+
+@pytest.mark.parametrize("ext", ["srt", "txt", "json", "epub"])
+def test_changed_retry_target_never_inherits_overwrite(desk: Desk, ext: str) -> None:
+    rt = desk.runtime()
+    source = desk.root / f"book.{ext}"
+    source.write_bytes(b"source")
+    [jid] = rt.submit_user_paths([source], mode="zh", on_exists="overwrite")["ids"]
+    run = rt.store.start_run(jid)
+    rt.store.finish_run(jid, run["run_id"], status="failed")
+    manual = desk.root / f"book.en.{ext}"
+    manual.write_bytes(b"manual")
+    rt.settings.save({"TARGET_LANG": "English"})
+    rt.retry_job(jid, use_current_settings=True)
+    run = rt.store.start_run(jid)
+    assert Path(run["output_path"]).name == f"book.en.1.{ext}"
+    assert run["on_exists"] == "rename"
+    rt.store.finish_run(jid, run["run_id"], status="failed")
+    rt.retry_job(jid, mode="bilingual")
+    assert Path(rt.store.get_job(jid)[0]["output_path"]).name == f"book.bilingual.{ext}"
+    assert manual.read_bytes() == b"manual"
+
+
+def test_cancel_last_pausing_slot_waits_for_ordered_resume(desk: Desk) -> None:
+    rt = desk.runtime()
+    first, second, third = (desk.submit(rt, f"{i}.srt") for i in range(3))
+    slot = rt._dispatch_slots[0]
+    a, b = rt._claim_next_for_slot(slot), rt._claim_next_for_slot(slot)
+    assert a[0]["id"] == first and b[0]["id"] == second
+    rt.pause_all_jobs()
+    rt.resume_all_jobs()
+    rt.store.finish_run(first, a[0]["run_id"], status="paused")
+    rt._on_dispatched_job_done(slot, a, SimpleNamespace(status="paused"), None)
+    rt.cancel_or_delete_job(second, intent="cancel", run_id=b[0]["run_id"])
+    assert rt._claim_next_for_slot(slot) is None
+    rt.store.finish_run(second, b[0]["run_id"], status="cancelled")
+    rt._on_dispatched_job_done(slot, b, SimpleNamespace(status="cancelled"), None)
+    assert rt._can_dispatch_next()
+    assert [j["id"] for j in rt.store.list_queued_jobs(limit=3)] == [first, third]

@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
 import shutil
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -35,15 +38,20 @@ class PublishedOutput:
     cue_count: int
     export_error: str = ""
     export_error_code: str = ""
+    skipped_empty_export: bool = False
+    source_cue_count: int = 0
 
 
 def _is_safe_archive_member_name(name: str) -> bool:
-    return bool(name) and name not in (".", "..") and "/" not in name and "\\" not in name and Path(name).name == name
+    return (
+        bool(name) and name not in (".", "..") and Path(name).name == name
+        and not any(c in name for c in ("/", "\\", ":", "\x00"))
+    )
 
 
 def verify_generation_dir(gen_dir: Path) -> dict[str, Any] | None:
     manifest_path = Path(gen_dir) / "manifest.json"
-    if not manifest_path.is_file():
+    if not manifest_path.is_file() or manifest_path.is_symlink():
         return None
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -60,30 +68,85 @@ def verify_generation_dir(gen_dir: Path) -> dict[str, Any] | None:
         if not isinstance(expected_sha, str) or not expected_sha:
             return None
         fpath = Path(gen_dir) / rel_name
-        if not fpath.is_file() or _sha256_file(fpath) != expected_sha:
+        if not fpath.is_file() or fpath.is_symlink() or _sha256_file(fpath) != expected_sha:
             return None
     return manifest
 
 
-def peek_generation_archive(gen_dir_str: str) -> tuple[bool, bool]:
-    """Fast non-hashing check returning `(archive_available, has_translation)` for UI menus."""
+def _manifest_count(manifest: dict[str, Any], key: str) -> int:
+    """Read a non-negative integer counter from a manifest, tolerating legacy/malformed values as 0."""
+    value = manifest.get(key)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
+
+
+def peek_generation_archive(gen_dir_str: str) -> tuple[bool, bool, bool, int, int]:
+    """Fast non-hashing check returning `(archive_available, has_translation, has_source, degraded_count, degraded_empty_count)` for UI menus."""
+    return _peek_generation_summary(gen_dir_str, read_legacy=False)[:5]
+
+
+def peek_generation_summary(gen_dir_str: str) -> tuple[bool, bool, bool, int, int, int]:
+    """Append the unified review count, recovering missing counters for older jobs."""
+    return _peek_generation_summary(gen_dir_str, read_legacy=True)
+
+
+@lru_cache(maxsize=4096)
+def _legacy_counts(path: Path, digest: str, mtime_ns: int, size: int) -> tuple[int, int, int]:
+    # Cache only counters. The manifest digest and file stat invalidate replaced archives.
+    try:
+        data = path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != digest:
+            return 0, 0, 0
+        archive = json.loads(data)
+        if (
+            not isinstance(archive, dict) or archive.get("schema") != "bilingual_subtitles_v2"
+            or not isinstance(archive.get("cues"), list) or not isinstance(archive.get("metadata"), dict)
+        ):
+            return 0, 0, 0
+        degraded, marks = _archive_ranges(archive["metadata"])
+        return len(degraded), sum(r["empty"] for r in degraded), len(marks)
+    except (AppError, ValueError, RecursionError):
+        return 0, 0, 0
+
+
+def _peek_generation_summary(gen_dir_str: str, *, read_legacy: bool) -> tuple[bool, bool, bool, int, int, int]:
+    unavailable = (False, False, False, 0, 0, 0)
     raw = str(gen_dir_str or "").strip()
     if not raw:
-        return (False, False)
+        return unavailable
     gen_dir = Path(raw)
     manifest_path = gen_dir / "manifest.json"
-    if not manifest_path.is_file():
-        return (False, False)
     try:
+        if not manifest_path.is_file() or manifest_path.is_symlink():
+            return unavailable
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return (False, False)
-    if not isinstance(manifest, dict) or manifest.get("schema") != GENERATION_MANIFEST_SCHEMA:
-        return (False, False)
-    bilingual_name = str(manifest.get("bilingual_filename") or "")
-    if not _is_safe_archive_member_name(bilingual_name) or not (gen_dir / bilingual_name).is_file():
-        return (False, False)
-    return (True, bool(manifest.get("has_translation")))
+        if not isinstance(manifest, dict) or manifest.get("schema") != GENERATION_MANIFEST_SCHEMA:
+            return unavailable
+        name = manifest.get("bilingual_filename")
+        if not isinstance(name, str) or not _is_safe_archive_member_name(name):
+            return unavailable
+        path = gen_dir / name
+        if not path.is_file() or path.is_symlink():
+            return unavailable
+        raw_count = manifest.get("source_cue_count", manifest.get("cue_count"))
+        if isinstance(raw_count, bool):
+            return unavailable
+        has_source = int(raw_count or 0) > 0
+        keys = ("asr_degraded_count", "asr_degraded_empty_count", "review_count")
+        counts = [_manifest_count(manifest, key) for key in keys]
+        if read_legacy and any(key not in manifest for key in keys):
+            files = manifest.get("files")
+            digest = files.get(name) if isinstance(files, dict) else None
+            if isinstance(digest, str) and len(digest) == 64 and name.endswith(".bilingual.json"):
+                stat = path.stat()
+                legacy = _legacy_counts(path, digest, stat.st_mtime_ns, stat.st_size)
+                for i, key in enumerate(keys):
+                    if key not in manifest:
+                        counts[i] = legacy[i]
+        return True, bool(manifest.get("has_translation")), has_source, counts[0], counts[1], counts[2]
+    except (OSError, TypeError, ValueError, OverflowError, RecursionError):
+        return unavailable
 
 
 def load_verified_bilingual_archive(gen_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -110,6 +173,79 @@ def load_verified_bilingual_archive(gen_dir: Path) -> tuple[dict[str, Any], dict
     if not isinstance(archive, dict) or not isinstance(archive.get("cues"), list):
         raise AppError("CORRUPT_GENERATION", "归档字幕文件格式损坏。")
     return (manifest, archive)
+
+
+def merge_review_ranges(marks: list[dict[str, Any]], degraded: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One marker per rule and exact interval. Replace the old M3 placeholder only on matching spans."""
+    result = {}
+    for item in degraded:
+        start, end = item["start"], item["end"]
+        cause = "重复循环" if item["reason"] == "loop_detected" else "识别截断"
+        if item.get("recovered_count"):
+            status = f"已部分补入 {item['recovered_count']} 条，仍可能不完整"
+        elif item["empty"]:
+            status = "空段，未识别出字幕"
+        else:
+            status = "已保留部分字幕，识别不完整"
+        result[start, end, None] = dict(start=start, end=end, reason=f"{cause}，{status}")
+    if not isinstance(marks, list):
+        raise AppError("CORRUPT_GENERATION", "归档复核区间格式损坏。")
+    for mark in marks:
+        if not isinstance(mark, dict):
+            raise AppError("CORRUPT_GENERATION", "归档复核区间条目格式损坏。")
+        start, end, reason = mark.get("start"), mark.get("end"), mark.get("reason")
+        if (
+            type(start) not in (int, float) or type(end) not in (int, float)
+            or not 0 <= start < end < math.inf or not isinstance(reason, str) or not reason.strip()
+        ):
+            raise AppError("CORRUPT_GENERATION", "归档复核区间时间或原因无效。")
+        source = result.get((start, end, None))
+        if source and reason in ("解码异常或移位重试", source["reason"]):
+            continue
+        result[start, end, reason] = dict(start=start, end=end, reason=reason)
+    return sorted(result.values(), key=lambda r: (r["start"], r["end"]))
+
+
+def _archive_ranges(meta: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    raw_degraded = meta.get("asr_degraded_ranges")
+    asr_degraded_ranges: list[dict[str, Any]] = []
+    if raw_degraded is not None:
+        if not isinstance(raw_degraded, list):
+            raise AppError("CORRUPT_GENERATION", "归档降级区间元数据格式损坏。")
+        for item in raw_degraded:
+            if not isinstance(item, dict):
+                raise AppError("CORRUPT_GENERATION", "归档降级区间条目格式损坏。")
+            d_start = item.get("start")
+            d_end = item.get("end")
+            d_reason = item.get("reason")
+            d_empty = item.get("empty")
+            if (
+                isinstance(d_start, bool)
+                or isinstance(d_end, bool)
+                or not isinstance(d_empty, bool)
+                or d_reason not in ("loop_detected", "truncated_at_cap")
+            ):
+                raise AppError("CORRUPT_GENERATION", "归档降级区间条目类型或枚举无效。")
+            try:
+                ds = float(d_start)
+                de = float(d_end)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise AppError("CORRUPT_GENERATION", "归档降级区间时间轴格式损坏。") from exc
+            if not (math.isfinite(ds) and math.isfinite(de)) or ds < 0.0 or de <= ds:
+                raise AppError("CORRUPT_GENERATION", "归档降级区间时间轴范围无效。")
+            recovered = item.get("recovered_count", 0)
+            if type(recovered) is not int or recovered < 0 or (d_empty and recovered):
+                raise AppError("CORRUPT_GENERATION", "归档降级区间补入数量无效。")
+            asr_degraded_ranges.append(
+                {
+                    "start": ds,
+                    "end": de,
+                    "reason": d_reason,
+                    "empty": d_empty,
+                    **({"recovered_count": recovered} if recovered else {}),
+                }
+            )
+    return asr_degraded_ranges, merge_review_ranges(meta.get("review_ranges", []), asr_degraded_ranges)
 
 
 def build_job_subtitles_payload(job: dict[str, Any], gen_dir: Path) -> dict[str, Any]:
@@ -148,40 +284,7 @@ def build_job_subtitles_payload(job: dict[str, Any], gen_dir: Path) -> dict[str,
             }
         )
 
-    raw_degraded = meta.get("asr_degraded_ranges")
-    asr_degraded_ranges: list[dict[str, Any]] = []
-    if raw_degraded is not None:
-        if not isinstance(raw_degraded, list):
-            raise AppError("CORRUPT_GENERATION", "归档降级区间元数据格式损坏。")
-        for item in raw_degraded:
-            if not isinstance(item, dict):
-                raise AppError("CORRUPT_GENERATION", "归档降级区间条目格式损坏。")
-            d_start = item.get("start")
-            d_end = item.get("end")
-            d_reason = item.get("reason")
-            d_empty = item.get("empty")
-            if (
-                isinstance(d_start, bool)
-                or isinstance(d_end, bool)
-                or not isinstance(d_empty, bool)
-                or d_reason not in ("loop_detected", "truncated_at_cap")
-            ):
-                raise AppError("CORRUPT_GENERATION", "归档降级区间条目类型或枚举无效。")
-            try:
-                ds = float(d_start)
-                de = float(d_end)
-            except (TypeError, ValueError, OverflowError) as exc:
-                raise AppError("CORRUPT_GENERATION", "归档降级区间时间轴格式损坏。") from exc
-            if not (math.isfinite(ds) and math.isfinite(de)) or ds < 0.0 or de <= ds:
-                raise AppError("CORRUPT_GENERATION", "归档降级区间时间轴范围无效。")
-            asr_degraded_ranges.append(
-                {
-                    "start": ds,
-                    "end": de,
-                    "reason": d_reason,
-                    "empty": d_empty,
-                }
-            )
+    asr_degraded_ranges, marks = _archive_ranges(meta)
 
     gen_id = str(job.get("generation_id") or gen_dir.name)
     has_translation = bool(manifest.get("has_translation"))
@@ -203,6 +306,7 @@ def build_job_subtitles_payload(job: dict[str, Any], gen_dir: Path) -> dict[str,
         "has_translation": has_translation,
         "asr_degraded": bool(asr_degraded_ranges),
         "asr_degraded_ranges": asr_degraded_ranges,
+        "review_ranges": marks,
         "cue_count": len(cues),
         "exported_cue_count": sum(1 for c in cues if c["exported"]),
         "cues": cues,
@@ -438,6 +542,12 @@ def render_srt_from_generation(
         )
         translations.append(str(rec.get("translation") or ""))
 
+    if not any(c["text"].strip() for c in cues):
+        raise AppError(
+            "EMPTY_ARCHIVE",
+            "该任务归档中没有可导出的有效字幕（共 0 条），未生成空字幕文件。",
+        )
+
     if mode != "ja_only" and not any(t.strip() for t in translations):
         raise AppError(
             "NO_TRANSLATION_IN_ARCHIVE",
@@ -495,6 +605,11 @@ def reexport_from_generation(
         strip_punctuation=strip_punctuation,
         source_lang=source_lang,
     )
+    if exported_cues <= 0:
+        raise AppError(
+            "EMPTY_ARCHIVE",
+            "该任务归档中没有可导出的有效字幕（共 0 条），未生成空字幕文件。",
+        )
     try:
         actual_dest = write_srt_with_policy(
             srt_content if isinstance(srt_content, bytes) else srt_content.encode("utf-8"),
@@ -528,6 +643,12 @@ def export_verified_generation(
     staged_srt = Path(gen_dir) / srt_name
     if not _is_safe_archive_member_name(srt_name) or srt_name not in files or not staged_srt.is_file():
         raise AppError("CORRUPT_GENERATION", "正式产物目录中缺少字幕文件或校验清单不完整。")
+    saved_cues = int(manifest.get("cue_count") or 0)
+    if saved_cues <= 0:
+        raise AppError(
+            "EMPTY_ARCHIVE",
+            "该任务归档中没有可导出的有效字幕（共 0 条），未生成空字幕文件。",
+        )
     try:
         actual_dest = write_srt_with_policy(
             staged_srt.read_bytes(),
@@ -562,6 +683,7 @@ def publish_job_outputs(
     reserved_output_norms: set[str] | None = None,
     strip_punctuation: bool = False,
     source_lang: str = "",
+    on_empty_export_log: Callable[[int], None] | None = None,
 ) -> PublishedOutput:
     layout = (metadata or {}).get("document")
     if target_srt_path.suffix.lower() in DOCUMENT_EXTENSIONS and not layout:
@@ -587,10 +709,13 @@ def publish_job_outputs(
             source_lang=source_lang,
         )
     exported_cues = sum(1 for r in records if r.get("exported"))
-    degraded_meta = (metadata or {}).get("asr_degraded_ranges")
-    if exported_cues == 0 and isinstance(degraded_meta, list) and any(
-        isinstance(r, dict) and bool(r.get("empty")) for r in degraded_meta
-    ):
+    source_cues = sum(1 for r in records if str(r.get("ja") or "").strip())
+    degraded_entries, marks = _archive_ranges(metadata or {})
+    if marks:
+        metadata = {**(metadata or {}), "review_ranges": marks}
+    degraded_count = len(degraded_entries)
+    degraded_empty_count = sum(1 for r in degraded_entries if bool(r.get("empty")))
+    if exported_cues == 0 and any(bool(r.get("empty")) for r in degraded_entries):
         raise AppError(
             "ASR_CHUNK_FAILED",
             "语音识别存在未恢复区间，且最终没有可导出的有效字幕，已中止导出以避免覆盖原有字幕。",
@@ -642,11 +767,13 @@ def publish_job_outputs(
             bilingual_filename: _sha256_file(staged_bilingual),
             **({"source.bin": _sha256_file(stage_dir / "source.bin")} if source is not None else {}),
         }
-        if (metadata or {}).get("review_ranges"):
+        if marks:
             from asr.review import review_text
             review_path = stage_dir / "review.txt"
-            write_bytes_atomic(review_path, review_text(metadata["review_ranges"]).encode("utf-8-sig"))
+            write_bytes_atomic(review_path, review_text(marks).encode("utf-8-sig"))
             file_hashes["review.txt"] = _sha256_file(review_path)
+        if exported_cues <= 0 and on_empty_export_log is not None:
+            on_empty_export_log(source_cues)
         if run_log_path is not None and run_log_path.is_file():
             staged_log = stage_dir / log_filename
             write_bytes_atomic(staged_log, run_log_path.read_bytes())
@@ -663,6 +790,10 @@ def publish_job_outputs(
             "srt_filename": srt_filename,
             "bilingual_filename": bilingual_filename,
             "cue_count": exported_cues,
+            "source_cue_count": source_cues,
+            "asr_degraded_count": degraded_count,
+            "asr_degraded_empty_count": degraded_empty_count,
+            "review_count": len(marks),
             "files": file_hashes,
         }
         write_json_atomic(stage_dir / "manifest.json", manifest)
@@ -678,6 +809,15 @@ def publish_job_outputs(
     except BaseException:
         shutil.rmtree(stage_dir, ignore_errors=True)
         raise
+
+    if exported_cues <= 0:
+        return PublishedOutput(
+            generation_dir=final_gen_dir,
+            exported_srt_path=target_srt_path,
+            cue_count=0,
+            skipped_empty_export=True,
+            source_cue_count=source_cues,
+        )
 
     export_err = ""
     export_err_code = ""
@@ -704,4 +844,5 @@ def publish_job_outputs(
         cue_count=exported_cues,
         export_error=export_err,
         export_error_code=export_err_code,
+        source_cue_count=source_cues,
     )

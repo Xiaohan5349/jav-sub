@@ -112,7 +112,19 @@ def test_the_computer_sleeps_only_when_nothing_is_left(site: Site, calls: list[s
     _seed(site, "queued", "done")
     assert [all_done(action) for action in ("sleep", "shutdown")] == [409, 409] and calls == []
     assert all_done("remind") == 200
+    _tell(site, "UPDATE jobs SET status = 'paused' WHERE job_id = 'j0'")
+    assert all_done("sleep") == 409
     _tell(site, "UPDATE jobs SET status = 'failed' WHERE job_id = 'j0'")
+    for active in ({"gpu0", "gpu1"}, {"gpu1"}):
+        monkeypatch.setattr(site.rt, "_active_job_ids", active)
+        assert all_done("shutdown") == 409
+    monkeypatch.setattr(site.rt, "_active_job_ids", set())
+    monkeypatch.setattr(site.rt, "_pausing_job_ids", {"gpu1"})
+    assert all_done("sleep") == 409
+    monkeypatch.setattr(site.rt, "_pausing_job_ids", set())
+    monkeypatch.setattr(site.rt.prefetch, "has_active_workers", lambda: True)
+    assert all_done("shutdown") == 409
+    monkeypatch.setattr(site.rt.prefetch, "has_active_workers", lambda: False)
     for work, value in (("_storage_cleaning", True), ("_archive_reads_inflight", 1), ("_name_draft_cancel", object()), ("_mux_active", True)):
         idle = getattr(site.rt, work)
         monkeypatch.setattr(site.rt, work, value)

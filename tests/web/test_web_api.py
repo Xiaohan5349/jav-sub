@@ -376,6 +376,10 @@ def test_web_api_pause_resume_move_next_and_update_block(tmp_path: Path, monkeyp
             j1, j2, j3 = r_sub.json()["ids"]
             assert await asyncio.to_thread(started_first.wait, 5.0)
 
+            # While a job is actively running / queued, updates remain blocked and suggest pausing first.
+            ok_upd_run, reason_run = rt._can_start_update()
+            assert ok_upd_run is False and "全部暂停" in reason_run
+
             r_pause = await client.post("/api/jobs/pause-all")
             assert r_pause.status_code == 200 and r_pause.json()["paused_queued"] == 2
 
@@ -389,9 +393,24 @@ def test_web_api_pause_resume_move_next_and_update_block(tmp_path: Path, monkeyp
             assert statuses == {j1: "paused", j2: "paused", j3: "paused"}
             assert (ws.jobs_tmp_dir / j1 / "audio" / "keep.wav").is_file()
 
-            # Update remains blocked with the shared message while jobs are paused.
+            # Once all remaining jobs are paused, model updates are allowed without cancelling the queue.
             ok_upd, reason = rt._can_start_update()
-            assert ok_upd is False and "未结束的任务" in reason
+            assert ok_upd is True and reason == ""
+
+            # While an update is running, resume-all, dispatcher claiming, and cross-update starts are blocked.
+            monkeypatch.setattr(rt.updater, "is_updating", lambda: True)
+            assert rt._can_dispatch_next() is False
+            r_res_blocked = await client.post("/api/jobs/resume-all")
+            assert r_res_blocked.status_code == 409 and r_res_blocked.json()["code"] == "UPDATE_IN_PROGRESS"
+            r_mu_blocked = await client.post("/api/model-update/start")
+            assert r_mu_blocked.status_code == 409 and r_mu_blocked.json()["code"] == "UPDATE_IN_PROGRESS"
+            monkeypatch.setattr(rt.updater, "is_updating", lambda: False)
+
+            monkeypatch.setattr(rt.model_updater, "is_updating", lambda: True)
+            assert rt._can_dispatch_next() is False
+            r_sw_blocked = await client.post("/api/update/start")
+            assert r_sw_blocked.status_code == 409 and r_sw_blocked.json()["code"] == "UPDATE_DISABLED"
+            monkeypatch.setattr(rt.model_updater, "is_updating", lambda: False)
 
             # Promote j3 ahead of j1 and j2, then resume all -> execution follows [j3, j1, j2].
             r_move = await client.post(f"/api/jobs/{j3}/move-next")
@@ -1723,3 +1742,454 @@ def test_web_api_rejects_outputs_dir_and_guards_settings_and_mux(
         asyncio.run(_scenario())
     finally:
         rt.shutdown()
+
+
+def test_whats_new_version_state_lifecycle_and_api(tmp_path: Path) -> None:
+    from core.paths import read_app_version, read_bundled_release_notes
+    from core.updater import UpdateManager
+
+    bundled_notes = read_bundled_release_notes()
+    assert bundled_notes and "### " in bundled_notes and "\n- " in bundled_notes
+    cur_ver = read_app_version()
+
+    async def _fetch_status(app: Any) -> dict[str, Any]:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:2233") as client:
+            resp = await client.get("/api/update/status")
+            assert resp.status_code == 200
+            return resp.json()
+
+    async def _ack_notes(app: Any) -> dict[str, Any]:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:2233") as client:
+            resp = await client.post("/api/update/acknowledge-notes")
+            assert resp.status_code == 200
+            return resp.json()
+
+    # 1. Fresh install: no state.db and empty outputs -> do NOT pop What's New.
+    ws_fresh = WorkspacePaths(tmp_path / "ws_fresh")
+    app_fresh = create_app(paths=ws_fresh, start_background_probes=False, start_worker=False)
+    try:
+        st = asyncio.run(_fetch_status(app_fresh))
+        assert st["current_release_notes"] == bundled_notes
+        assert st["whats_new"]["show"] is False
+        assert st["whats_new"]["version"] == cur_ver
+        saved = json.loads(ws_fresh.version_state_path.read_text(encoding="utf-8"))
+        assert saved["last_started_version"] == cur_ver
+        assert saved["last_acknowledged_version"] == cur_ver
+    finally:
+        app_fresh.state.runtime.shutdown()
+
+    # 2. First upgrade from <= v1.1.21: existing state.db, no version-state.json -> show without guessing old version.
+    ws_legacy = WorkspacePaths(tmp_path / "ws_legacy")
+    ws_legacy.ensure_runtime_dirs()
+    ws_legacy.web_db_path.write_bytes(b"")
+    app_legacy = create_app(paths=ws_legacy, start_background_probes=False, start_worker=False)
+    try:
+        st = asyncio.run(_fetch_status(app_legacy))
+        assert st["whats_new"]["show"] is True
+        assert st["whats_new"]["previous_version"] == ""
+        assert st["whats_new"]["notes"] == bundled_notes
+    finally:
+        app_legacy.state.runtime.shutdown()
+
+    # 3. Normal upgrade (1.1.21 -> cur_ver): persists across unacknowledged restart, acks via API, syncs sibling.
+    ws_upg = WorkspacePaths(tmp_path / "ws_upgrade")
+    ws_upg.ensure_runtime_dirs()
+    ws_upg.version_state_path.write_text(
+        json.dumps({"last_started_version": "1.1.21", "last_acknowledged_version": "1.1.21"}),
+        encoding="utf-8",
+    )
+    app_upg_1 = create_app(paths=ws_upg, start_background_probes=False, start_worker=False)
+    try:
+        st1 = asyncio.run(_fetch_status(app_upg_1))
+        assert st1["whats_new"]["show"] is True
+        assert st1["whats_new"]["previous_version"] == "1.1.21"
+    finally:
+        app_upg_1.state.runtime.shutdown()
+
+    app_upg_2 = create_app(paths=ws_upg, start_background_probes=False, start_worker=False)
+    sibling = UpdateManager(paths=ws_upg)
+    try:
+        st2 = asyncio.run(_fetch_status(app_upg_2))
+        assert st2["whats_new"]["show"] is True
+        assert st2["whats_new"]["previous_version"] == "1.1.21"
+        assert sibling.status()["whats_new"]["show"] is True
+
+        acked = asyncio.run(_ack_notes(app_upg_2))
+        assert acked["whats_new"]["show"] is False
+        assert sibling.status()["whats_new"]["show"] is False
+        saved = json.loads(ws_upg.version_state_path.read_text(encoding="utf-8"))
+        assert saved["last_acknowledged_version"] == cur_ver
+    finally:
+        app_upg_2.state.runtime.shutdown()
+
+    app_upg_3 = create_app(paths=ws_upg, start_background_probes=False, start_worker=False)
+    try:
+        st3 = asyncio.run(_fetch_status(app_upg_3))
+        assert st3["whats_new"]["show"] is False
+    finally:
+        app_upg_3.state.runtime.shutdown()
+
+    # 4. Downgrade: never pop What's New, reset to current version.
+    ws_down = WorkspacePaths(tmp_path / "ws_downgrade")
+    ws_down.ensure_runtime_dirs()
+    ws_down.version_state_path.write_text(
+        json.dumps({"last_started_version": "9.9.9", "last_acknowledged_version": "9.9.9"}),
+        encoding="utf-8",
+    )
+    app_down = create_app(paths=ws_down, start_background_probes=False, start_worker=False)
+    try:
+        st = asyncio.run(_fetch_status(app_down))
+        assert st["whats_new"]["show"] is False
+        saved = json.loads(ws_down.version_state_path.read_text(encoding="utf-8"))
+        assert saved["last_started_version"] == cur_ver
+        assert saved["last_acknowledged_version"] == cur_ver
+    finally:
+        app_down.state.runtime.shutdown()
+
+    # 5. Corrupt version-state.json on an existing workspace: heal cleanly, do NOT pop What's New.
+    ws_corrupt = WorkspacePaths(tmp_path / "ws_corrupt")
+    ws_corrupt.ensure_runtime_dirs()
+    ws_corrupt.web_db_path.write_bytes(b"")
+    ws_corrupt.version_state_path.write_text("{not-valid-json", encoding="utf-8")
+    app_corrupt = create_app(paths=ws_corrupt, start_background_probes=False, start_worker=False)
+    try:
+        st = asyncio.run(_fetch_status(app_corrupt))
+        assert st["whats_new"]["show"] is False
+        saved = json.loads(ws_corrupt.version_state_path.read_text(encoding="utf-8"))
+        assert saved["last_acknowledged_version"] == cur_ver
+    finally:
+        app_corrupt.state.runtime.shutdown()
+
+    # 6. Corrupt non-UTF-8 release-notes.md must NEVER crash startup; skips What's New gracefully.
+    ws_bad_md = WorkspacePaths(tmp_path / "ws_bad_md")
+    ws_bad_md.ensure_runtime_dirs()
+    bad_notes = ws_bad_md.root / "src" / "web" / "static" / "release-notes.md"
+    bad_notes.parent.mkdir(parents=True, exist_ok=True)
+    bad_notes.write_bytes(b"\xff\xfe\x80invalid-utf8")
+    ws_bad_md.version_state_path.write_text(
+        json.dumps({"last_started_version": "1.1.21", "last_acknowledged_version": "1.1.21"}),
+        encoding="utf-8",
+    )
+    assert read_bundled_release_notes(ws_bad_md.root) == ""
+    app_bad_md = create_app(paths=ws_bad_md, start_background_probes=False, start_worker=False)
+    try:
+        st = asyncio.run(_fetch_status(app_bad_md))
+        assert st["current_release_notes"] == ""
+        assert st["whats_new"]["show"] is False
+    finally:
+        app_bad_md.state.runtime.shutdown()
+
+
+def test_acknowledge_version_state_logs_warning_on_persist_error(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    from core import updater as upd_mod
+
+    ws = WorkspacePaths(tmp_path / "ws_ack_warn")
+    ws.ensure_runtime_dirs()
+
+    def _fail_write(*_a: Any, **_kw: Any) -> None:
+        raise PermissionError("simulated readonly disk")
+
+    monkeypatch.setattr(upd_mod, "write_json_atomic", _fail_write)
+    with caplog.at_level(logging.WARNING, logger="core.updater"):
+        ok = upd_mod.acknowledge_version_state(ws, "1.1.22")
+    assert ok is False
+    assert any("Failed persisting acknowledged version state" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.e2e
+def test_job_list_and_sse_expose_degraded_counts(tmp_path: Path) -> None:
+    from pipeline.publisher import publish_job_outputs
+
+    ws = WorkspacePaths(tmp_path / "counts_ws")
+    ws.ensure_runtime_dirs()
+    app = create_app(paths=ws, start_background_probes=False, start_worker=False)
+    rt = app.state.runtime
+    video = tmp_path / "sample.mp4"
+    video.write_bytes(b"v")
+
+    async def _scenario() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:2233") as client:
+            r = await client.post("/api/jobs", json={"video_paths": [str(video)], "mode": "zh", "output_dir": ""})
+            jid = r.json()["ids"][0]
+
+            # Queued job defaults to zero counts.
+            j_queued = (await client.get(f"/api/jobs/{jid}")).json()
+            assert j_queued["asr_degraded_count"] == 0
+            assert j_queued["asr_degraded_empty_count"] == 0
+
+            claimed = rt.store.start_run(jid)
+            assert claimed is not None
+            pub = publish_job_outputs(
+                ws,
+                job_id=jid,
+                run_id=str(claimed["run_id"]),
+                video_path=video,
+                target_srt_path=tmp_path / "sample.srt",
+                mode="zh",
+                target_lang="简体中文",
+                cues=[{"start": 0.5, "end": 2.0, "speaker": "", "text": "おはよう。"}],
+                translations=["早安。"],
+                run_log_path=None,
+                metadata={
+                    "asr_degraded_ranges": [
+                        {"start": 5.0, "end": 35.0, "reason": "loop_detected", "empty": True},
+                        {"start": 40.0, "end": 45.0, "reason": "truncated_at_cap", "empty": False},
+                    ]
+                },
+            )
+            rt.store.finish_run(
+                jid,
+                str(claimed["run_id"]),
+                status="done",
+                subtitle_cue_count=1,
+                generation_dir=str(pub.generation_dir),
+            )
+
+            listed = (await client.get("/api/jobs")).json()["jobs"]
+            item = next(j for j in listed if j["id"] == jid)
+            assert item["asr_degraded_count"] == 2
+            assert item["asr_degraded_empty_count"] == 1
+
+            init_chunks: list[bytes] = []
+            got_init = asyncio.Event()
+
+            async def _sse_receive() -> dict[str, Any]:
+                await got_init.wait()
+                return {"type": "http.disconnect"}
+
+            async def _sse_send(message: dict[str, Any]) -> None:
+                if message.get("type") == "http.response.body":
+                    chunk = bytes(message.get("body") or b"")
+                    if chunk:
+                        init_chunks.append(chunk)
+                        got_init.set()
+
+            await app(
+                {
+                    "type": "http",
+                    "asgi": {"version": "3.0"},
+                    "http_version": "1.1",
+                    "method": "GET",
+                    "scheme": "http",
+                    "path": "/api/events",
+                    "raw_path": b"/api/events",
+                    "query_string": b"",
+                    "headers": [(b"host", b"127.0.0.1:2233")],
+                    "client": ("127.0.0.1", 50000),
+                    "server": ("127.0.0.1", 2233),
+                },
+                _sse_receive,
+                _sse_send,
+            )
+            init_line = next(
+                ln for ln in b"".join(init_chunks).decode("utf-8").splitlines() if ln.startswith("data:")
+            )
+            init_event = json.loads(init_line[5:].strip())
+            assert init_event["kind"] == "init"
+            init_item = next(j for j in init_event["jobs"] if j["id"] == jid)
+            assert init_item["asr_degraded_count"] == 2
+            assert init_item["asr_degraded_empty_count"] == 1
+
+    try:
+        asyncio.run(_scenario())
+    finally:
+        rt.shutdown()
+
+
+def test_retry_job_mode_override_and_validation(tmp_path: Path) -> None:
+    from core.store import NewJobRequest
+
+    ws = WorkspacePaths(tmp_path / "retry_mode_ws")
+    ws.ensure_runtime_dirs()
+    app = create_app(paths=ws, start_background_probes=False, start_worker=False)
+    rt = app.state.runtime
+
+    v1 = tmp_path / "sample-retry-a.mp4"
+    v2 = tmp_path / "sample-retry-b.mp4"
+    s1 = tmp_path / "sample-retry-c.srt"
+    v1.write_bytes(b"v1")
+    v2.write_bytes(b"v2")
+    s1.write_text("1\n00:00:00,000 --> 00:00:01,000\nテスト\n", encoding="utf-8")
+
+    # Seed: failed video (zh/api), failed srt (zh/api), export_failed video (zh), and active ja_only conflict video.
+    ids, _, _ = rt.store.submit_batch(
+        [
+            NewJobRequest(video_path=v1, output_dir="", mode="zh", target_lang="简体中文", backend="api"),
+            NewJobRequest(video_path=s1, output_dir="", mode="zh", target_lang="简体中文", backend="api", job_kind="srt"),
+            NewJobRequest(video_path=v2, output_dir="", mode="zh", target_lang="简体中文", backend="api"),
+        ]
+    )
+    jid_vid, jid_srt, jid_exp = ids
+    for jid, st_name in ((jid_vid, "failed"), (jid_srt, "failed"), (jid_exp, "export_failed")):
+        started = rt.store.start_run(jid)
+        assert started is not None
+        rt.store.finish_run(jid, str(started["run_id"]), status=st_name, error_code="API_ERROR", error_message="refused")
+
+    async def _scenario() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:2233") as client:
+            # 1. Invalid mode rejected with HTTP 400.
+            r_bad = await client.post(f"/api/jobs/{jid_vid}/retry", json={"mode": "bogus"})
+            assert r_bad.status_code == 400
+
+            # 2. Failed SRT job cannot switch to ja_only (HTTP 400 INVALID_MODE), but can switch to bilingual.
+            r_srt_ja = await client.post(f"/api/jobs/{jid_srt}/retry", json={"mode": "ja_only"})
+            assert r_srt_ja.status_code == 400 and r_srt_ja.json()["code"] == "INVALID_MODE"
+            r_srt_bi = await client.post(f"/api/jobs/{jid_srt}/retry", json={"mode": "bilingual"})
+            assert r_srt_bi.status_code == 200 and r_srt_bi.json()["mode"] == "bilingual"
+
+            # 3. export_failed job rejects mode switch (HTTP 400 INVALID_MODE), allows empty body same-mode retry.
+            r_exp_ja = await client.post(f"/api/jobs/{jid_exp}/retry", json={"mode": "ja_only"})
+            assert r_exp_ja.status_code == 400 and r_exp_ja.json()["code"] == "INVALID_MODE"
+            r_exp_ok = await client.post(f"/api/jobs/{jid_exp}/retry")
+            assert r_exp_ok.status_code == 200 and r_exp_ok.json()["mode"] == "zh"
+
+            # 4. Active .ja.srt output conflict rejects zh -> ja_only switch with HTTP 409 OUTPUT_CONFLICT.
+            c_ids, _, _ = rt.store.submit_batch(
+                [NewJobRequest(video_path=v1, output_dir="", mode="ja_only", target_lang="简体中文", backend="llamacpp")],
+                paused=True,
+            )
+            r_conf = await client.post(f"/api/jobs/{jid_vid}/retry", json={"mode": "ja_only"})
+            assert r_conf.status_code == 409 and r_conf.json()["code"] == "OUTPUT_CONFLICT"
+            # Remove conflicting job, then retry failed video as ja_only -> succeeds with `.ja.srt` target!
+            rt.store.request_cancel(c_ids[0])
+            r_ja = await client.post(f"/api/jobs/{jid_vid}/retry", json={"mode": "ja_only"})
+            assert r_ja.status_code == 200
+            body = r_ja.json()
+            assert body["mode"] == "ja_only"
+            assert body["status"] == "queued"
+            assert str(body["output_path"]).lower().endswith("sample-retry-a.ja.srt")
+            # Switching mode to a new target path upgrades overwrite -> rename to protect existing files.
+            assert body["on_exists"] == "rename"
+
+            # 5. P1/P2: Switching mode when `.ja.srt` already exists on disk NEVER overwrites it,
+            #    auto-numbered `.1.srt` is cleared cleanly, and dry-run plan matches actual resolved path.
+            v_disk = tmp_path / "sample-keep-ja.mp4"
+            v_disk.write_bytes(b"vd")
+            existing_ja = tmp_path / "sample-keep-ja.ja.srt"
+            existing_ja.write_text("1\n00:00:00,000 --> 00:00:01,000\n人工字幕\n", encoding="utf-8")
+            existing_zh = tmp_path / "sample-keep-ja.srt"
+            existing_zh.write_text("1\n00:00:00,000 --> 00:00:01,000\n已有译文\n", encoding="utf-8")
+            d_ids, _, _ = rt.store.submit_batch(
+                [
+                    NewJobRequest(
+                        video_path=v_disk,
+                        output_dir="",
+                        mode="zh",
+                        target_lang="简体中文",
+                        backend="api",
+                        explicit_output_srt=str(tmp_path / "sample-keep-ja.1.srt"),
+                        on_exists="overwrite",
+                    )
+                ]
+            )
+            jid_disk = d_ids[0]
+            d_started = rt.store.start_run(jid_disk)
+            assert d_started is not None
+            rt.store.finish_run(jid_disk, str(d_started["run_id"]), status="failed", error_code="API_ERROR")
+            _, dry_plan = rt.store.plan_retry(
+                jid_disk, backend="llamacpp", target_lang="简体中文", max_workers=4, mode="ja_only"
+            )
+            assert dry_plan is not None
+            assert dry_plan["on_exists"] == "rename"
+            assert str(dry_plan["output_path"]).lower().endswith("sample-keep-ja.1.ja.srt")
+            r_disk = await client.post(f"/api/jobs/{jid_disk}/retry", json={"mode": "ja_only"})
+            assert r_disk.status_code == 200
+            assert str(r_disk.json()["output_path"]).lower() == str(dry_plan["output_path"]).lower()
+            assert "人工字幕" in existing_ja.read_text(encoding="utf-8")
+
+    try:
+        asyncio.run(_scenario())
+    finally:
+        rt.shutdown()
+
+
+def test_retry_preserves_queue_order_and_bulk_retry_failed_api(tmp_path: Path) -> None:
+    from core.store import JobStore, NewJobRequest
+
+    ws = WorkspacePaths(tmp_path / "retry_order_ws")
+    ws.ensure_runtime_dirs()
+    app = create_app(paths=ws, start_background_probes=False, start_worker=False)
+    rt = app.state.runtime
+
+    vids = []
+    for i in range(1, 7):
+        p = tmp_path / f"sample-ord-{i}.mp4"
+        p.write_bytes(f"v{i}".encode("ascii"))
+        vids.append(p)
+
+    # Batch 1..6: 1=done, 2=failed, 3=running, 4=failed, 5=queued, 6=cancelled.
+    ids, _, _ = rt.store.submit_batch(
+        [NewJobRequest(video_path=p, output_dir="", mode="ja_only", target_lang="简体中文", backend="llamacpp") for p in vids]
+    )
+    j1, j2, j3, j4, j5, j6 = ids
+    for jid, end_st in ((j1, "done"), (j2, "failed"), (j3, "running"), (j4, "failed")):
+        st = rt.store.start_run(jid)
+        assert st is not None
+        if end_st != "running":
+            rt.store.finish_run(jid, str(st["run_id"]), status=end_st)
+    rt.store.request_cancel(j6)
+
+    async def _scenario() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:2233") as client:
+            r_bulk = await client.post("/api/jobs/retry-failed")
+            assert r_bulk.status_code == 200
+            payload = r_bulk.json()
+            assert payload["retried"] == 2
+            assert payload["ids"] == [j2, j4]
+            assert payload["skipped_count"] == 0
+
+            # Cancelled job j6 must stay cancelled; next claimed jobs follow original order: 2 -> 4 -> 5 (after running 3).
+            j6_rec, _, _, _ = rt.store.get_job(j6)
+            assert j6_rec is not None and j6_rec["status"] == "cancelled"
+            claimed_seq: list[str] = []
+            while True:
+                nxt = rt.store.claim_next_queued_job()
+                if nxt is None:
+                    break
+                claimed_seq.append(str(nxt["id"]))
+            assert claimed_seq == [j2, j4, j5]
+
+    try:
+        asyncio.run(_scenario())
+    finally:
+        rt.shutdown()
+
+    # P2: Legal queue_order <= 0 (produced by pause + move-next) must stay preserved on retry, not move to back.
+    ws_zero = WorkspacePaths(tmp_path / "retry_zero_order_ws")
+    ws_zero.ensure_runtime_dirs()
+    st_z = JobStore(ws_zero.web_db_path)
+    try:
+        va, vb, vc = (tmp_path / "ord-a.mp4", tmp_path / "ord-b.mp4", tmp_path / "ord-c.mp4")
+        for p in (va, vb, vc):
+            p.write_bytes(b"v")
+        z_ids, _, _ = st_z.submit_batch(
+            [NewJobRequest(video_path=p, output_dir="", mode="ja_only", target_lang="简体中文", backend="llamacpp") for p in (va, vb, vc)]
+        )
+        ja, jb, jc = z_ids
+        run_a = st_z.claim_next_queued_job()
+        assert run_a is not None and run_a["id"] == ja
+        st_z.move_job_next(jc)  # C -> queue_order=1, B -> queue_order=2
+        st_z.pause_all()
+        paused_a = st_z.finish_run(ja, str(run_a["run_id"]), status="paused")
+        assert paused_a is not None and int(paused_a["queue_order"]) <= 0
+        st_z.resume_all()
+        run_a2 = st_z.claim_next_queued_job()
+        assert run_a2 is not None and run_a2["id"] == ja
+        st_z.finish_run(ja, str(run_a2["run_id"]), status="failed")
+        retried_a = st_z.prepare_retry(ja, backend="llamacpp", target_lang="简体中文", max_workers=4)
+        assert retried_a is not None and int(retried_a["queue_order"]) <= 0
+        order_after = [str(st_z.claim_next_queued_job()["id"]) for _ in range(3)]  # type: ignore[index]
+        assert order_after == [ja, jc, jb]
+    finally:
+        st_z.close()

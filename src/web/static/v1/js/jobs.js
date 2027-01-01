@@ -649,7 +649,10 @@ function populateJobActions(
         showToast(err.message, 'error');
       }
     });
-    actionsEl.append(btnFolder, makeMoreBtn('重新导出或重新翻译'));
+    actionsEl.appendChild(btnFolder);
+    if (job.subtitle_cue_count !== 0 || job.archive_has_source) {
+      actionsEl.appendChild(makeMoreBtn('重新导出或重新翻译'));
+    }
   }
 
   if (job.status === 'failed' || job.status === 'cancelled' || job.status === 'export_failed') {
@@ -716,6 +719,7 @@ function describeProgress(job) {
   if (job.status === 'failed' || job.status === 'export_failed') return [job.error || '处理失败'];
   if (job.status === 'done') {
     const cues = job.subtitle_cue_count;
+    if (cues === 0) return [job.archive_has_source ? '无可导出字幕' : '未检测到对白', '未生成文件'];
     return [cues !== null && cues !== undefined && `${cues} ${DOCUMENTS.has(exportFormat(job).ext) ? '段文本' : '条字幕'}`, `耗时 ${formatDuration(job.duration_s)}`].filter(Boolean);
   }
   if (job.status === 'cancelling') return ['正在安全停止当前阶段...'];
@@ -771,7 +775,7 @@ function patchCard(card, job, isFirstPending, onRefreshNeeded, handlers) {
     ].filter(Boolean).join('\n');
   }
 
-  const actionKey = `${job.status}:${isFirstPending ? '1' : '0'}:${job.mode || ''}:${job.target_lang || ''}:${job.archive_available ? '1' : '0'}:${job.archive_has_translation ? '1' : '0'}:${isTextSourceJob(job) ? '1' : '0'}`;
+  const actionKey = `${job.status}:${isFirstPending ? '1' : '0'}:${job.mode || ''}:${job.target_lang || ''}:${job.archive_available ? '1' : '0'}:${job.archive_has_translation ? '1' : '0'}:${job.archive_has_source ? '1' : '0'}:${job.subtitle_cue_count === 0}:${isTextSourceJob(job) ? '1' : '0'}`;
   if (card.dataset.renderedStatus !== actionKey) {
     populateJobActions(actions, job, onRefreshNeeded, {
       isFirstPending,

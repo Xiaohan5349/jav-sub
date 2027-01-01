@@ -45,6 +45,14 @@ _ACOUSTIC_EVENT_WORDS = (
     r"|音楽|笑い|笑|拍手|咳|ため息|泣き声|泣く|悲鳴|呼吸|息|雑音|無音|歓声|効果音|くしゃみ|いびき|うめき声"
     r"|音乐|笑声|掌声|咳嗽|叹气|哭声|噪声|静音|呼吸声|尖叫|欢呼"
 )
+# Strict non-speech allowlist for ASR loop exemption: intentionally excludes `inaudible`
+# (which signals unintelligible speech rather than guaranteed non-speech).
+_NON_SPEECH_EVENT_WORDS = (
+    r"laughter|laugh|music|bgm|applause|cough|sigh|noise|breath|cry|gasp|silence|chuckle|giggle|sob|scream|groan|moan|kiss"
+    r"|音楽|笑い|笑|拍手|咳|ため息|泣き声|泣く|悲鳴|呼吸|息|雑音|無音|歓声|効果音|くしゃみ|いびき|うめき声"
+    r"|音乐|笑声|掌声|咳嗽|叹气|哭声|噪声|静音|呼吸声|尖叫|欢呼"
+)
+_NON_SPEECH_EVENT_INNER_RE = re.compile(rf"^(?:{_NON_SPEECH_EVENT_WORDS})$", re.IGNORECASE)
 _ACOUSTIC_EVENT_INNER_RE = re.compile(rf"^(?:{_ACOUSTIC_EVENT_WORDS})$", re.IGNORECASE)
 _ACOUSTIC_EVENT_TAG_RE = re.compile(
     rf"\[+\s*(?:{_ACOUSTIC_EVENT_WORDS})\s*\]+",
@@ -246,6 +254,42 @@ def has_moss_structural_markers(raw_text: str) -> bool:
     return any(tok.kind == "ts" for tok in _scan_moss_tokens(raw_text))
 
 
+def is_allowlisted_non_speech_event(tag: str) -> bool:
+    """Return True iff `tag` is an explicit high-confidence non-speech event (excludes `inaudible`/unknown)."""
+    cleaned = str(tag or "").strip()
+    return bool(cleaned and _NON_SPEECH_EVENT_INNER_RE.fullmatch(cleaned))
+
+
+def inspect_moss_raw_structure(raw_text: str) -> tuple[list[str], list[str], bool]:
+    """Return `(plain_text_chunks, non_empty_event_tags, has_empty_brackets)` from raw MOSS output."""
+    plain_chunks: list[str] = []
+    event_tags: list[str] = []
+    has_empty_brackets = False
+    for tok in _scan_moss_tokens(raw_text):
+        if tok.kind == "text":
+            cleaned = normalize_japanese_text(tok.raw)
+            if cleaned and any(ch.isalnum() for ch in cleaned):
+                plain_chunks.append(cleaned)
+        elif tok.kind == "tag":
+            inner = tok.inner.strip()
+            if not inner:
+                has_empty_brackets = True
+            else:
+                event_tags.append(inner)
+    return (plain_chunks, event_tags, has_empty_brackets)
+
+
+def extract_moss_plain_text_chunks(raw_text: str) -> list[str]:
+    """Return normalized non-empty plain-text chunks outside `[...]` structural tags."""
+    plain_chunks, _tags, _has_empty = inspect_moss_raw_structure(raw_text)
+    return plain_chunks
+
+
+def has_moss_speech_text(raw_text: str) -> bool:
+    """Return True if raw output contains dialogue text outside `[...]` structural tags."""
+    return bool(extract_moss_plain_text_chunks(raw_text))
+
+
 def detect_token_cycle(
     token_ids: list[int],
     *,
@@ -283,13 +327,21 @@ def detect_moss_repetition_loop(
     max_same_event_run: int = 6,
     max_any_event_run: int = 8,
     max_tight_speaker_run: int = 10,
+    max_empty_brackets: int = 3,
 ) -> bool:
-    """Detect MOSS decoding loops (repeated non-speech event tags or back-to-back identical lines)."""
+    """Detect MOSS decoding loops (repeated event tags, back-to-back identical lines, or `[]` collapse)."""
     text = str(raw_text or "")
     if not text:
         return False
 
-    headers = _collect_structural_headers(_scan_moss_tokens(text))
+    tokens = _scan_moss_tokens(text)
+    empty_bracket_count = sum(1 for tok in tokens if tok.kind == "tag" and not tok.inner)
+    if empty_bracket_count >= max_empty_brackets:
+        return True
+    if empty_bracket_count > 0 and not parse_moss_transcript(text):
+        return True
+
+    headers = _collect_structural_headers(tokens)
     if not headers:
         return False
 
@@ -329,6 +381,11 @@ def detect_moss_repetition_loop(
                 else:
                     tight_run = 1
     return False
+
+
+def _estimate_missing_end_duration_s(text: str) -> float:
+    """Upper bound (seconds) when a turn omits its closing `[end]` timestamp."""
+    return max(5.0, len(text) * 0.35 + 2.5)
 
 
 def parse_moss_transcript(
@@ -377,9 +434,12 @@ def parse_moss_transcript(
             if pending_end_ts is not None:
                 end_s = pending_end_ts
             elif next_header_ts is not None and next_header_ts >= start_s:
-                end_s = next_header_ts
+                end_s = min(next_header_ts, start_s + _estimate_missing_end_duration_s(cleaned))
             elif max_duration is not None:
-                end_s = max(start_s, max_duration)
+                end_s = min(
+                    max(start_s, max_duration),
+                    start_s + _estimate_missing_end_duration_s(cleaned),
+                )
             else:
                 end_s = start_s + 1.0
 
@@ -441,10 +501,14 @@ def parse_moss_transcript(
             continue
 
         # Standalone `[tag]` / `[speaker]` without a preceding `[ts]` inside a speaker turn.
+        if not tok.inner:
+            # Drop malformed empty brackets `[]`; keep a word-boundary space when between text.
+            if curr_parts and not curr_parts[-1].endswith((" ", "\t", "\n")):
+                curr_parts.append(" ")
+            i += 1
+            continue
         norm_inner = tok.inner.lower()
-        if tok.inner and (
-            _ACOUSTIC_EVENT_INNER_RE.fullmatch(tok.inner) or norm_inner in chunk_event_tags
-        ):
+        if _ACOUSTIC_EVENT_INNER_RE.fullmatch(tok.inner) or norm_inner in chunk_event_tags:
             i += 1
             continue
 

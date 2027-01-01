@@ -26,6 +26,7 @@ class AudioChunkSpec:
     cut_kind: str = "pause"  # pause | valley | hard | end
     start_frame: int | None = None
     end_frame: int | None = None
+    digital_silence: bool = False
 
 
 @dataclass(frozen=True)
@@ -304,6 +305,7 @@ def plan_wav_chunk_specs(
             src.setpos(start_frame)
             hasher = hashlib.sha256()
             actual_bytes = 0
+            digital_silence = True
             while remaining > 0:
                 if cancel_event is not None and cancel_event.is_set():
                     raise JobCancelledError("任务已取消")
@@ -312,6 +314,8 @@ def plan_wav_chunk_specs(
                 if not buf:
                     break
                 hasher.update(buf)
+                if digital_silence and np.frombuffer(buf, dtype=np.uint8).any():
+                    digital_silence = False
                 actual_bytes += len(buf)
                 got_frames = len(buf) // frame_bytes
                 if got_frames <= 0:
@@ -333,6 +337,7 @@ def plan_wav_chunk_specs(
                     cut_kind=ck,
                     start_frame=start_frame,
                     end_frame=start_frame + actual_frames,
+                    digital_silence=digital_silence,
                 )
             )
     return specs

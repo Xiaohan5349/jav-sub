@@ -30,19 +30,26 @@ from asr.moss_spec import (
     compute_moss_max_new_tokens,
     detect_moss_repetition_loop,
     has_moss_structural_markers,
+    inspect_moss_raw_structure,
+    is_allowlisted_non_speech_event,
     normalize_japanese_text,
     parse_moss_transcript,
 )
+from subtitles.vocalisation import classify_vocalisation_tokens
 from core.errors import (
     AppError,
     FatalCudaError,
     JobCancelledError,
     format_exit_code,
     is_fatal_cuda_error,
+    is_fatal_ntstatus_exit_code,
+    is_oom_error_text,
 )
 from core.gpu import (
     DEFAULT_MIN_PHYSICAL_VRAM_MB,
     GpuCoordinator,
+    GpuTarget,
+    SlotFileLockGuard,
     allow_all_vulkan_discrete_devices,
     require_cuda_gpu,
     terminate_process_tree,
@@ -58,9 +65,26 @@ logger = logging.getLogger(__name__)
 class AsrWorkerManager:
     """Manages a single warm `asr.worker` child process coordinated by `GpuCoordinator`."""
 
-    def __init__(self, paths: WorkspacePaths, gpu: GpuCoordinator) -> None:
+    def __init__(
+        self,
+        paths: WorkspacePaths,
+        gpu: GpuCoordinator,
+        *,
+        gpu_index: int = 0,
+        gpu_target: GpuTarget | None = None,
+        slot_lock: SlotFileLockGuard | None = None,
+        has_peers_fn: Callable[[], bool] | None = None,
+        idle_poll_interval_s: float = 0.5,
+    ) -> None:
         self.paths = paths
         self.gpu = gpu
+        self.gpu_target = gpu_target
+        self.gpu_index = (
+            max(0, int(gpu_target.probe_index)) if gpu_target is not None else max(0, int(gpu_index))
+        )
+        self._slot_lock = slot_lock
+        self._has_peers_fn = has_peers_fn
+        self._idle_poll_interval_s = max(0.05, float(idle_poll_interval_s))
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
         self._loaded_base_key: tuple[Any, ...] | None = None
@@ -69,6 +93,7 @@ class AsrWorkerManager:
         self._loaded_unified: bool = False
         self._loaded_auto: bool = False
         self._loaded_cold_single: bool = False
+        self._worker_log_path: Path | None = None
         self._idle_timer: threading.Timer | None = None
         self.gpu.register_evict_hook("asr", self.shutdown)
 
@@ -84,6 +109,8 @@ class AsrWorkerManager:
             self._loaded_auto = False
             self._loaded_cold_single = False
         if proc is None:
+            if self._slot_lock is not None:
+                self._slot_lock.mark_asr_resident(False)
             return True
 
         def _close_pipes(*, close_stdout: bool = True) -> None:
@@ -97,6 +124,8 @@ class AsrWorkerManager:
 
         if proc.poll() is not None:
             _close_pipes()
+            if self._slot_lock is not None:
+                self._slot_lock.mark_asr_resident(False)
             return True
         if not force:
             try:
@@ -106,6 +135,8 @@ class AsrWorkerManager:
                     proc.stdin.close()
                 proc.wait(timeout=4.0)
                 _close_pipes()
+                if self._slot_lock is not None:
+                    self._slot_lock.mark_asr_resident(False)
                 return True
             except Exception:
                 pass
@@ -119,6 +150,8 @@ class AsrWorkerManager:
             self.gpu.record_stuck_process("asr", proc)
             return False
         _close_pipes()
+        if self._slot_lock is not None:
+            self._slot_lock.mark_asr_resident(False)
         return True
 
     def _ensure_worker_stopped(self, *, force: bool = False) -> None:
@@ -133,15 +166,107 @@ class AsrWorkerManager:
             self._idle_timer.cancel()
             self._idle_timer = None
 
+    def _schedule_idle_tick_unlocked(self, deadline: float, *, force_poll: bool = False) -> None:
+        if force_poll:
+            delay = self._idle_poll_interval_s
+        else:
+            remaining = max(0.0, deadline - time.monotonic())
+            delay = (
+                min(self._idle_poll_interval_s, remaining)
+                if self._has_peers_fn is not None
+                else remaining
+            )
+            delay = max(0.01, delay)
+        timer = threading.Timer(delay, self._on_idle_tick, args=(deadline,))
+        timer.daemon = True
+        timer.start()
+        self._idle_timer = timer
+
+    def _reap_dead_proc_or_schedule(
+        self,
+        deadline: float,
+        *,
+        clear_timer: bool = False,
+        schedule: bool = False,
+        force_poll: bool = False,
+    ) -> bool:
+        """Reap an exited idle child process (releasing its slot lock) or optionally schedule the next tick.
+
+        Returns True iff a live child process remains attached.
+        """
+        dead_proc: subprocess.Popen[str] | None = None
+        with self._lock:
+            if clear_timer:
+                self._idle_timer = None
+            if self._proc is None:
+                return False
+            if self._proc.poll() is not None:
+                dead_proc = self._proc
+                self._proc = None
+                self._loaded_base_key = None
+                self._loaded_parallel = 1
+                self._loaded_ctx = DEFAULT_BASE_N_CTX
+                self._loaded_unified = False
+                self._loaded_auto = False
+                self._loaded_cold_single = False
+            elif schedule and self._idle_timer is None:
+                self._schedule_idle_tick_unlocked(deadline, force_poll=force_poll)
+                return True
+            else:
+                return True
+        for pipe in (getattr(dead_proc, "stdin", None), getattr(dead_proc, "stdout", None)):
+            if pipe is not None and not getattr(pipe, "closed", False):
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+        with self._lock:
+            still_empty = self._proc is None
+        if still_empty and self._slot_lock is not None:
+            self._slot_lock.mark_asr_resident(False)
+        return False
+
+    def _on_idle_tick(self, deadline: float) -> None:
+        if not self._reap_dead_proc_or_schedule(deadline, clear_timer=True, schedule=False):
+            return
+        if self._slot_lock is not None and self._slot_lock.is_job_held():
+            # Job still holds GPU (e.g. online API translation after ASR): preserve original deadline
+            # and keep polling at normal interval so idle shutdown never gets dropped or tight-spins.
+            self._reap_dead_proc_or_schedule(deadline, schedule=True, force_poll=True)
+            return
+        peer_present = False
+        if self._has_peers_fn is not None:
+            try:
+                peer_present = bool(self._has_peers_fn())
+            except Exception:
+                peer_present = False
+        if peer_present or time.monotonic() >= deadline:
+            if self._slot_lock is not None and self._slot_lock.is_job_held():
+                self._reap_dead_proc_or_schedule(deadline, schedule=True, force_poll=True)
+                return
+            if peer_present:
+                logger.info("Evicting idle ASR worker to yield GPU to another workspace instance.")
+            self.shutdown()
+            return
+        self._reap_dead_proc_or_schedule(deadline, schedule=True, force_poll=False)
+
     def _schedule_idle_shutdown(self, max_idle_s: float) -> None:
+        if max_idle_s <= 0:
+            self.shutdown()
+            return
+        if self._has_peers_fn is not None:
+            try:
+                if self._has_peers_fn():
+                    self.shutdown()
+                    return
+            except Exception:
+                pass
         with self._lock:
             self._cancel_idle_timer_unlocked()
-            if max_idle_s <= 0 or self._proc is None:
+            if self._proc is None:
                 return
-            timer = threading.Timer(max_idle_s, self.shutdown)
-            timer.daemon = True
-            timer.start()
-            self._idle_timer = timer
+            deadline = time.monotonic() + float(max_idle_s)
+            self._schedule_idle_tick_unlocked(deadline)
 
     def _spawn_worker_command(self) -> list[str]:
         return [sys.executable, "-m", "asr.worker"]
@@ -195,6 +320,9 @@ class AsrWorkerManager:
         model_sha256: str = "",
         mmproj_sha256: str = "",
         gpu_index: int = 0,
+        gpu_device_name: str = "",
+        expected_gpu_name: str = "",
+        expected_gpu_total_mb: int = 0,
         backend: str = "",
         allow_non_amd_vulkan: bool = False,
         n_seq_max: int = 1,
@@ -210,6 +338,9 @@ class AsrWorkerManager:
         req_unified = bool(kv_unified) if req_seq_max > 1 else False
         req_auto = bool(auto_fallback_parallel)
         eff_backend = str(backend or "").strip().lower()
+        eff_dev_name = str(gpu_device_name or "").strip()
+        eff_exp_name = str(expected_gpu_name or "").strip()
+        eff_exp_vram = max(0, int(expected_gpu_total_mb or 0))
         base_key = (
             str(runtime_dir),
             str(model_path),
@@ -217,6 +348,9 @@ class AsrWorkerManager:
             str(model_sha256 or "").lower(),
             str(mmproj_sha256 or "").lower(),
             int(gpu_index),
+            eff_dev_name,
+            eff_exp_name,
+            eff_exp_vram,
             eff_backend,
             bool(allow_non_amd_vulkan),
         )
@@ -257,7 +391,8 @@ class AsrWorkerManager:
         if eff_backend != "vulkan":
             env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
 
-        log_path = self.paths.logs_dir / f"asr-worker-{int(time.time())}.log"
+        log_suffix = f"-gpu{self.gpu_index}" if self.gpu_index > 0 else ""
+        log_path = self.paths.logs_dir / f"asr-worker{log_suffix}-{int(time.time())}.log"
         log_handle = log_path.open("a", encoding="utf-8")
         try:
             proc = subprocess.Popen(
@@ -276,12 +411,15 @@ class AsrWorkerManager:
 
         with self._lock:
             self._proc = proc
+            self._worker_log_path = log_path
             self._loaded_base_key = None
             self._loaded_parallel = 1
             self._loaded_ctx = DEFAULT_BASE_N_CTX
             self._loaded_unified = False
             self._loaded_auto = False
             self._loaded_cold_single = False
+        if self._slot_lock is not None:
+            self._slot_lock.mark_asr_resident(True)
 
         resp = self._send_command(
             proc,
@@ -291,6 +429,9 @@ class AsrWorkerManager:
                 "model_path": str(model_path),
                 "mmproj_path": str(mmproj_path),
                 "gpu_index": int(gpu_index),
+                "gpu_device_name": eff_dev_name,
+                "expected_gpu_name": eff_exp_name,
+                "expected_gpu_total_mb": eff_exp_vram,
                 "backend": eff_backend,
                 "allow_non_amd_vulkan": bool(allow_non_amd_vulkan),
                 "n_seq_max": req_seq_max,
@@ -304,6 +445,8 @@ class AsrWorkerManager:
         if not resp.get("ok"):
             self.shutdown(force=True)
             err = str(resp.get("error") or "ASR worker 模型加载失败")
+            if is_oom_error_text(err):
+                raise AppError("OUT_OF_MEMORY", err)
             if resp.get("fatal_cuda") or is_fatal_cuda_error(RuntimeError(err)):
                 raise FatalCudaError(err)
             raise AppError("ASR_LOAD_FAILED", err)
@@ -327,6 +470,70 @@ class AsrWorkerManager:
                 on_status("语音识别引擎已就绪")
         return proc
 
+    def _current_worker_log_offset(self) -> int:
+        with self._lock:
+            log_path = self._worker_log_path
+        if log_path is None:
+            return 0
+        try:
+            return max(0, int(log_path.stat().st_size))
+        except OSError:
+            return 0
+
+    def _build_worker_crash_error(
+        self,
+        proc: subprocess.Popen[str],
+        exit_code: int | None = None,
+        *,
+        log_offset: int = 0,
+    ) -> AppError:
+        code = exit_code if exit_code is not None else proc.poll()
+        if code is None:
+            try:
+                code = proc.wait(timeout=1.0)
+            except Exception:
+                code = proc.poll()
+        with self._lock:
+            log_path = self._worker_log_path
+        tail_lower = ""
+        if log_path is not None and log_path.is_file():
+            try:
+                with log_path.open("rb") as fh:
+                    fh.seek(0, os.SEEK_END)
+                    size = fh.tell()
+                    eff_offset = int(log_offset) if 0 <= int(log_offset) <= size else 0
+                    start = max(eff_offset, size - 4096)
+                    if start < size:
+                        fh.seek(start)
+                        tail_lower = fh.read(size - start).decode("utf-8", errors="replace").lower()
+            except OSError:
+                tail_lower = ""
+        if (
+            "provided ptx was compiled with an unsupported toolchain" in tail_lower
+            or "driver version is insufficient" in tail_lower
+        ):
+            return FatalCudaError(
+                "NVIDIA 显卡驱动版本过旧，不支持当前 CUDA 13 推理运行库。"
+                "请更新至最新官方 NVIDIA 驱动并重启电脑（或在 config/config.json 中将 GPU_BACKEND 设为 vulkan）。"
+            )
+        if not is_fatal_ntstatus_exit_code(code) and (
+            "out of memory" in tail_lower
+            or "outofdevicememory" in tail_lower
+            or "out_of_device_memory" in tail_lower
+        ):
+            return AppError(
+                "OUT_OF_MEMORY",
+                "显卡显存不足，请关闭其他占用显存的程序后重试（需 ≥ 8 GB 显存）。",
+            )
+        if code is None:
+            return FatalCudaError(
+                "ASR GPU 子进程通信意外中断（暂未获取退出码），请查看 logs/asr-worker-*.log。"
+            )
+        code_str = format_exit_code(code)
+        return FatalCudaError(
+            f"ASR GPU 子进程异常中断（退出状态：{code_str}），请查看 logs/asr-worker-*.log。"
+        )
+
     def _send_command(
         self,
         proc: subprocess.Popen[str],
@@ -337,6 +544,7 @@ class AsrWorkerManager:
     ) -> dict[str, Any]:
         result_box: dict[str, Any] = {}
         err_box: list[BaseException] = []
+        log_offset = self._current_worker_log_offset()
 
         def _io() -> None:
             try:
@@ -345,10 +553,7 @@ class AsrWorkerManager:
                 proc.stdin.flush()
                 line = proc.stdout.readline()
                 if not line:
-                    code_str = format_exit_code(proc.poll())
-                    raise FatalCudaError(
-                        f"ASR GPU 子进程异常中断（退出状态：{code_str}），请查看 logs/asr-worker-*.log。"
-                    )
+                    raise self._build_worker_crash_error(proc, log_offset=log_offset)
                 result_box.update(json.loads(line))
             except BaseException as exc:
                 err_box.append(exc)
@@ -382,6 +587,7 @@ class AsrWorkerManager:
         on_chunk_done: Callable[[dict[str, Any]], None],
     ) -> dict[str, Any]:
         line_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
+        log_offset = self._current_worker_log_offset()
 
         def _io() -> None:
             try:
@@ -423,25 +629,28 @@ class AsrWorkerManager:
                 kind, value = line_queue.get(timeout=0.1)
             except queue.Empty:
                 if not reader.is_alive():
+                    crash_err = self._build_worker_crash_error(proc, log_offset=log_offset)
                     self.shutdown(force=True)
-                    code_str = format_exit_code(proc.poll())
-                    raise FatalCudaError(
-                        f"ASR GPU 子进程异常中断（退出状态：{code_str}），请查看 logs/asr-worker-*.log。"
-                    ) from None
+                    raise crash_err from None
                 continue
 
             if kind == "err":
                 self.shutdown(force=True)
                 raise value
             if kind == "eof":
-                self.shutdown(force=True)
-                code_str = format_exit_code(value)
-                raise FatalCudaError(
-                    f"ASR GPU 子进程异常中断（退出状态：{code_str}），请查看 logs/asr-worker-*.log。"
+                crash_err = self._build_worker_crash_error(
+                    proc,
+                    exit_code=value,
+                    log_offset=log_offset,
                 )
+                self.shutdown(force=True)
+                raise crash_err
 
             msg = value
             event = msg.get("event")
+            if event == "chunk_progress":
+                last_activity = time.monotonic()
+                continue
             if event == "chunk_done":
                 last_activity = time.monotonic()
                 try:
@@ -508,15 +717,16 @@ class AsrWorkerManager:
 
         by_index: dict[int, list[dict[str, Any]]] = {}
         uncached: list[AudioChunkSpec] = []
-        if sig:
-            for ch in chunks:
-                cached = cache.get(sig, ch.pcm_sha256)
-                if cached is not None:
-                    by_index[ch.index] = cached
-                else:
-                    uncached.append(ch)
-        else:
-            uncached = list(chunks)
+        for ch in chunks:
+            # Exactly zero PCM cannot contain dialogue. Older caches may contain hallucinations for it.
+            if ch.digital_silence:
+                by_index[ch.index] = []
+                continue
+            cached = cache.get(sig, ch.pcm_sha256) if sig else None
+            if cached is not None:
+                by_index[ch.index] = cached
+            else:
+                uncached.append(ch)
 
         done_count = len(by_index)
 
@@ -664,14 +874,61 @@ class AsrWorkerManager:
                     on_stage("asr_transcribing", total, total)
                 return self._flatten_global_segments(chunks, global_map)
 
+        def _resolve_gpu_binding(dev: Any) -> tuple[str, int, str, str, int]:
+            b_name = str(getattr(dev, "backend", "") or "").strip().lower()
+            idx_val = (
+                int(dev.index)
+                if dev is not None
+                else (
+                    int(self.gpu_target.device_index)
+                    if self.gpu_target is not None
+                    else int(self.gpu_index)
+                )
+            )
+            shifted = (
+                dev is not None
+                and self.gpu_target is not None
+                and int(dev.index) != int(self.gpu_target.device_index)
+            )
+            if b_name == "cuda":
+                rt_name = (
+                    str(getattr(dev, "runtime_name", "") or "").strip()
+                    or f"CUDA{idx_val}"
+                )
+            else:
+                rt_name = str(getattr(dev, "runtime_name", "") or "").strip() or (
+                    ""
+                    if shifted
+                    else (str(self.gpu_target.runtime_name).strip() if self.gpu_target is not None else "")
+                )
+            vk_name = (
+                (str(self.gpu_target.name).strip() if self.gpu_target is not None else "")
+                or str(getattr(dev, "name", "") or "").strip()
+                if b_name == "vulkan"
+                else ""
+            )
+            vk_vram = (
+                (int(self.gpu_target.total_mb) if self.gpu_target is not None else 0)
+                or int(getattr(dev, "total_mb", 0) or 0)
+                if b_name == "vulkan"
+                else 0
+            )
+            return (b_name, idx_val, rt_name, vk_name, vk_vram)
+
         min_vram = int(snapshot.get("GPU_MIN_PHYSICAL_VRAM_MB", DEFAULT_MIN_PHYSICAL_VRAM_MB))
-        selected_gpu = require_cuda_gpu(gpu_index=0, min_physical_vram_mb=min_vram, snapshot=snapshot)
-        worker_backend = str(getattr(selected_gpu, "backend", "") or "").strip().lower()
-        worker_gpu_index = (
-            int(selected_gpu.index)
-            if selected_gpu is not None and worker_backend == "cuda"
-            else 0
+        selected_gpu = require_cuda_gpu(
+            gpu_index=self.gpu_index,
+            gpu_target=self.gpu_target,
+            min_physical_vram_mb=min_vram,
+            snapshot=snapshot,
         )
+        (
+            worker_backend,
+            worker_gpu_index,
+            worker_gpu_name,
+            expected_vk_name,
+            expected_vk_vram,
+        ) = _resolve_gpu_binding(selected_gpu)
 
         if on_stage is not None:
             on_stage("asr_loading", 0, 1)
@@ -729,6 +986,9 @@ class AsrWorkerManager:
             str(model_sha256 or "").lower(),
             str(mmproj_sha256 or "").lower(),
             int(worker_gpu_index),
+            worker_gpu_name,
+            expected_vk_name,
+            expected_vk_vram,
             worker_backend,
             bool(allow_non_amd_vk),
         )
@@ -755,10 +1015,20 @@ class AsrWorkerManager:
                 plan_gpu = selected_gpu
                 if selected_gpu is not None and (had_old_worker or raw_asr_parallel == "auto"):
                     refreshed = require_cuda_gpu(
-                        gpu_index=0, min_physical_vram_mb=min_vram, snapshot=snapshot
+                        gpu_index=self.gpu_index,
+                        gpu_target=self.gpu_target,
+                        min_physical_vram_mb=min_vram,
+                        snapshot=snapshot,
                     )
                     if refreshed is not None:
                         plan_gpu = refreshed
+                        (
+                            worker_backend,
+                            worker_gpu_index,
+                            worker_gpu_name,
+                            expected_vk_name,
+                            expected_vk_vram,
+                        ) = _resolve_gpu_binding(refreshed)
                 asr_plan = plan_asr_concurrency(
                     plan_gpu,
                     raw_asr_parallel,
@@ -786,6 +1056,9 @@ class AsrWorkerManager:
                     model_sha256=model_sha256,
                     mmproj_sha256=mmproj_sha256,
                     gpu_index=worker_gpu_index,
+                    gpu_device_name=worker_gpu_name,
+                    expected_gpu_name=expected_vk_name,
+                    expected_gpu_total_mb=expected_vk_vram,
                     backend=worker_backend,
                     allow_non_amd_vulkan=allow_non_amd_vk,
                     n_seq_max=asr_plan.parallel,
@@ -823,6 +1096,9 @@ class AsrWorkerManager:
                             model_sha256=model_sha256,
                             mmproj_sha256=mmproj_sha256,
                             gpu_index=worker_gpu_index,
+                            gpu_device_name=worker_gpu_name,
+                            expected_gpu_name=expected_vk_name,
+                            expected_gpu_total_mb=expected_vk_vram,
                             backend=worker_backend,
                             allow_non_amd_vulkan=allow_non_amd_vk,
                             n_seq_max=1,
@@ -857,6 +1133,9 @@ class AsrWorkerManager:
                     if resp.get("ok"):
                         return (resp, "")
                     err_msg = str(resp.get("error") or "未知转写异常")
+                    if is_oom_error_text(err_msg):
+                        self.shutdown(force=True)
+                        raise AppError("OUT_OF_MEMORY", err_msg)
                     if resp.get("fatal_cuda") or is_fatal_cuda_error(RuntimeError(err_msg)):
                         self.shutdown(force=True)
                         raise FatalCudaError(err_msg)
@@ -872,9 +1151,10 @@ class AsrWorkerManager:
                     on_warning(msg)
 
             total_audio_duration_s = sum(max(0.0, float(c.duration_s)) for c in chunks)
+            tol_mode, tol_ratio, tol_max_s = _resolve_degraded_tolerance(snapshot)
             max_allowed_empty_s = min(
-                _DEGRADED_EMPTY_MAX_SECONDS,
-                total_audio_duration_s * _DEGRADED_EMPTY_MAX_RATIO,
+                tol_max_s,
+                total_audio_duration_s * tol_ratio,
             )
             global_degraded_ranges: list[dict[str, Any]] = []
             degraded_empty_duration_s = 0.0
@@ -926,6 +1206,7 @@ class AsrWorkerManager:
                                 "end": re_,
                                 "reason": reason,
                                 "empty": bool(rng.get("empty", len(segs) == 0)),
+                                **({"recovered_count": rng["recovered_count"]} if "recovered_count" in rng else {}),
                             }
                         )
                 elif trunc_flag or loop_flag:
@@ -950,20 +1231,60 @@ class AsrWorkerManager:
                         f"{_format_hms(r['start'])}–{_format_hms(r['end'])}"
                         for r in chunk_empty_ranges
                     )
+                    relaxed_hint = (
+                        "若确认该区间主要为非对白内容，可将 ASR_DEGRADED_TOLERANCE 设为 relaxed 后重试。"
+                        if tol_mode != "relaxed"
+                        else "请检查音频或重试。"
+                    )
                     raise AppError(
                         "ASR_CHUNK_FAILED",
                         f"语音识别在 {span_desc} 持续截断或重复循环且未产出有效字幕，"
-                        f"累计异常空段 {degraded_empty_duration_s:.1f}s 已超过安全降级上限"
-                        "（全片 5% 且不超过 60s）。该异常分块未写入缓存，请检查音频或重试。",
+                        f"累计异常空段 {degraded_empty_duration_s:.1f}s 已超过当前容错上限"
+                        f"（{max_allowed_empty_s:.0f}s，模式：{tol_mode}）。该异常分块未写入缓存，{relaxed_hint}",
                     )
 
-                if resp.get("bisected") and not chunk_degraded_global:
+                init_tok = resp.get("initial_generated_tokens")
+                gen_tok = resp.get("generated_tokens")
+                tok_note = f"{init_tok}->{gen_tok}" if init_tok is not None else f"{gen_tok}"
+                diag_tail = (
+                    f"{worker_backend or 'auto'} / {self._loaded_parallel}路 / "
+                    f"ctx={self._loaded_ctx} / tokens={tok_note}"
+                )
+
+                if resp.get("serial_empty_rechecked") and segs and not chunk_degraded_global:
                     logger.warning(
-                        "ASR chunk %s (%.1fs) hit loop/cap and was recovered via automatic sub-chunk bisection (%d segments).",
+                        "ASR chunk %s (%.1fs) returned empty in concurrent batch and was recovered via serial recheck "
+                        "(backend=%s, parallel=%d, n_ctx=%d, initial_tokens=%s, gen_tokens=%s, segments=%d).",
                         ch.index,
                         ch.duration_s,
+                        worker_backend or "auto",
+                        self._loaded_parallel,
+                        self._loaded_ctx,
+                        init_tok,
+                        gen_tok,
                         len(segs),
                     )
+                    if on_status is not None:
+                        on_status(
+                            f"语音识别分块 #{ch.index + 1}（{ch.duration_s:.1f}s）并发空输出已单路复核救回 {len(segs)} 段（{diag_tail}）"
+                        )
+                elif resp.get("bisected") and segs and not chunk_degraded_global:
+                    logger.warning(
+                        "ASR chunk %s (%.1fs) hit loop/cap and was recovered via automatic sub-chunk bisection "
+                        "(backend=%s, parallel=%d, n_ctx=%d, initial_tokens=%s, gen_tokens=%s, segments=%d).",
+                        ch.index,
+                        ch.duration_s,
+                        worker_backend or "auto",
+                        self._loaded_parallel,
+                        self._loaded_ctx,
+                        init_tok,
+                        gen_tok,
+                        len(segs),
+                    )
+                    if on_status is not None:
+                        on_status(
+                            f"语音识别分块 #{ch.index + 1}（{ch.duration_s:.1f}s）已通过自动二分恢复 {len(segs)} 段（{diag_tail}）"
+                        )
 
                 if chunk_empty_ranges:
                     span_desc = "、".join(
@@ -972,7 +1293,7 @@ class AsrWorkerManager:
                     )
                     _emit_warning(
                         f"语音识别存在未恢复区间：{span_desc} 经细分与重试后仍未能正常解码，"
-                        "已跳过该区间并继续处理（未写入缓存），其余字幕正常保留，建议检查对应时间段。"
+                        f"已跳过该区间并继续处理（未写入缓存，{diag_tail}），其余字幕正常保留，建议检查对应时间段。"
                     )
                 elif chunk_degraded_global:
                     span_desc = "、".join(
@@ -980,15 +1301,27 @@ class AsrWorkerManager:
                         for r in chunk_degraded_global
                     )
                     _emit_warning(
-                        f"语音识别区间 {span_desc} 存在局部截断或循环，已保留有效片段（未写入缓存），建议复核该段字幕。"
+                        f"语音识别区间 {span_desc} 存在局部截断或循环，已保留有效片段（未写入缓存，{diag_tail}），建议复核该段字幕。"
                     )
 
                 by_index[ch.index] = segs
-                if trunc_flag or loop_flag or chunk_degraded_global or used_enhanced_retry:
+                suspicious_empty_bisect = bool(resp.get("bisected")) and not segs
+                if (
+                    trunc_flag
+                    or loop_flag
+                    or chunk_degraded_global
+                    or used_enhanced_retry
+                    or suspicious_empty_bisect
+                ):
                     logger.warning(
-                        "ASR chunk %s (%.1fs) ended with degraded/enhanced flag; skipping cache write (%d segments).",
+                        "ASR chunk %s (%.1fs) ended with degraded/enhanced/empty-bisect flag; skipping cache write "
+                        "(backend=%s, parallel=%d, n_ctx=%d, gen_tokens=%s, segments=%d).",
                         ch.index,
                         ch.duration_s,
+                        worker_backend or "auto",
+                        self._loaded_parallel,
+                        self._loaded_ctx,
+                        gen_tok,
                         len(segs),
                     )
                 else:
@@ -1057,6 +1390,9 @@ class AsrWorkerManager:
                     )
                     if not batch_resp.get("ok"):
                         err_msg = str(batch_resp.get("error") or "批量转写异常")
+                        if is_oom_error_text(err_msg):
+                            self.shutdown(force=True)
+                            raise AppError("OUT_OF_MEMORY", err_msg)
                         if batch_resp.get("fatal_cuda") or is_fatal_cuda_error(RuntimeError(err_msg)):
                             self.shutdown(force=True)
                             raise FatalCudaError(err_msg)
@@ -1293,10 +1629,72 @@ def reconcile_seam_segments(
 _BISECT_MIN_DURATION_S = 20.0
 _BISECT_MAX_DEPTH = 3
 _BISECT_SAMPLE_RATE = 16000
+_BATCH_EMPTY_RECHECK_MAX_CHUNKS = 6
 _LEAF_RETRY_MIN_REPETITION_PENALTY = 1.25
 _LEAF_RETRY_MIN_RECENT_REPEAT_PENALTY = 1.00
 _DEGRADED_EMPTY_MAX_RATIO = 0.05
-_DEGRADED_EMPTY_MAX_SECONDS = 60.0
+_DEGRADED_EMPTY_MAX_SECONDS = 300.0
+_DEGRADED_TOLERANCE_LIMITS: dict[str, tuple[float, float]] = {
+    "strict": (0.0, 0.0),
+    "auto": (_DEGRADED_EMPTY_MAX_RATIO, _DEGRADED_EMPTY_MAX_SECONDS),
+    "relaxed": (0.20, 360.0),
+}
+
+
+def _resolve_degraded_tolerance(snapshot: ConfigSnapshot) -> tuple[str, float, float]:
+    raw = str(snapshot.get("ASR_DEGRADED_TOLERANCE", "auto") or "auto").strip().lower()
+    mode = raw if raw in _DEGRADED_TOLERANCE_LIMITS else "auto"
+    ratio, max_s = _DEGRADED_TOLERANCE_LIMITS[mode]
+    return (mode, ratio, max_s)
+
+
+def is_high_confidence_vocalisation_loop(raw_text: str) -> bool:
+    """Return True iff ALL raw non-structural text consists strictly of >=3 explicit moan tokens.
+
+    Unlike subtitle filtering (`classify_vocalisation_text`), this ASR integrity check inspects
+    every raw text chunk token-by-token without promotion: any question, backchannel (`うん`/`え`),
+    real dialogue, or speakerless mixed speech immediately disqualifies exemption.
+    """
+    plain_chunks, _event_tags, has_empty_brackets = inspect_moss_raw_structure(raw_text)
+    if has_empty_brackets or not plain_chunks:
+        return False
+    explicit_moan_tokens = 0
+    for chunk in plain_chunks:
+        token_classes, has_question = classify_vocalisation_tokens(chunk)
+        if has_question:
+            return False
+        if not token_classes:
+            continue
+        for cls in token_classes:
+            if cls not in ("moan_core", "moan_o"):
+                return False
+            explicit_moan_tokens += 1
+    return explicit_moan_tokens >= 3
+
+
+def is_high_confidence_non_speech_loop(raw_text: str) -> bool:
+    """Unified parent+leaf check: True iff raw loop output is exclusively allowlisted non-speech.
+
+    Allows ONLY:
+    - Repeated allowlisted non-speech event tags (e.g. `[音楽]`, `[breath]`, `[laughter]`,
+      explicitly excluding `[inaudible]` and any unknown tags), and/or
+    - High-confidence explicit moan loops (`>= 3` explicit moan tokens, zero mixed dialogue/backchannels).
+    Never exempts empty-bracket collapses (`[]`), `[inaudible]`, unknown tags, or empty text.
+    """
+    plain_chunks, event_tags, has_empty_brackets = inspect_moss_raw_structure(raw_text)
+    if has_empty_brackets:
+        return False
+    if any(not is_allowlisted_non_speech_event(tag) for tag in event_tags):
+        return False
+    if plain_chunks:
+        return is_high_confidence_vocalisation_loop(raw_text)
+    return bool(event_tags)
+
+
+def _initial_output_has_substantive_speech(raw_text: str, *, duration_s: float) -> bool:
+    """Return True unless raw output is confirmed high-confidence non-speech."""
+    del duration_s
+    return not is_high_confidence_non_speech_loop(raw_text)
 
 
 def _format_hms(seconds: float) -> str:
@@ -1416,6 +1814,7 @@ def transcribe_audio_with_bisect(
     degraded = bool(out.truncated_at_cap) or loop_hit
 
     if degraded and _depth < max_depth and duration_s > min_split_duration_s and len(audio) >= sample_rate * 4:
+        initial_exempt_non_speech = bool(loop_hit) and is_high_confidence_non_speech_loop(out.text)
         split_idx = _pick_low_energy_split_index(audio, sr=sample_rate)
         left_audio = audio[:split_idx]
         right_audio = audio[split_idx:]
@@ -1489,11 +1888,29 @@ def transcribe_audio_with_bisect(
                 }
             )
         merged_degraded.sort(key=lambda item: (item["start"], item["end"]))
+        unrecovered_speech_loss = not merged and not merged_degraded and not initial_exempt_non_speech
+        if unrecovered_speech_loss:
+            merged_degraded.append(
+                {
+                    "start": 0.0,
+                    "end": round(max(0.0, float(duration_s)), 4),
+                    "reason": "loop_detected" if loop_hit else "truncated_at_cap",
+                    "empty": True,
+                }
+            )
         return {
             "raw_text": "\n".join(p for p in (left_res["raw_text"], right_res["raw_text"]) if p),
             "segments": merged,
-            "truncated_at_cap": bool(left_res["truncated_at_cap"] or right_res["truncated_at_cap"]),
-            "loop_detected": bool(left_res["loop_detected"] or right_res["loop_detected"]),
+            "truncated_at_cap": bool(
+                left_res["truncated_at_cap"]
+                or right_res["truncated_at_cap"]
+                or (unrecovered_speech_loss and bool(out.truncated_at_cap) and not loop_hit)
+            ),
+            "loop_detected": bool(
+                left_res["loop_detected"]
+                or right_res["loop_detected"]
+                or (unrecovered_speech_loss and loop_hit)
+            ),
             "generated_tokens": int(left_res["generated_tokens"]) + int(right_res["generated_tokens"]),
             "bisected": True,
             "degraded_ranges": merged_degraded,
@@ -1504,6 +1921,13 @@ def transcribe_audio_with_bisect(
 
     segments = _extract_segments_from_decode(out, duration_s, loop_detected=loop_hit)
     trunc_hit = bool(out.truncated_at_cap)
+    initial_loop_hit = bool(loop_hit)
+    initial_trunc_hit = trunc_hit
+    initial_exempt_non_speech = (
+        initial_loop_hit
+        and not initial_trunc_hit
+        and is_high_confidence_non_speech_loop(out.text)
+    )
     raw_text = out.text
     gen_tokens = int(out.generated_tokens)
     used_enhanced_retry = False
@@ -1534,8 +1958,22 @@ def transcribe_audio_with_bisect(
             loop_hit = retry_loop
             trunc_hit = retry_trunc
 
+    # If enhanced retry recovered 0 cues, never let retry output (e.g. empty EOG or music loop)
+    # erase non-exempt speech/collapse evidence from the initial pass.
+    preserved_initial_loss = used_enhanced_retry and len(segments) == 0 and not initial_exempt_non_speech
+    if preserved_initial_loss:
+        loop_hit = loop_hit or initial_loop_hit
+        trunc_hit = trunc_hit or (initial_trunc_hit and not loop_hit)
+        exempt_non_speech_leaf = False
+    else:
+        exempt_non_speech_leaf = (
+            bool(loop_hit)
+            and not bool(trunc_hit)
+            and len(segments) == 0
+            and is_high_confidence_non_speech_loop(raw_text)
+        )
     degraded_ranges: list[dict[str, Any]] = []
-    if loop_hit or trunc_hit:
+    if (loop_hit or trunc_hit) and not exempt_non_speech_leaf:
         degraded_ranges.append(
             {
                 "start": 0.0,
@@ -1593,6 +2031,9 @@ def run_worker_stdio_loop() -> int:
                         kv_unified=bool(req.get("kv_unified", False)),
                         auto_fallback_parallel=bool(req.get("auto_fallback_parallel", False)),
                         gpu_device_index=int(req.get("gpu_index", 0)),
+                        gpu_device_name=str(req.get("gpu_device_name", "")),
+                        expected_gpu_name=str(req.get("expected_gpu_name", "")),
+                        expected_gpu_total_mb=int(req.get("expected_gpu_total_mb", 0) or 0),
                         backend=str(req.get("backend", "")),
                         allow_non_amd_vulkan=bool(req.get("allow_non_amd_vulkan", False)),
                     )
@@ -1693,27 +2134,43 @@ def run_worker_stdio_loop() -> int:
                         )
 
                     needs_bisect: list[tuple[dict[str, Any], Any]] = []
+                    empty_candidates: list[tuple[dict[str, Any], Any]] = []
+                    is_concurrent_batch = (
+                        int(getattr(engine, "base_n_seq_max", 1)) > 1
+                        and len(batch_items) > 1
+                    )
 
-                    def _emit_chunk_done(item_id: int, res_dict: dict[str, Any]) -> None:
+                    def _emit_chunk_progress(item_id: int) -> None:
                         sys.stdout.write(
                             json.dumps(
-                                {
-                                    "event": "chunk_done",
-                                    "ok": True,
-                                    "item_id": item_id,
-                                    "raw_text": res_dict["raw_text"],
-                                    "segments": res_dict["segments"],
-                                    "truncated_at_cap": res_dict["truncated_at_cap"],
-                                    "loop_detected": res_dict["loop_detected"],
-                                    "generated_tokens": res_dict["generated_tokens"],
-                                    "bisected": res_dict["bisected"],
-                                    "degraded_ranges": res_dict["degraded_ranges"],
-                                    "used_enhanced_retry": res_dict["used_enhanced_retry"],
-                                },
+                                {"event": "chunk_progress", "item_id": int(item_id)},
                                 ensure_ascii=False,
                             )
                             + "\n"
                         )
+                        sys.stdout.flush()
+
+                    def _emit_chunk_done(item_id: int, res_dict: dict[str, Any]) -> None:
+                        payload: dict[str, Any] = {
+                            "event": "chunk_done",
+                            "ok": True,
+                            "item_id": item_id,
+                            "raw_text": res_dict["raw_text"],
+                            "segments": res_dict["segments"],
+                            "truncated_at_cap": res_dict["truncated_at_cap"],
+                            "loop_detected": res_dict["loop_detected"],
+                            "generated_tokens": res_dict["generated_tokens"],
+                            "bisected": res_dict["bisected"],
+                            "degraded_ranges": res_dict["degraded_ranges"],
+                            "used_enhanced_retry": res_dict["used_enhanced_retry"],
+                        }
+                        if res_dict.get("serial_empty_rechecked"):
+                            payload["serial_empty_rechecked"] = True
+                        if res_dict.get("initial_generated_tokens") is not None:
+                            payload["initial_generated_tokens"] = int(
+                                res_dict["initial_generated_tokens"]
+                            )
+                        sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
                         sys.stdout.flush()
 
                     def _on_first_pass_done(
@@ -1722,6 +2179,8 @@ def run_worker_stdio_loop() -> int:
                         *,
                         _meta: dict[int, dict[str, Any]] = meta_by_id,
                         _bisect: list[tuple[dict[str, Any], Any]] = needs_bisect,
+                        _empty_candidates: list[tuple[dict[str, Any], Any]] = empty_candidates,
+                        _concurrent: bool = is_concurrent_batch,
                     ) -> None:
                         entry_ref = _meta[item_id]
                         dur_s = float(entry_ref.get("duration_s") or 0.0)
@@ -1730,8 +2189,13 @@ def run_worker_stdio_loop() -> int:
                         )
                         if bool(out.truncated_at_cap) or loop_hit:
                             _bisect.append((entry_ref, out))
+                            _emit_chunk_progress(item_id)
                             return
                         segments = _extract_segments_from_decode(out, dur_s, loop_detected=False)
+                        if not segments and _concurrent:
+                            _empty_candidates.append((entry_ref, out))
+                            _emit_chunk_progress(item_id)
+                            return
                         _emit_chunk_done(
                             item_id,
                             {
@@ -1768,7 +2232,56 @@ def run_worker_stdio_loop() -> int:
                             recent_repeat_penalty=rec_pen,
                             initial_out=initial_out,
                         )
+                        res["initial_generated_tokens"] = int(initial_out.generated_tokens)
                         _emit_chunk_done(int(entry_ref["item_id"]), res)
+
+                    if empty_candidates:
+                        empty_candidates.sort(
+                            key=lambda pair: (
+                                0 if not str(pair[1].text or "").strip() else 1,
+                                int(pair[0]["item_id"]),
+                            )
+                        )
+                        recheck_targets = empty_candidates[:_BATCH_EMPTY_RECHECK_MAX_CHUNKS]
+                        passthrough_empty = empty_candidates[_BATCH_EMPTY_RECHECK_MAX_CHUNKS:]
+
+                        for entry_ref, initial_out in recheck_targets:
+                            audio = load_wav_16k_float32(
+                                entry_ref["wav_path"],
+                                start_frame=entry_ref.get("start_frame"),
+                                end_frame=entry_ref.get("end_frame"),
+                            )
+                            dur_s = float(entry_ref.get("duration_s") or (len(audio) / 16000.0))
+                            res = transcribe_audio_with_bisect(
+                                engine,
+                                audio,
+                                duration_s=dur_s,
+                                prompt=prompt_str,
+                                max_new_tokens=int(entry_ref["max_new_tokens"]),
+                                tokens_per_second=tok_per_s,
+                                repetition_penalty=rep_pen,
+                                recent_repeat_window=rec_win,
+                                recent_repeat_min_count=rec_min,
+                                recent_repeat_penalty=rec_pen,
+                            )
+                            res["serial_empty_rechecked"] = True
+                            res["initial_generated_tokens"] = int(initial_out.generated_tokens)
+                            _emit_chunk_done(int(entry_ref["item_id"]), res)
+
+                        for entry_ref, initial_out in passthrough_empty:
+                            _emit_chunk_done(
+                                int(entry_ref["item_id"]),
+                                {
+                                    "raw_text": initial_out.text,
+                                    "segments": [],
+                                    "truncated_at_cap": False,
+                                    "loop_detected": False,
+                                    "generated_tokens": int(initial_out.generated_tokens),
+                                    "bisected": False,
+                                    "degraded_ranges": [],
+                                    "used_enhanced_retry": False,
+                                },
+                            )
 
                     sys.stdout.write(json.dumps({"event": "batch_done", "ok": True}) + "\n")
                     sys.stdout.flush()
@@ -1822,6 +2335,9 @@ def run_trial_load_cli(
     mmproj_path: Path,
     *,
     gpu_index: int = 0,
+    gpu_device_name: str = "",
+    expected_gpu_name: str = "",
+    expected_gpu_total_mb: int = 0,
     backend: str = "",
     allow_non_amd_vulkan: bool = False,
 ) -> int:
@@ -1835,6 +2351,9 @@ def run_trial_load_cli(
             model_path=model_path,
             mmproj_path=mmproj_path,
             gpu_device_index=int(gpu_index),
+            gpu_device_name=str(gpu_device_name or ""),
+            expected_gpu_name=str(expected_gpu_name or ""),
+            expected_gpu_total_mb=max(0, int(expected_gpu_total_mb or 0)),
             backend=backend,
             allow_non_amd_vulkan=allow_non_amd_vulkan,
         )
@@ -1867,6 +2386,8 @@ def _parse_trial_load_flags(extra_args: list[str]) -> tuple[int, str, bool]:
             except ValueError:
                 gpu_index = 0
             i += 2
+        elif arg in ("--gpu-device-name", "--expected-gpu-name", "--expected-gpu-vram-mb") and i + 1 < len(extra_args):
+            i += 2
         elif arg == "--backend" and i + 1 < len(extra_args):
             backend = str(extra_args[i + 1]).strip().lower()
             i += 2
@@ -1875,17 +2396,45 @@ def _parse_trial_load_flags(extra_args: list[str]) -> tuple[int, str, bool]:
     return (gpu_index, backend, allow_non_amd)
 
 
+def _parse_trial_load_device_identity(extra_args: list[str]) -> tuple[str, str, int]:
+    gpu_device_name = ""
+    expected_name = ""
+    expected_vram = 0
+    i = 0
+    while i < len(extra_args):
+        arg = extra_args[i]
+        if arg == "--gpu-device-name" and i + 1 < len(extra_args):
+            gpu_device_name = str(extra_args[i + 1]).strip()
+            i += 2
+        elif arg == "--expected-gpu-name" and i + 1 < len(extra_args):
+            expected_name = str(extra_args[i + 1]).strip()
+            i += 2
+        elif arg == "--expected-gpu-vram-mb" and i + 1 < len(extra_args):
+            try:
+                expected_vram = max(0, int(extra_args[i + 1]))
+            except ValueError:
+                expected_vram = 0
+            i += 2
+        else:
+            i += 1
+    return (gpu_device_name, expected_name, expected_vram)
+
+
 if __name__ == "__main__":
     if len(sys.argv) >= 3 and sys.argv[1] == "--probe-devices":
         raise SystemExit(run_device_probe_cli(Path(sys.argv[2])))
     if len(sys.argv) >= 5 and sys.argv[1] == "--trial-load":
         _gpu_idx, _backend, _allow_non_amd = _parse_trial_load_flags(sys.argv[5:])
+        _gpu_dev_name, _exp_name, _exp_vram = _parse_trial_load_device_identity(sys.argv[5:])
         raise SystemExit(
             run_trial_load_cli(
                 Path(sys.argv[2]),
                 Path(sys.argv[3]),
                 Path(sys.argv[4]),
                 gpu_index=_gpu_idx,
+                gpu_device_name=_gpu_dev_name,
+                expected_gpu_name=_exp_name,
+                expected_gpu_total_mb=_exp_vram,
                 backend=_backend,
                 allow_non_amd_vulkan=_allow_non_amd,
             )

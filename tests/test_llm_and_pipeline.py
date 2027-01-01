@@ -1044,7 +1044,9 @@ def test_publish_policy_protects_mid_queue_files_and_multitrack_a0_wav(
         lambda *_a, **_kw: [{"start": 0.2, "end": 2.0, "speaker": "S01", "text": "テスト"}],
     )
     ids_m, _, _ = store.submit_batch(
-        [NewJobRequest(video_path=video, output_dir="", mode="ja_only", target_lang="简体中文", backend="llamacpp")]
+        # A legacy source-only job may still carry stale API settings. It never translates.
+        [NewJobRequest(video_path=video, output_dir="", mode="ja_only", target_lang="简体中文", backend="openai",
+                       options={"profile": "api", "api_endpoint": "https://old.invalid", "settings": {}})]
     )
     # Pre-seed legacy un-indexed WAV in job audio dir to prove it is NOT reused for multitrack ordinal 0.
     legacy_wav = ws.jobs_tmp_dir / ids_m[0] / "audio" / f"{runner_mod.compute_media_fingerprint(video)}.wav"
@@ -1250,7 +1252,7 @@ def test_vulkan_vram_planner_server_flags_and_cli_doctor(
     import cli as cli_mod
     from core import gpu as gpu_mod
     from core import hub as hub_mod
-    from core.errors import FatalCudaError
+    from core.errors import AppError, FatalCudaError
     from core.gpu import GpuCoordinator, GpuDeviceInfo
     import llm.local_server as ls_mod
     import llm.vram as vram_mod
@@ -1301,8 +1303,9 @@ def test_vulkan_vram_planner_server_flags_and_cli_doctor(
         vendor="amd",
     )
     monkeypatch.setattr(vram_mod, "probe_gpus", lambda _s=None: [amd_tight])
-    with pytest.raises(FatalCudaError, match="可用显存不足"):
+    with pytest.raises(AppError, match="可用显存不足") as exc_oom:
         plan_llama_vram(tmp_path / "missing.gguf", snap)
+    assert exc_oom.value.code == "OUT_OF_MEMORY"
 
     # Explicit `device=` bypasses redundant DXGI/nvidia-smi probing and uses the passed GPU directly.
     monkeypatch.setattr(vram_mod, "probe_gpus", lambda _s=None: [])
@@ -1422,13 +1425,30 @@ def test_vulkan_vram_planner_server_flags_and_cli_doctor(
     with pytest.raises(FatalCudaError, match="独立显卡"):
         mgr.ensure_running(snap)
 
-    # Missing ggml shared libraries in a Vulkan runtime must fail loudly rather than skipping GPU verification.
+    # Missing ggml shared libraries in a Vulkan runtime must fail loudly as LLAMACPP_MISSING (not GPU hardware fault).
     (rt_dir / "ggml.dll").unlink()
     try:
-        with pytest.raises(FatalCudaError, match="共享库"):
+        with pytest.raises(AppError, match="共享库") as exc_missing_lib:
             mgr.ensure_running(snap)
+        assert exc_missing_lib.value.code == "LLAMACPP_MISSING"
+        assert not isinstance(exc_missing_lib.value, FatalCudaError)
     finally:
         (rt_dir / "ggml.dll").write_bytes(b"vk")
+
+    # P2-05: Windows DLL-missing / arch-mismatch exit codes (0xC0000135 / 0xC000007B) classify as LLAMACPP_MISSING,
+    # never isolating a healthy GPU.
+    monkeypatch.setattr(ls_mod, "probe_ggml_discrete_gpus", lambda *_a, **_kw: (single_dgpu, "Vulkan1"))
+    for bad_dll_rc in (-1073741515, -1073741701):  # 0xC0000135, 0xC000007B
+        class _DeadDllProc(_FakeProc):
+            def poll(self, _rc: int = bad_dll_rc) -> int | None:
+                return _rc
+
+        monkeypatch.setattr(ls_mod.subprocess, "Popen", lambda _cmd, _cls=_DeadDllProc, **_kw: _cls())
+        with pytest.raises(AppError, match="DLL") as exc_dll:
+            mgr.ensure_running(snap)
+        assert exc_dll.value.code == "LLAMACPP_MISSING"
+        assert not isinstance(exc_dll.value, FatalCudaError)
+    monkeypatch.setattr(ls_mod.subprocess, "Popen", _fake_popen)
 
     # 3. CLI `doctor` (text + --json) surfaces AMD Vulkan backend and runtime cleanly.
     monkeypatch.setattr(cli_mod, "find_media_tool", lambda name, _p=None: Path(f"C:/bin/{name}.exe"))
@@ -1822,3 +1842,360 @@ def test_audit_p0_p1_cuda0_prompt_glossary_batch1_and_numbered_stem(
         assert env.get("CUDA_DEVICE_ORDER") == "PCI_BUS_ID"
     finally:
         mgr.shutdown()
+
+
+def test_zero_dialogue_skips_empty_srt_and_guards_archive_reexport_mux_and_cli(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from fastapi.testclient import TestClient
+
+    import cli as cli_mod
+    from core.errors import AppError
+    from core.events import EventBus
+    from core.media import AudioStreamInfo, MediaProbeInfo
+    from core.mux import prepare_mux_tracks_from_generation
+    from core.store import JobStore, NewJobRequest
+    from pipeline import publisher as pub_mod
+    from pipeline import runner as runner_mod
+    from web.app import create_app
+
+    ws = WorkspacePaths(tmp_path / "zero_cue_ws")
+    ws.ensure_runtime_dirs()
+
+    # 1. Direct `publish_job_outputs` with 0 cues skips writing target `.srt` and preserves any existing file.
+    vid_keep = tmp_path / "sample-existing.mp4"
+    vid_keep.write_bytes(b"fake-mp4")
+    existing_srt = tmp_path / "sample-existing.srt"
+    existing_srt.write_text("1\n00:00:00,000 --> 00:00:01,000\n已有字幕\n", encoding="utf-8")
+
+    pub_keep = pub_mod.publish_job_outputs(
+        ws,
+        job_id="job-keep",
+        run_id="run-keep",
+        video_path=vid_keep,
+        target_srt_path=existing_srt,
+        mode="zh",
+        target_lang="简体中文",
+        cues=[],
+        translations=None,
+        run_log_path=None,
+    )
+    assert pub_keep.skipped_empty_export is True
+    assert pub_keep.cue_count == 0
+    assert pub_keep.export_error == ""
+    assert existing_srt.read_text(encoding="utf-8") == "1\n00:00:00,000 --> 00:00:01,000\n已有字幕\n"
+    assert pub_mod.verify_generation_dir(pub_keep.generation_dir) is not None
+
+    # 2. Manual reexport / verified export / MKV mux all refuse 0-source archives with `EMPTY_ARCHIVE` across all modes.
+    for mode_arg in ("ja_only", "zh", "bilingual"):
+        with pytest.raises(AppError) as re_err:
+            pub_mod.reexport_from_generation(
+                pub_keep.generation_dir,
+                mode=mode_arg,
+                target_srt_path=tmp_path / f"re_{mode_arg}.srt",
+            )
+        assert re_err.value.code == "EMPTY_ARCHIVE"
+        assert not (tmp_path / f"re_{mode_arg}.srt").exists()
+
+    with pytest.raises(AppError) as ev_err:
+        pub_mod.export_verified_generation(pub_keep.generation_dir, tmp_path / "re_verified.srt")
+    assert ev_err.value.code == "EMPTY_ARCHIVE"
+    assert not (tmp_path / "re_verified.srt").exists()
+
+    with pytest.raises(AppError) as mux_err:
+        prepare_mux_tracks_from_generation(ws, pub_keep.generation_dir, mode="ja_only")
+    assert mux_err.value.code == "EMPTY_ARCHIVE"
+
+    # 3. Full `PipelineRunner.execute_job` on a music-only video (0 ASR segments):
+    #    completes as `done`, leaves no 0-byte `.srt`, logs clear notice in BOTH live & archived `.run.log`.
+    vid_silent = tmp_path / "sample-silent.mp4"
+    vid_silent.write_bytes(b"fake-silent-mp4")
+    silent_srt = tmp_path / "sample-silent.srt"
+
+    aud = AudioStreamInfo(stream_index=1, audio_ordinal=0, language="jpn", duration_s=12.0)
+    monkeypatch.setattr(
+        runner_mod,
+        "probe_media_info",
+        lambda *_a, **_kw: MediaProbeInfo(
+            duration_s=12.0,
+            audio_streams=(aud,),
+            selected_audio=aud,
+            format_name="mov,mp4,m4a,3gp,3g2,mj2",
+            has_video_stream=True,
+        ),
+    )
+
+    def _fake_extract(_v: Path, out_wav: Path, **_kw: Any) -> Path:
+        import wave
+
+        out_wav.parent.mkdir(parents=True, exist_ok=True)
+        with wave.open(str(out_wav), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(b"\x00\x00" * 16000)
+        return out_wav
+
+    monkeypatch.setattr(runner_mod, "extract_audio_16k_wav", _fake_extract)
+
+    settings = SettingsManager(ws)
+    store = JobStore(ws.web_db_path)
+    bus = EventBus()
+    logs: list[str] = []
+    bus.subscribe_sync(lambda ev: logs.append(ev.message) if ev.kind == "log" and ev.message else None)
+    runner = runner_mod.PipelineRunner(ws, settings, store, event_bus=bus)
+    monkeypatch.setattr(runner.asr_worker, "transcribe_chunks", lambda *_a, **_kw: [])
+
+    ids, _, _ = store.submit_batch(
+        [NewJobRequest(video_path=vid_silent, output_dir="", mode="zh", target_lang="简体中文", backend="llamacpp")]
+    )
+    jid = ids[0]
+    res = runner.execute_job(jid)
+    assert res is not None
+    assert res.status == "done"
+    assert res.cue_count == 0
+    assert res.srt_path == ""
+    assert not silent_srt.exists()
+    assert any("未检测到有效对白（共 0 条字幕），未生成字幕文件" in m for m in logs)
+    job_rec, _, _, _ = store.get_job(jid)
+    assert (
+        job_rec is not None
+        and job_rec["status"] == "done"
+        and job_rec["subtitle_cue_count"] == 0
+        and job_rec["archive_has_source"] is False
+    )
+    archived_log = Path(str(job_rec["generation_dir"])) / f"{vid_silent.stem}.run.log"
+    assert archived_log.is_file()
+    assert "未检测到有效对白（共 0 条字幕），将跳过生成外部字幕文件" in archived_log.read_text(encoding="utf-8")
+    assert pub_mod.verify_generation_dir(Path(str(job_rec["generation_dir"]))) is not None
+
+    # 3b. Source speech exists (`source_cue_count == 1`), but current mode yields 0 exported cues
+    #     (e.g. punctuation-only translation with `strip_punctuation=True`):
+    #     skips empty external SRT while marking `archive_has_source=True`, allowing ja_only reexport & retranslate.
+    vid_stripped = tmp_path / "sample-stripped.mp4"
+    vid_stripped.write_bytes(b"fake-stripped-mp4")
+    stripped_ids, _, _ = store.submit_batch(
+        [NewJobRequest(video_path=vid_stripped, output_dir="", mode="zh", target_lang="简体中文", backend="llamacpp")]
+    )
+    stripped_jid = stripped_ids[0]
+    st_started = store.start_run(stripped_jid)
+    assert st_started is not None
+    pub_stripped = pub_mod.publish_job_outputs(
+        ws,
+        job_id=stripped_jid,
+        run_id=str(st_started["run_id"]),
+        video_path=vid_stripped,
+        target_srt_path=tmp_path / "sample-stripped.srt",
+        mode="zh",
+        target_lang="简体中文",
+        cues=[{"start": 0.5, "end": 1.5, "speaker": "S01", "text": "おはよう"}],
+        translations=["……"],
+        run_log_path=None,
+        strip_punctuation=True,
+    )
+    assert pub_stripped.skipped_empty_export is True
+    assert pub_stripped.cue_count == 0
+    assert pub_stripped.source_cue_count == 1
+    assert not (tmp_path / "sample-stripped.srt").exists()
+    store.finish_run(
+        stripped_jid,
+        str(st_started["run_id"]),
+        status="done",
+        subtitle_cue_count=0,
+        duration_s=1.0,
+        generation_dir=str(pub_stripped.generation_dir),
+    )
+    stripped_rec, _, _, _ = store.get_job(stripped_jid)
+    assert stripped_rec is not None and stripped_rec["archive_has_source"] is True
+    re_ja_dest, re_ja_n = pub_mod.reexport_from_generation(
+        pub_stripped.generation_dir,
+        mode="ja_only",
+        target_srt_path=tmp_path / "sample-stripped.ja.srt",
+    )
+    assert re_ja_n == 1 and re_ja_dest.is_file()
+    store.close()
+
+    # 4. CLI `jobs reexport`, `jobs mux`, and `jobs retranslate` (incl. `--dry-run`) reject 0-source jobs with code 2.
+    assert cli_mod.run_cli(["jobs", "reexport", jid, "--mode", "ja_only", "--json"], paths=ws) == 2
+    assert json.loads(capsys.readouterr().out)["code"] == "EMPTY_ARCHIVE"
+    assert not (tmp_path / "sample-silent.ja.srt").exists()
+
+    assert cli_mod.run_cli(["jobs", "mux", jid, "--mode", "ja_only", "--json"], paths=ws) == 2
+    assert json.loads(capsys.readouterr().out)["code"] == "EMPTY_ARCHIVE"
+    assert not (tmp_path / "sample-silent.sub.mkv").exists()
+
+    assert cli_mod.run_cli(["jobs", "retranslate", jid, "--dry-run", "--json"], paths=ws) == 2
+    assert json.loads(capsys.readouterr().out)["code"] == "EMPTY_ARCHIVE"
+
+    # 5. Web API rejects reexport/mux/retranslate on 0-source job (400 EMPTY_ARCHIVE),
+    #    allows retranslate on has-source-0-exported job, AND ignores pre-existing sibling `.srt` on play/open-folder.
+    from web import app as app_mod
+
+    seen_play: list[tuple[Path, Path | None]] = []
+    seen_reveal: list[Path] = []
+    monkeypatch.setattr(app_mod, "open_video_with_subtitle", lambda vp, sp: seen_play.append((vp, sp)))
+    monkeypatch.setattr(app_mod, "reveal_in_folder", lambda tp: seen_reveal.append(tp))
+    # Place an unrelated pre-existing `.srt` at the planned output path after 0-cue completion.
+    silent_srt.write_text("1\n00:00:00,000 --> 00:00:01,000\n旧字幕\n", encoding="utf-8")
+
+    app = create_app(paths=ws, start_background_probes=False, start_worker=False)
+    with TestClient(app, base_url="http://127.0.0.1:2233") as client:
+        r_re = client.post(f"/api/jobs/{jid}/reexport", json={"mode": "ja_only", "output_dir": ""})
+        assert r_re.status_code == 400 and r_re.json()["code"] == "EMPTY_ARCHIVE"
+        r_mux = client.post(f"/api/jobs/{jid}/mux", json={"mode": "ja_only", "output_dir": ""})
+        assert r_mux.status_code == 400 and r_mux.json()["code"] == "EMPTY_ARCHIVE"
+        assert app.state.runtime.mux_status()["state"] == "idle"
+        r_rt_empty = client.post(f"/api/jobs/{jid}/retranslate", json={"mode": "zh"})
+        assert r_rt_empty.status_code == 400 and r_rt_empty.json()["code"] == "EMPTY_ARCHIVE"
+
+        r_rt_src = client.post(f"/api/jobs/{stripped_jid}/retranslate", json={"mode": "zh"})
+        assert r_rt_src.status_code == 200 and bool(r_rt_src.json().get("id"))
+
+        assert client.post("/api/open-video", json={"job_id": jid}).status_code == 200
+        assert seen_play == [(vid_silent.resolve(), None)]
+        assert client.post("/api/open-folder", json={"job_id": jid}).status_code == 200
+        assert seen_reveal == [vid_silent.resolve()]
+
+    # 6. Corrupt `source_cue_count` in manifest.json (str / bool) never crashes `peek_generation_archive` or `list_jobs()`.
+    for bad_val in ("corrupt", True, ["bad"]):
+        bad_dir = tmp_path / f"bad_manifest_{type(bad_val).__name__}"
+        bad_dir.mkdir(parents=True, exist_ok=True)
+        (bad_dir / "x.bilingual.json").write_text("{}", encoding="utf-8")
+        (bad_dir / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "schema": pub_mod.GENERATION_MANIFEST_SCHEMA,
+                    "bilingual_filename": "x.bilingual.json",
+                    "has_translation": False,
+                    "source_cue_count": bad_val,
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert pub_mod.peek_generation_archive(str(bad_dir)) == (False, False, False, 0, 0)
+
+
+def test_publish_archive_records_degraded_summary_and_peek_reads_it(tmp_path: Path) -> None:
+    from pipeline.publisher import peek_generation_archive, peek_generation_summary, publish_job_outputs
+
+    ws = WorkspacePaths(tmp_path / "deg_summary_ws")
+    ws.ensure_runtime_dirs()
+    video = tmp_path / "film.mp4"
+    video.write_bytes(b"v")
+    metadata = {
+        "asr_degraded_ranges": [
+            {"start": 10.0, "end": 40.0, "reason": "loop_detected", "empty": True},
+            {"start": 60.0, "end": 70.0, "reason": "truncated_at_cap", "empty": False},
+        ]
+    }
+    pub = publish_job_outputs(
+        ws,
+        job_id="job-deg",
+        run_id="run-deg",
+        video_path=video,
+        target_srt_path=tmp_path / "film.srt",
+        mode="zh",
+        target_lang="简体中文",
+        cues=[{"start": 0.5, "end": 2.0, "speaker": "S01", "text": "ありがとう。"}],
+        translations=["谢谢。"],
+        run_log_path=None,
+        metadata=metadata,
+    )
+    manifest_path = pub.generation_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["asr_degraded_count"] == 2
+    assert manifest["asr_degraded_empty_count"] == 1
+    assert manifest["review_count"] == 2
+    assert peek_generation_summary(str(pub.generation_dir)) == (True, True, True, 2, 1, 2)
+    assert peek_generation_archive(str(pub.generation_dir)) == (True, True, True, 2, 1)
+
+    # Legacy manifest (written before this change) reads as zero counts.
+    manifest.pop("asr_degraded_count")
+    manifest.pop("asr_degraded_empty_count")
+    manifest.pop("review_count")
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    assert peek_generation_archive(str(pub.generation_dir)) == (True, True, True, 0, 0)
+    assert peek_generation_summary(str(pub.generation_dir)) == (True, True, True, 2, 1, 2)
+
+    # Malformed counter values are tolerated as zero.
+    manifest["asr_degraded_count"] = "3"
+    manifest["asr_degraded_empty_count"] = True
+    manifest["review_count"] = -1
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    assert peek_generation_archive(str(pub.generation_dir)) == (True, True, True, 0, 0)
+    assert peek_generation_summary(str(pub.generation_dir)) == (True, True, True, 0, 0, 0)
+
+
+def test_review_payload_and_cached_legacy_counts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import hashlib
+    from pipeline import publisher as pub
+
+    ws = WorkspacePaths(tmp_path / "review")
+    ws.ensure_runtime_dirs()
+    job = dict(job_id="job", run_id="run", video_path=str(tmp_path / "film.mp4"),
+               output_path=str(tmp_path / "film.srt"))
+    degraded = [
+        dict(start=0, end=15, reason="loop_detected", empty=False, recovered_count=1),
+        dict(start=20, end=30, reason="truncated_at_cap", empty=False),
+        dict(start=40, end=50, reason="loop_detected", empty=True),
+    ]
+    rule = dict(start=0, end=15, reason="重复短语")
+    meta = dict(asr_degraded_ranges=degraded, review_ranges=[
+        dict(start=0, end=15, reason="解码异常或移位重试"), rule, rule,
+    ])
+    gen = pub.publish_job_outputs(
+        ws, job_id="job", run_id="run", video_path=Path(job["video_path"]),
+        target_srt_path=Path(job["output_path"]), mode="ja_only", target_lang="简体中文",
+        cues=[dict(start=1, end=3, speaker="S01", text="こんにちは")],
+        translations=None, run_log_path=None, metadata=meta,
+    ).generation_dir
+    payload = pub.build_job_subtitles_payload(job, gen)
+    marks = payload["review_ranges"]
+    assert payload["asr_degraded_ranges"] == degraded
+    assert len(marks) == 4 and marks[1] == rule
+    assert "已部分补入 1 条" in marks[0]["reason"] and marks[0]["end"] == 15
+    assert "不完整" in marks[2]["reason"] and "补入" not in marks[2]["reason"]
+    assert "空段" in marks[3]["reason"]
+    assert len((gen / "review.txt").read_text("utf-8-sig").splitlines()) == 4
+    assert pub.peek_generation_summary(str(gen)) == (True, False, True, 3, 1, 4)
+
+    # Older M3 saved generic markers alongside degraded spans, without recovery evidence.
+    manifest_path = gen / "manifest.json"
+    manifest = json.loads(manifest_path.read_text("utf-8"))
+    for key in ("review_count", "asr_degraded_count", "asr_degraded_empty_count"):
+        manifest.pop(key)
+    path = gen / manifest["bilingual_filename"]
+    archive = json.loads(path.read_text("utf-8"))
+    degraded[0].pop("recovered_count")
+    archive["metadata"] = meta
+    data = json.dumps(archive).encode()
+    path.write_bytes(data)
+    manifest["files"][path.name] = hashlib.sha256(data).hexdigest()
+    original = json.dumps(manifest).encode()
+    manifest_path.write_bytes(original)
+    old = pub.build_job_subtitles_payload(job, gen)
+    assert len(old["review_ranges"]) == 4
+    assert "补入" not in old["review_ranges"][0]["reason"]
+    assert old["asr_degraded_ranges"] == degraded
+
+    reads = []
+    read_bytes = Path.read_bytes
+
+    def track(p):
+        if p == path:
+            reads.append(p)
+            if len(reads) == 1:
+                raise PermissionError("temporarily locked")
+        return read_bytes(p)
+
+    monkeypatch.setattr(Path, "read_bytes", track)
+    assert pub.peek_generation_summary(str(gen))[3:] == (0, 0, 0)
+    for _ in range(3):
+        assert pub.peek_generation_summary(str(gen)) == (True, False, True, 3, 1, 4)
+    assert reads == [path, path]
+    assert manifest_path.read_bytes() == original and read_bytes(path) == data
+    path.write_bytes(data + b" ")
+    assert pub.peek_generation_summary(str(gen))[3:] == (0, 0, 0)
+    manifest["bilingual_filename"] = "../other.bilingual.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert pub.peek_generation_summary(str(gen)) == (False, False, False, 0, 0, 0)

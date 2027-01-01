@@ -9,20 +9,21 @@ import sqlite3
 import threading
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from core.errors import OutputConflictError
+from core.errors import AppError, OutputConflictError
 from core.media import DOCUMENT_EXTENSIONS, SUBTITLE_EXTENSIONS
-from pipeline.publisher import peek_generation_archive
+from pipeline.publisher import peek_generation_summary
 
 ACTIVE_STATUSES = frozenset({"queued", "running", "cancelling", "paused"})
 REORDERABLE_STATUSES = frozenset({"queued", "paused"})
 TERMINAL_STATUSES = frozenset({"done", "failed", "cancelled", "export_failed"})
 VALID_ON_EXISTS = frozenset({"overwrite", "skip", "rename"})
+VALID_RETRY_MODES = frozenset({"zh", "bilingual", "ja_only"})
 _ACTIVE_SQL = "('queued', 'running', 'cancelling', 'paused')"
 _INFLIGHT_SQL = "('queued', 'running', 'cancelling')"
 _REORDERABLE_SQL = "('queued', 'paused')"
@@ -74,6 +75,31 @@ def compute_output_srt_path(
         if str(candidate).lower() == str(src).lower():
             candidate = (target_dir / f"{base_stem}.translated{ext}").resolve()
     return candidate
+
+
+def _split_srt_stem_and_ext(path: Path) -> tuple[str, str]:
+    name = path.name
+    if name.lower().endswith(".ja.srt") and len(name) > 7:
+        return (name[:-7], name[-7:])
+    return (path.stem, path.suffix or ".srt")
+
+
+def _is_auto_numbered_sibling(explicit_path: Path, default_base: Path) -> bool:
+    """Return True when `explicit_path` is a system-generated `<stem>.<N><ext>` sibling of `default_base`."""
+    try:
+        if str(explicit_path.parent).lower() != str(default_base.parent).lower():
+            return False
+    except OSError:
+        return False
+    exp_stem, exp_ext = _split_srt_stem_and_ext(explicit_path)
+    base_stem, base_ext = _split_srt_stem_and_ext(default_base)
+    if exp_ext.lower() != base_ext.lower():
+        return False
+    prefix = f"{base_stem}."
+    if not exp_stem.lower().startswith(prefix.lower()):
+        return False
+    suffix = exp_stem[len(prefix) :]
+    return suffix.isdigit() and int(suffix) >= 1
 
 
 def compute_unique_output_srt_path(base_path: Path, reserved_norms: set[str] | None = None) -> Path:
@@ -1027,6 +1053,7 @@ class JobStore:
         output_srt_path: str = "",
         error_code: str = "",
         error_message: str = "",
+        only_if_active: bool = False,
     ) -> dict[str, Any] | None:
         with self._tx():
             row = self._conn.execute(
@@ -1034,8 +1061,11 @@ class JobStore:
             ).fetchone()
             if row is None or row["run_id"] != run_id:
                 return None
-            # Single-job cancel always wins over an in-flight pause stop.
-            if status == "paused" and str(row["status"]) == "cancelling":
+            cur_status = str(row["status"])
+            if only_if_active and cur_status not in ("running", "cancelling"):
+                return None
+            # Single-job cancel always wins over an in-flight pause stop (or fallback crash fail).
+            if cur_status == "cancelling" and (status == "paused" or (only_if_active and status == "failed")):
                 status = "cancelled"
                 error_code = "CANCELLED"
                 error_message = "任务已取消"
@@ -1051,7 +1081,8 @@ class JobStore:
                     next_order = min(next_order, int(min_row["m"]) - 1)
             resolved_out = str(Path(output_srt_path).expanduser().resolve()) if str(output_srt_path or "").strip() else ""
             resolved_out_norm = resolved_out.lower() if resolved_out else ""
-            self._conn.execute(
+            active_clause = " AND status IN ('running', 'cancelling')" if only_if_active else ""
+            cur = self._conn.execute(
                 "UPDATE jobs SET status = ?, stage = ?, stage_label = ?, progress_pct = ?, "
                 "queue_order = ?, "
                 "subtitle_cue_count = COALESCE(?, subtitle_cue_count), "
@@ -1061,7 +1092,7 @@ class JobStore:
                 "output_srt_norm = CASE WHEN ? != '' THEN ? ELSE output_srt_norm END, "
                 "explicit_output_srt = CASE WHEN ? != '' THEN ? ELSE explicit_output_srt END, "
                 "error_code = ?, error_message = ?, updated_at = ?, revision = ? "
-                "WHERE job_id = ? AND run_id = ?",
+                f"WHERE job_id = ? AND run_id = ?{active_clause}",
                 (
                     status,
                     status,
@@ -1086,6 +1117,8 @@ class JobStore:
                     run_id,
                 ),
             )
+            if only_if_active and cur.rowcount == 0:
+                return None
             return self._fetch_job_dict(job_id)
 
     def mark_export_recovered(
@@ -1136,33 +1169,109 @@ class JobStore:
         backend: str,
         target_lang: str,
         max_workers: int,
+        mode: str = "",
+        active_output_norms: set[str] | None = None,
     ) -> dict[str, Any]:
         explicit_out = str(row["explicit_output_srt"] or "").strip()
         job_kind = str(row["job_kind"] or "video")
         is_export_retry = str(row["status"]) == "export_failed"
+        orig_mode = str(row["mode"] or "zh")
+        orig_on_exists = str(row["on_exists"] or "overwrite").strip().lower()
+        if orig_on_exists not in VALID_ON_EXISTS:
+            orig_on_exists = "overwrite"
+        req_mode = str(mode or "").strip()
+        if req_mode:
+            if req_mode not in VALID_RETRY_MODES:
+                raise ValueError(f"无效的字幕输出模式：{req_mode}")
+            if is_export_retry and req_mode != orig_mode:
+                raise AppError(
+                    "INVALID_MODE",
+                    "导出失败的任务请使用「另存到其他文件夹…」或重新导出切换模式，不支持在重试导出时更改模式。",
+                )
+            is_srt_like = job_kind in ("srt", "retranslate") or Path(str(row["video_path"])).suffix.lower() in SUBTITLE_EXTENSIONS
+            if is_srt_like and req_mode == "ja_only":
+                raise AppError(
+                    "INVALID_MODE",
+                    "导入字幕、文档或重译任务仅支持译文或双语模式，无法切换为仅日文。",
+                )
+            eff_mode = req_mode
+        else:
+            eff_mode = orig_mode
+        mode_changed = eff_mode != orig_mode
         eff_backend = str(row["backend"]) if is_export_retry else backend
         eff_lang = str(row["target_lang"]) if is_export_retry else target_lang
         eff_workers = max(1, int(row["max_workers"] if is_export_retry else max_workers))
-        new_srt = (
+
+        keep_explicit = bool(explicit_out)
+        if keep_explicit and not is_export_retry and (mode_changed or eff_lang != row["target_lang"]):
+            orig_default = compute_output_srt_path(
+                Path(row["video_path"]),
+                str(row["output_dir"]),
+                mode=orig_mode,
+                target_lang=str(row["target_lang"]),
+                job_kind=job_kind,
+                output_format="srt" if Path(row["output_srt_path"]).suffix.lower() == ".srt" else "source",
+            )
+            if _is_auto_numbered_sibling(Path(explicit_out).expanduser().resolve(), orig_default):
+                keep_explicit = False
+
+        base_srt = (
             Path(explicit_out).expanduser().resolve()
-            if explicit_out
+            if keep_explicit
             else compute_output_srt_path(
                 Path(row["video_path"]),
                 str(row["output_dir"]),
-                mode=str(row["mode"]),
+                mode=eff_mode,
                 target_lang=eff_lang,
                 job_kind=job_kind,
+                output_format="srt" if Path(row["output_srt_path"]).suffix.lower() == ".srt" else "source",
             )
         )
+
+        orig_srt_norm = str(row["output_srt_norm"] or "").lower()
+        target_changed = str(base_srt).lower() != orig_srt_norm
+        if target_changed:
+            # Never silently overwrite an existing subtitle file at a newly computed target path.
+            eff_on_exists = "skip" if orig_on_exists == "skip" else "rename"
+        else:
+            eff_on_exists = orig_on_exists
+
+        new_srt = base_srt
+        new_explicit_out = str(base_srt) if keep_explicit else ""
+        if (
+            not is_export_retry
+            and not keep_explicit
+            and eff_on_exists == "rename"
+            and base_srt.exists()
+        ):
+            reserved_copy = set(active_output_norms) if active_output_norms is not None else None
+            new_srt = compute_unique_output_srt_path(base_srt, reserved_copy)
+            new_explicit_out = str(new_srt)
+
         return {
             "is_export_retry": is_export_retry,
+            "mode": eff_mode,
             "backend": eff_backend,
             "target_lang": eff_lang,
             "max_workers": eff_workers,
+            "on_exists": eff_on_exists,
+            "explicit_output_srt": new_explicit_out,
             "output_srt": new_srt,
             "output_srt_norm": str(new_srt).lower(),
             "generation_dir": str(row["generation_dir"] or "") if is_export_retry else "",
         }
+
+    def _active_output_norms_in_tx(self, *, exclude_job_id: str = "") -> set[str]:
+        if exclude_job_id:
+            rows = self._conn.execute(
+                f"SELECT output_srt_norm FROM jobs WHERE status IN {_ACTIVE_SQL} AND job_id != ?",
+                (exclude_job_id,),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                f"SELECT output_srt_norm FROM jobs WHERE status IN {_ACTIVE_SQL}"
+            ).fetchall()
+        return {str(r["output_srt_norm"]).lower() for r in rows if r["output_srt_norm"]}
 
     def plan_retry(
         self,
@@ -1171,26 +1280,80 @@ class JobStore:
         backend: str,
         target_lang: str,
         max_workers: int,
+        mode: str = "",
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         """Compute the exact retry target path and conflict status without mutating the database."""
         with self._lock:
             row = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
             if row is None:
                 return (None, None)
+            active_norms = self._active_output_norms_in_tx(exclude_job_id=job_id)
             plan = self._resolve_retry_plan_from_row(
                 row,
                 backend=backend,
                 target_lang=target_lang,
                 max_workers=max_workers,
+                mode=mode,
+                active_output_norms=active_norms,
             )
-            conflict = self._conn.execute(
-                "SELECT job_id FROM jobs WHERE output_srt_norm = ? AND job_id != ? "
-                f"AND status IN {_ACTIVE_SQL} LIMIT 1",
-                (plan["output_srt_norm"], job_id),
-            ).fetchone()
-            plan["conflict"] = conflict is not None
+            plan["conflict"] = str(plan["output_srt_norm"]) in active_norms
             plan["output_path"] = str(plan["output_srt"])
             return (self._row_to_dict(row), plan)
+
+    def _apply_retry_update_in_tx(
+        self,
+        row: sqlite3.Row,
+        plan: dict[str, Any],
+        *,
+        paused: bool | None,
+        start_immediately: bool,
+        rev: int,
+        options: dict[str, Any] | None = None,
+    ) -> None:
+        is_export_retry = bool(plan["is_export_retry"])
+        if start_immediately:
+            init_status = "running"
+            init_stage = "exporting" if is_export_retry else "probing"
+            init_label = "重新导出字幕" if is_export_retry else "读取媒体信息"
+            init_pct = 96.0 if is_export_retry else 1.0
+        else:
+            start_paused = self._is_queue_paused_in_tx() if paused is None else bool(paused)
+            init_status = "paused" if start_paused else "queued"
+            init_stage = init_status
+            init_label = "已暂停" if start_paused else "排队等待中"
+            init_pct = 96.0 if is_export_retry else 0.0
+        # Preserve original `queue_order` (including 0 or negative values created by pause + move-next)
+        # so retried jobs run in their natural batch position (e.g. 3 -> 2 -> 4 -> 5).
+        raw_order = row["queue_order"]
+        kept_order = int(raw_order) if raw_order is not None else self._next_queue_order_in_tx()
+        self._conn.execute(
+            "UPDATE jobs SET run_id = ?, status = ?, stage = ?, stage_label = ?, "
+            "progress_pct = ?, done_units = 0, total_units = 0, duration_s = NULL, "
+            "mode = ?, backend = ?, target_lang = ?, max_workers = ?, generation_dir = ?, queue_order = ?, "
+            "explicit_output_srt = ?, on_exists = ?, output_srt_path = ?, output_srt_norm = ?, "
+            "options_json = ?, error_code = '', error_message = '', updated_at = ?, revision = ? WHERE job_id = ?",
+            (
+                uuid.uuid4().hex[:12],
+                init_status,
+                init_stage,
+                init_label,
+                init_pct,
+                str(plan["mode"]),
+                str(plan["backend"]),
+                str(plan["target_lang"]),
+                int(plan["max_workers"]),
+                str(plan["generation_dir"]),
+                kept_order,
+                str(plan["explicit_output_srt"]),
+                str(plan["on_exists"]),
+                str(plan["output_srt"]),
+                str(plan["output_srt_norm"]),
+                self._dump_options(options) if options and not is_export_retry else str(row["options_json"]),
+                time.time(),
+                rev,
+                str(row["job_id"]),
+            ),
+        )
 
     def prepare_retry(
         self,
@@ -1199,6 +1362,7 @@ class JobStore:
         backend: str,
         target_lang: str,
         max_workers: int,
+        mode: str = "",
         paused: bool | None = False,
         options: dict[str, Any] | None = None,
         start_immediately: bool = False,
@@ -1217,62 +1381,185 @@ class JobStore:
             if expected_run_id and str(row["run_id"]) != expected_run_id:
                 raise ValueError("任务状态已发生变化，请刷新后重试")
 
+            active_norms = self._active_output_norms_in_tx(exclude_job_id=job_id)
             plan = self._resolve_retry_plan_from_row(
                 row,
                 backend=backend,
                 target_lang=target_lang,
                 max_workers=max_workers,
+                mode=mode,
+                active_output_norms=active_norms,
             )
-            is_export_retry = bool(plan["is_export_retry"])
-            new_srt = plan["output_srt"]
             new_srt_norm = str(plan["output_srt_norm"])
-            conflict = self._conn.execute(
-                "SELECT job_id FROM jobs WHERE output_srt_norm = ? AND job_id != ? "
-                f"AND status IN {_ACTIVE_SQL} LIMIT 1",
-                (new_srt_norm, job_id),
-            ).fetchone()
-            if conflict is not None:
-                raise OutputConflictError(str(new_srt), existing_job_id=str(conflict["job_id"]))
+            if new_srt_norm in active_norms:
+                conflict = self._conn.execute(
+                    "SELECT job_id FROM jobs WHERE output_srt_norm = ? AND job_id != ? "
+                    f"AND status IN {_ACTIVE_SQL} LIMIT 1",
+                    (new_srt_norm, job_id),
+                ).fetchone()
+                raise OutputConflictError(
+                    str(plan["output_srt"]),
+                    existing_job_id=str(conflict["job_id"]) if conflict is not None else None,
+                )
 
-            if start_immediately:
-                init_status = "running"
-                init_stage = "exporting" if is_export_retry else "probing"
-                init_label = "重新导出字幕" if is_export_retry else "读取媒体信息"
-                init_pct = 96.0 if is_export_retry else 1.0
-            else:
-                start_paused = self._is_queue_paused_in_tx() if paused is None else bool(paused)
-                init_status = "paused" if start_paused else "queued"
-                init_stage = init_status
-                init_label = "已暂停" if start_paused else "排队等待中"
-                init_pct = 96.0 if is_export_retry else 0.0
-            next_order = self._next_queue_order_in_tx()
             rev = self._bump_revision_in_tx()
-            self._conn.execute(
-                "UPDATE jobs SET run_id = ?, status = ?, stage = ?, stage_label = ?, "
-                "progress_pct = ?, done_units = 0, total_units = 0, duration_s = NULL, "
-                "backend = ?, target_lang = ?, max_workers = ?, generation_dir = ?, queue_order = ?, "
-                "output_srt_path = ?, output_srt_norm = ?, error_code = '', error_message = '', "
-                "options_json = ?, updated_at = ?, revision = ? WHERE job_id = ?",
-                (
-                    uuid.uuid4().hex[:12],
-                    init_status,
-                    init_stage,
-                    init_label,
-                    init_pct,
-                    str(plan["backend"]),
-                    str(plan["target_lang"]),
-                    int(plan["max_workers"]),
-                    str(plan["generation_dir"]),
-                    next_order,
-                    str(new_srt),
-                    new_srt_norm,
-                    self._dump_options(options) if options and not is_export_retry else str(row["options_json"]),
-                    time.time(),
-                    rev,
-                    job_id,
-                ),
+            self._apply_retry_update_in_tx(
+                row,
+                plan,
+                paused=paused,
+                start_immediately=start_immediately,
+                rev=rev,
+                options=options,
             )
             return self._fetch_job_dict(job_id)
+
+    def plan_retry_failed(
+        self,
+        *,
+        backend: str,
+        target_lang: str,
+        max_workers: int,
+        mode: str = "",
+        retry_settings: Callable[[dict[str, Any]], tuple[str, str, int]] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+        """Preview bulk retry for all `failed` / `export_failed` jobs ordered by `queue_order ASC`."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM jobs WHERE status IN ('failed', 'export_failed') "
+                "ORDER BY queue_order ASC, rowid ASC"
+            ).fetchall()
+            reserved = self._active_output_norms_in_tx()
+            planned: list[dict[str, Any]] = []
+            skipped: list[dict[str, str]] = []
+            for row in rows:
+                jid = str(row["job_id"])
+                try:
+                    if retry_settings is not None:
+                        backend, target_lang, max_workers = retry_settings(self._row_to_dict(row))
+                    plan = self._resolve_retry_plan_from_row(
+                        row,
+                        backend=backend,
+                        target_lang=target_lang,
+                        max_workers=max_workers,
+                        mode=mode,
+                        active_output_norms=reserved,
+                    )
+                except AppError as exc:
+                    skipped.append({"job_id": jid, "code": exc.code, "reason": exc.user_message})
+                    continue
+                norm = str(plan["output_srt_norm"])
+                if norm in reserved:
+                    skipped.append(
+                        {
+                            "job_id": jid,
+                            "code": "OUTPUT_CONFLICT",
+                            "reason": f"输出路径冲突：{plan['output_srt']}",
+                        }
+                    )
+                    continue
+                reserved.add(norm)
+                planned.append(
+                    {
+                        "job_id": jid,
+                        "run_id": str(row["run_id"] or ""),
+                        "previous_status": str(row["status"]),
+                        "is_export_retry": bool(plan["is_export_retry"]),
+                        "mode": str(plan["mode"]),
+                        "backend": str(plan["backend"]),
+                        "target_lang": str(plan["target_lang"]),
+                        "max_workers": int(plan["max_workers"]),
+                        "on_exists": str(plan["on_exists"]),
+                        "output_path": str(plan["output_srt"]),
+                        "queue_order": int(row["queue_order"] or 0),
+                    }
+                )
+            return (planned, skipped)
+
+    def prepare_retry_failed(
+        self,
+        *,
+        backend: str,
+        target_lang: str,
+        max_workers: int,
+        mode: str = "",
+        paused: bool | None = False,
+        start_immediately: bool = False,
+        runs: dict[str, str] | None = None,
+        retry_settings: Callable[
+            [dict[str, Any], dict[str, Any]], tuple[str, str, int, dict[str, Any] | None]
+        ] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, str]], int]:
+        """Retry failures, or an explicit selection including cancellations, in one transaction."""
+        with self._tx():
+            rows = self._conn.execute(
+                "SELECT * FROM jobs WHERE status IN ('failed', 'export_failed', 'cancelled') "
+                "ORDER BY queue_order ASC, rowid ASC"
+            ).fetchall()
+            reserved = self._active_output_norms_in_tx()
+            to_apply: list[tuple[sqlite3.Row, dict[str, Any], dict[str, Any] | None]] = []
+            skipped: list[dict[str, str]] = []
+            pending = dict(runs or {})
+            for row in rows:
+                jid = str(row["job_id"])
+                if runs is None:
+                    if row["status"] == "cancelled":
+                        continue
+                elif jid not in pending or pending[jid] != row["run_id"]:
+                    continue
+                else:
+                    del pending[jid]
+                options = None
+                try:
+                    if retry_settings is not None:
+                        backend, target_lang, max_workers, options = retry_settings(
+                            self._row_to_dict(row), json.loads(row["options_json"] or "{}")
+                        )
+                    plan = self._resolve_retry_plan_from_row(
+                        row,
+                        backend=backend,
+                        target_lang=target_lang,
+                        max_workers=max_workers,
+                        mode=mode,
+                        active_output_norms=reserved,
+                    )
+                except AppError as exc:
+                    skipped.append({"job_id": jid, "code": exc.code, "reason": exc.user_message})
+                    continue
+                norm = str(plan["output_srt_norm"])
+                if norm in reserved:
+                    skipped.append(
+                        {
+                            "job_id": jid,
+                            "code": "OUTPUT_CONFLICT",
+                            "reason": f"输出路径冲突：{plan['output_srt']}",
+                        }
+                    )
+                    continue
+                reserved.add(norm)
+                to_apply.append((row, plan, options))
+
+            skipped.extend(
+                {"job_id": jid, "code": "JOB_CHANGED", "reason": "任务已变化，请刷新后重试"}
+                for jid in pending
+            )
+            if not to_apply:
+                return ([], skipped, self.current_revision())
+
+            rev = self._bump_revision_in_tx()
+            retried: list[dict[str, Any]] = []
+            for row, plan, options in to_apply:
+                self._apply_retry_update_in_tx(
+                    row,
+                    plan,
+                    paused=paused,
+                    start_immediately=start_immediately,
+                    rev=rev,
+                    options=options,
+                )
+                updated = self._fetch_job_dict(str(row["job_id"]))
+                if updated is not None:
+                    retried.append(updated)
+            return (retried, skipped, rev)
 
     def delete_job(self, job_id: str) -> tuple[bool, int]:
         with self._tx():
@@ -1304,9 +1591,17 @@ class JobStore:
         gen_dir = str(row["generation_dir"])
         generation_id = Path(gen_dir).name if gen_dir.strip() else ""
         if status == "done" and gen_dir:
-            archive_available, archive_has_translation = peek_generation_archive(gen_dir)
+            (
+                archive_available,
+                archive_has_translation,
+                archive_has_source,
+                asr_degraded_count,
+                asr_degraded_empty_count,
+                review_count,
+            ) = peek_generation_summary(gen_dir)
         else:
-            archive_available, archive_has_translation = (False, False)
+            archive_available = archive_has_translation = archive_has_source = False
+            asr_degraded_count = asr_degraded_empty_count = review_count = 0
         options = None
         if row["options_json"]:
             profile, model, work_name, work_terms = _options_summary(str(row["options_json"]))
@@ -1337,6 +1632,10 @@ class JobStore:
             "generation_id": generation_id,
             "archive_available": archive_available,
             "archive_has_translation": archive_has_translation,
+            "archive_has_source": archive_has_source,
+            "review_count": review_count,
+            "asr_degraded_count": asr_degraded_count,
+            "asr_degraded_empty_count": asr_degraded_empty_count,
             "job_kind": str(row["job_kind"] or "video"),
             "source_generation_dir": str(row["source_generation_dir"] or ""),
             "on_exists": str(row["on_exists"] or "overwrite"),

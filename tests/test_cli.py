@@ -295,6 +295,12 @@ def test_cli_agent_native_run_config_jobs_models_storage(
 
     def _capture_exec(self: PipelineRunner, job_id: str, **kw: Any) -> JobRunResult:
         claimed = dict(kw.get("claimed_job") or {})
+        frozen = self.store.get_job_options(job_id)
+        if claimed["job_kind"] == "retranslate":
+            assert frozen["settings"]["TRANSLATION_STYLE"] == "concise"
+        else:
+            assert frozen["settings"]["ASR_SOURCE_LANG"] == "en"
+            assert frozen["settings"]["LOCAL_TRANSLATION_MODEL_FILE"] == "Hy-MT3-7B-Q8_0.gguf"
         captured_overrides.append(dict(kw.get("snapshot_overrides") or {}))
         captured_jobs.append(claimed)
         run_id = str(claimed.get("run_id") or "r-ov")
@@ -1448,7 +1454,10 @@ def test_cli_jobs_retry_delete_proxy_test_and_models_api_check_update(
     finally:
         st_pause.close()
 
-    # Dry-run on export_failed reports is_export_retry=True without mutating status.
+    # Dry-run on export_failed reports is_export_retry=True without mutating status;
+    # attempting to change mode on export_failed fails cleanly with INVALID_MODE.
+    assert run_cli(["jobs", "retry", jid_exp, "--mode", "zh", "--dry-run", "--json"], paths=ws) == 2
+    assert json.loads(capsys.readouterr().out)["code"] == "INVALID_MODE"
     assert run_cli(["jobs", "retry", jid_exp, "--dry-run", "--json"], paths=ws) == 0
     retry_dry = json.loads(capsys.readouterr().out)
     assert retry_dry["ok"] is True and retry_dry["is_export_retry"] is True and retry_dry["previous_status"] == "export_failed"
@@ -1466,6 +1475,12 @@ def test_cli_jobs_retry_delete_proxy_test_and_models_api_check_update(
     assert run_cli(["jobs", "retry", jid_fail, "--dry-run", "--json"], paths=ws) == 0
     frozen = json.loads(capsys.readouterr().out)
     assert (frozen["backend"], frozen["target_lang"]) == ("openai", "English")
+
+    # Dry-run & real retry on failed job supports `--mode` override (e.g. zh -> ja_only with `.ja.srt` target).
+    assert run_cli(["jobs", "retry", jid_fail, "--mode", "ja_only", "--dry-run", "--json"], paths=ws) == 0
+    retry_mode_dry = json.loads(capsys.readouterr().out)
+    assert retry_mode_dry["ok"] is True and retry_mode_dry["mode"] == "ja_only"
+    assert str(retry_mode_dry["output_path"]).lower().endswith(".ja.srt")
 
     # Real retry on failed job runs cleanly via PipelineRunner and supports overrides.
     def _fake_retry_exec(self: Any, job_id: str, **kw: Any) -> runner_mod.JobRunResult:
@@ -1510,6 +1525,140 @@ def test_cli_jobs_retry_delete_proxy_test_and_models_api_check_update(
     assert del_fin["ok"] is True and del_fin["removed"] == [jid_exp] and del_fin["count"] == 1
     assert run_cli(["jobs", "show", jid_active, "--json"], paths=ws) == 0
     assert json.loads(capsys.readouterr().out)["job"]["status"] == "paused"
+
+    # `jobs retry --failed`: mutual-exclusion arg validation, dry-run ordering, and batch execution.
+    assert run_cli(["jobs", "retry", "--json"], paths=ws) == 2
+    assert json.loads(capsys.readouterr().out)["code"] == "INVALID_ARGS"
+    assert run_cli(["jobs", "retry", jid_active, "--failed", "--json"], paths=ws) == 2
+    assert json.loads(capsys.readouterr().out)["code"] == "INVALID_ARGS"
+
+    # The order and cancellation checks below require one available dispatch slot.
+    monkeypatch.setattr(cli_mod, "resolve_gpu_worker_limit", lambda *_: 1)
+    v_f1 = tmp_path / "sample-failed-batch-1.mp4"
+    v_f2 = tmp_path / "sample-failed-batch-2.mp4"
+    v_can = tmp_path / "sample-cancelled-batch-3.mp4"
+    for p in (v_f1, v_f2, v_can):
+        p.write_bytes(b"v")
+    st_fb = JobStore(ws.web_db_path, recover_interrupted=False, advance_epoch=False)
+    try:
+        fb_ids, _, _ = st_fb.submit_batch(
+            [
+                NewJobRequest(video_path=v_f1, output_dir="", mode="zh", target_lang="English", backend="openai",
+                              max_workers=2, options={"profile": "api", "settings": {"LLM_MODEL_NAME": "queued"}}),
+                NewJobRequest(video_path=v_f2, output_dir="", mode="zh", target_lang="French", backend="llamacpp",
+                              max_workers=5, options={"profile": "jav", "settings": {}, "pdf_ocr": "horizontal"}),
+                NewJobRequest(video_path=v_can, output_dir="", mode="zh", target_lang="简体中文", backend="llamacpp"),
+            ]
+        )
+        for fid in fb_ids[:2]:
+            s = st_fb.start_run(fid)
+            assert s is not None
+            st_fb.finish_run(fid, str(s["run_id"]), status="failed", error_code="API_ERROR")
+        st_fb.request_cancel(fb_ids[2])
+    finally:
+        st_fb.close()
+
+    assert run_cli(["jobs", "retry", "--failed", "--dry-run", "--json"], paths=ws) == 0
+    fb_dry = json.loads(capsys.readouterr().out)
+    assert fb_dry["ok"] is True and fb_dry["failed_batch"] is True
+    assert [it["job_id"] for it in fb_dry["items"]] == fb_ids[:2]
+
+    assert [(it["backend"], it["target_lang"], it["max_workers"]) for it in fb_dry["items"]] == [
+        ("openai", "English", 2), ("llamacpp", "French", 5),
+    ]
+
+    ran_order: list[str] = []
+
+    def _fake_failed_batch_exec(self: Any, job_id: str, **kw: Any) -> runner_mod.JobRunResult:
+        claimed = kw["claimed_job"]
+        planned = fb_dry["items"][len(ran_order)]
+        for key in ("backend", "target_lang", "max_workers", "mode", "output_path"):
+            assert claimed[key] == planned[key]
+        options = self.store.get_job_options(job_id)
+        if job_id == fb_ids[0]:
+            assert options["settings"]["LLM_MODEL_NAME"] == "queued"
+        else:
+            assert options["pdf_ocr"] == "horizontal"
+        ran_order.append(job_id)
+        self.store.finish_run(job_id, str(claimed["run_id"]), status="done", subtitle_cue_count=1, duration_s=0.1)
+        return runner_mod.JobRunResult(
+            job_id=job_id,
+            run_id=str(claimed["run_id"]),
+            status="done",
+            srt_path=str(claimed["output_path"]),
+            cue_count=1,
+            duration_s=0.1,
+        )
+
+    monkeypatch.setattr(runner_mod.PipelineRunner, "execute_job", _fake_failed_batch_exec)
+    assert run_cli(["jobs", "retry", "--failed", "--json"], paths=ws) == 0
+    fb_lines = [json.loads(line) for line in capsys.readouterr().out.strip().splitlines()]
+    assert fb_lines[-1]["kind"] == "summary" and fb_lines[-1]["ok"] is True
+    assert ran_order == fb_ids[:2]
+    assert run_cli(["jobs", "show", fb_ids[2], "--json"], paths=ws) == 0
+    assert json.loads(capsys.readouterr().out)["job"]["status"] == "cancelled"
+
+    # P1/P2: CLI `jobs retry --failed` uses identical candidate selection for dry-run & real run
+    # (never silently sweeps a stale `running` row), and cancelling during job #1 preserves unstarted
+    # `export_failed` status + archive untouched!
+    v_stale = tmp_path / "sample-stale-running.mp4"
+    v_lazy1 = tmp_path / "sample-lazy-1.mp4"
+    v_lazy2 = tmp_path / "sample-lazy-2.mp4"
+    for p in (v_stale, v_lazy1, v_lazy2):
+        p.write_bytes(b"v")
+    gen_keep = ws.outputs_dir / "keep_export_gen"
+    gen_keep.mkdir(parents=True, exist_ok=True)
+    st_lz = JobStore(ws.web_db_path, recover_interrupted=False, advance_epoch=False)
+    try:
+        stale_rec = st_lz.submit_and_start(
+            NewJobRequest(video_path=v_stale, output_dir="", mode="zh", target_lang="简体中文", backend="llamacpp")
+        )
+        lz1_rec = st_lz.submit_and_start(
+            NewJobRequest(video_path=v_lazy1, output_dir="", mode="zh", target_lang="简体中文", backend="llamacpp")
+        )
+        st_lz.finish_run(str(lz1_rec["id"]), str(lz1_rec["run_id"]), status="failed", error_code="API_ERROR")
+        lz2_rec = st_lz.submit_and_start(
+            NewJobRequest(video_path=v_lazy2, output_dir="", mode="zh", target_lang="简体中文", backend="llamacpp")
+        )
+        st_lz.finish_run(
+            str(lz2_rec["id"]),
+            str(lz2_rec["run_id"]),
+            status="export_failed",
+            generation_dir=str(gen_keep),
+            error_code="TARGET_EXISTS",
+        )
+    finally:
+        st_lz.close()
+
+    assert run_cli(["jobs", "retry", "--failed", "--dry-run", "--json"], paths=ws) == 0
+    lz_dry = json.loads(capsys.readouterr().out)
+    assert [it["job_id"] for it in lz_dry["items"]] == [str(lz1_rec["id"]), str(lz2_rec["id"])]
+    assert str(stale_rec["id"]) not in [it["job_id"] for it in lz_dry["items"]]
+
+    lazy_executed: list[str] = []
+
+    def _cancel_first_exec(self: Any, job_id: str, **kw: Any) -> runner_mod.JobRunResult:
+        claimed = kw["claimed_job"]
+        lazy_executed.append(job_id)
+        self.store.finish_run(job_id, str(claimed["run_id"]), status="cancelled", error_code="CANCELLED")
+        return runner_mod.JobRunResult(
+            job_id=job_id,
+            run_id=str(claimed["run_id"]),
+            status="cancelled",
+            srt_path="",
+            cue_count=0,
+            duration_s=0.05,
+        )
+
+    monkeypatch.setattr(runner_mod.PipelineRunner, "execute_job", _cancel_first_exec)
+    assert run_cli(["jobs", "retry", "--failed", "--json"], paths=ws) == 130
+    capsys.readouterr()
+    assert lazy_executed == [str(lz1_rec["id"])]
+    # Unstarted job #2 MUST remain untouched as `export_failed` with its `generation_dir` preserved!
+    assert run_cli(["jobs", "show", str(lz2_rec["id"]), "--json"], paths=ws) == 0
+    lz2_after = json.loads(capsys.readouterr().out)["job"]
+    assert lz2_after["status"] == "export_failed"
+    assert lz2_after["generation_dir"] == str(gen_keep)
 
     # Silence unused import lint if AppError checked via monkeypatch error path.
     monkeypatch.setattr(
@@ -1561,6 +1710,69 @@ def test_cli_jobs_retry_delete_proxy_test_and_models_api_check_update(
     # Bundled dry-run missing-local wording says "内置推荐权重", not "HF 最新权重".
     bundled_state, _ = mu_mod.check_asr_model_update(ws, settings.current(), use_bundled=True)
     assert "内置推荐权重" in bundled_state["message"] and "HF 最新权重" not in bundled_state["message"]
+
+
+@pytest.mark.parametrize("batch,mode,override", [
+    (False, "ja_only", False), (False, "ja_only", True), (False, "zh", False),
+    (True, "ja_only", False), (True, "zh", False),
+])
+def test_cli_retry_mode_rebuilds_translation_options(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    batch: bool, mode: str, override: bool,
+) -> None:
+    from pipeline.runner import JobRunResult
+
+    ws = WorkspacePaths(tmp_path / "ws")
+    ws.ensure_runtime_dirs()
+    video = tmp_path / "switch.mp4"
+    video.write_bytes(b"v")
+    original = "zh" if mode == "ja_only" else "ja_only"
+    options: dict[str, Any] = {"profile": "", "settings": {"ASR_SOURCE_LANG": "fr"}}
+    if original == "zh":
+        options.update(profile="api", api_endpoint="https://old.example.com/v1")
+        options["settings"]["LLM_MODEL_NAME"] = "old-model"
+    store = JobStore(ws.web_db_path)
+    try:
+        job = store.submit_and_start(NewJobRequest(
+            video_path=video, output_dir="", mode=original, target_lang="English", backend="openai", options=options,
+        ))
+        jid = job["job_id"]
+        store.finish_run(jid, job["run_id"], status="failed", error_code="PIPELINE_ERROR")
+    finally:
+        store.close()
+
+    cmd = ["jobs", "retry", "--failed" if batch else jid, "--mode", mode, "--json"]
+    if override:
+        cmd.extend(["--set", "SUBTITLE_STRIP_PUNCTUATION=1"])
+    elif batch:
+        cmd.extend(["--set", "ASR_DEGRADED_TOLERANCE=strict", "--set", "ASR_PARALLEL=1"])
+    assert run_cli([*cmd, "--dry-run"], paths=ws) == 0
+    dry = json.loads(capsys.readouterr().out)
+    plan = dry["items"][0] if batch else dry
+    assert plan["mode"] == mode
+    assert plan["backend"] == ("openai" if mode == "ja_only" else "llamacpp")
+
+    def _execute(self: PipelineRunner, job_id: str, **kw: Any) -> JobRunResult:
+        claimed = kw["claimed_job"]
+        assert claimed["mode"] == mode and claimed["output_path"] == plan["output_path"]
+        frozen = self.store.get_job_options(job_id)
+        assert frozen["settings"]["ASR_DEGRADED_TOLERANCE"] == ("strict" if batch else "auto")
+        if mode == "ja_only":
+            assert not frozen.get("profile") and not frozen.get("api_endpoint")
+            assert "LLM_MODEL_NAME" not in frozen["settings"]
+            if override:
+                assert frozen["settings"]["SUBTITLE_STRIP_PUNCTUATION"] == "1"
+            else:
+                assert frozen["settings"]["ASR_SOURCE_LANG"] == "fr"
+        else:
+            assert frozen["profile"] == "jav" and "LOCAL_TRANSLATION_MODEL_FILE" in frozen["settings"]
+        self.store.finish_run(job_id, claimed["run_id"], status="done", subtitle_cue_count=1)
+        return JobRunResult(job_id=job_id, run_id=claimed["run_id"], status="done",
+                            srt_path=claimed["output_path"], cue_count=1, duration_s=0.1)
+
+    monkeypatch.setattr(PipelineRunner, "execute_job", _execute)
+    assert run_cli(cmd, paths=ws) == 0
+    assert json.loads(capsys.readouterr().out.splitlines()[-1])["results"][0]["job_id"] == jid
 
 
 def test_long_filename_short_temp_and_export_failed_cli_reexport_rescue(

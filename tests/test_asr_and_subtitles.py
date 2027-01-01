@@ -91,6 +91,38 @@ def test_moss_transcript_parser_ignores_acoustic_tags_and_preserves_ellipsis() -
     assert normalize_japanese_text("あ…[music]（テスト）") == "あ…（テスト）"
 
 
+def test_exact_silence_skips_even_cached_speech_but_preserves_one_lsb(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from asr import worker
+
+    path = tmp_path / "quiet.wav"
+    samples = np.zeros(32000, dtype=np.int16)
+    samples[-1] = 1
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(samples.tobytes())
+    silent, quiet = plan_wav_chunk_specs(path, [(0, 1), (1, 2)])
+    assert silent.digital_silence and not quiet.digital_silence
+    ws = WorkspacePaths(tmp_path / "ws")
+    monkeypatch.setattr(worker, "inspect_local_asr_pair", lambda *a, **kw: SimpleNamespace(
+        model_sha256="model", mmproj_sha256="mmproj",
+    ))
+    lookups = []
+
+    def cached(self, signature, pcm_sha256):
+        lookups.append(pcm_sha256)
+        return [dict(start=0, end=0.5, text="test", speaker="")]
+
+    monkeypatch.setattr(AsrChunkCache, "get", cached)
+    mgr = worker.AsrWorkerManager(ws, worker.GpuCoordinator())
+    rows = mgr.transcribe_chunks([silent, quiet], SettingsManager(ws).current())
+    assert lookups == [quiet.pcm_sha256]
+    assert len(rows) == 1 and rows[0]["start"] == 1
+
+
 def test_streaming_pause_finder_and_wav_chunk_slicing(tmp_path: Path) -> None:
     wav_file = tmp_path / "long.wav"
     sr = 16000
@@ -1608,10 +1640,11 @@ def test_worker_streaming_batch_bisect_fallback_cancel_and_stdio_protocol(
     events = [json.loads(ln) for ln in out_buf.getvalue().splitlines() if ln.strip()]
     assert events[0] == {"ok": True, "n_seq_max": 4, "n_ctx": 24576, "kv_unified": True}
     assert events[1]["event"] == "chunk_done" and events[1]["item_id"] == 0 and events[1]["bisected"] is False
-    assert events[2]["event"] == "chunk_done" and events[2]["item_id"] == 1 and events[2]["bisected"] is True
-    assert len(events[2]["segments"]) == 2
-    assert events[3] == {"event": "batch_done", "ok": True}
-    assert events[4] == {"ok": True}
+    assert events[2] == {"event": "chunk_progress", "item_id": 1}
+    assert events[3]["event"] == "chunk_done" and events[3]["item_id"] == 1 and events[3]["bisected"] is True
+    assert len(events[3]["segments"]) == 2
+    assert events[4] == {"event": "batch_done", "ok": True}
+    assert events[5] == {"ok": True}
 
 
 def test_asr_concurrency_review_regressions_warm_reuse_oom_cache_cancel_and_keys(
@@ -2356,29 +2389,55 @@ def test_asr_worker_bounded_degradation_limits_cuda_fatal_seam_and_retranslate_i
         )
     assert e_ratio.value.code == "ASR_CHUNK_FAILED"
 
-    # 5. Empty degraded duration > 60s (65s / 3600s = 1.8% <= 5% but > 60s) -> raises ASR_CHUNK_FAILED.
-    def _send_over_60(_proc: Any, payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
-        if abs(float(payload["duration_s"]) - 65.0) < 0.2:
+    # 5. Empty degraded duration within 5% and <= 300s (120s / 7200s = 1.7%) degrades cleanly with warning,
+    #    while > 300s (305s / 7200s = 4.2% <= 5% but > 300s) raises ASR_CHUNK_FAILED.
+    def _send_120_ok(_proc: Any, payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        if abs(float(payload["duration_s"]) - 120.0) < 0.2:
             return {
                 "ok": True,
                 "segments": [],
                 "loop_detected": True,
                 "truncated_at_cap": False,
-                "degraded_ranges": [{"start": 0.0, "end": 65.0, "reason": "loop_detected", "empty": True}],
+                "degraded_ranges": [{"start": 0.0, "end": 120.0, "reason": "loop_detected", "empty": True}],
                 "used_enhanced_retry": True,
             }
         return {"ok": True, "segments": [{"start": 1.0, "end": 2.0, "text": "台詞", "speaker": "S01"}]}
 
-    monkeypatch.setattr(mgr1, "_send_command", _send_over_60)
+    monkeypatch.setattr(mgr1, "_send_command", _send_120_ok)
+    deg_120: list[dict[str, Any]] = []
+    segs_120 = mgr1.transcribe_chunks(
+        [
+            AudioChunkSpec(index=0, start_s=0.0, end_s=120.0, duration_s=120.0, wav_path=wav_base, pcm_sha256="c120"),
+            AudioChunkSpec(index=1, start_s=120.0, end_s=7200.0, duration_s=7080.0, wav_path=wav_base, pcm_sha256="c7080"),
+        ],
+        snap,
+        out_degraded_ranges=deg_120,
+    )
+    assert len(segs_120) == 1 and len(deg_120) == 1 and deg_120[0]["empty"] is True
+
+    def _send_over_300(_proc: Any, payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        if abs(float(payload["duration_s"]) - 305.0) < 0.2:
+            return {
+                "ok": True,
+                "segments": [],
+                "loop_detected": True,
+                "truncated_at_cap": False,
+                "degraded_ranges": [{"start": 0.0, "end": 305.0, "reason": "loop_detected", "empty": True}],
+                "used_enhanced_retry": True,
+            }
+        return {"ok": True, "segments": [{"start": 1.0, "end": 2.0, "text": "台詞", "speaker": "S01"}]}
+
+    monkeypatch.setattr(mgr1, "_send_command", _send_over_300)
     with pytest.raises(AppError) as e_cap:
         mgr1.transcribe_chunks(
             [
-                AudioChunkSpec(index=0, start_s=0.0, end_s=65.0, duration_s=65.0, wav_path=wav_base, pcm_sha256="c65"),
-                AudioChunkSpec(index=1, start_s=65.0, end_s=3600.0, duration_s=3535.0, wav_path=wav_base, pcm_sha256="c3535"),
+                AudioChunkSpec(index=0, start_s=0.0, end_s=305.0, duration_s=305.0, wav_path=wav_base, pcm_sha256="c305"),
+                AudioChunkSpec(index=1, start_s=305.0, end_s=7200.0, duration_s=6895.0, wav_path=wav_base, pcm_sha256="c6895"),
             ],
             snap,
         )
     assert e_cap.value.code == "ASR_CHUNK_FAILED"
+    assert "300s" in e_cap.value.user_message
 
     # 6. Empty degraded range within 5%/60s, but entire video has 0 valid segments -> raises ASR_CHUNK_FAILED.
     def _send_all_empty_with_deg(_proc: Any, payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
@@ -2718,3 +2777,993 @@ def test_asr_worker_shutdown_does_not_block_on_reader_thread_when_kill_fails(
             proc.stdout.close()
         if proc.stdin and not proc.stdin.closed:
             proc.stdin.close()
+
+
+def test_empty_bracket_collapse_defense_bisect_cache_and_duration_fallback(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from asr.moss_ggml_engine import is_moss_structural_token_text
+    from subtitles.planner import split_long_japanese_sentence
+
+    # 1. Structural exemption mask keeps real timestamp/speaker tokens exempt but penalizes `[]`.
+    for valid_tok in ("[", "]", "][", "[S", "0", ".", ":", "<|im_end|>"):
+        assert is_moss_structural_token_text(valid_tok) is True
+    for collapsed_tok in ("[]", " []", "[\u0120]", "[ ]", ""):
+        assert is_moss_structural_token_text(collapsed_tok) is False
+
+    # 2. Loop/collapse detector catches `[]` bursts and speakerless `[]` while ignoring benign cases.
+    collapsed_turn = (
+        "[1.44][S01]短い台詞[2.40]"
+        "[5.54][S01]あっ[]もうこんな時間だ[]録画頼んだよ[]はい[]行ってらっしゃい[]"
+    )
+    assert detect_moss_repetition_loop(collapsed_turn) is True
+    assert detect_moss_repetition_loop("[0.56][]電話の会話[]") is True
+    assert detect_moss_repetition_loop("[0.1][S01][]") is True
+    assert detect_moss_repetition_loop("[0.50][S01]配列は[]です[2.00]") is False
+    assert detect_moss_repetition_loop("") is False
+    assert detect_moss_repetition_loop("[1.20][音楽][3.40]") is False
+
+    # 3. Parser strips bare `[]`, preserves valid closing `[end]` before stray `[]`, and caps missing `[end]`.
+    parsed_collapsed = parse_moss_transcript(collapsed_turn, duration_s=162.0)
+    assert len(parsed_collapsed) == 2
+    assert parsed_collapsed[0] == {"start": 1.44, "end": 2.4, "speaker": "S01", "text": "短い台詞"}
+    assert "[]" not in parsed_collapsed[1]["text"]
+    assert "あっ もうこんな時間だ 録画頼んだよ" in parsed_collapsed[1]["text"]
+    assert parsed_collapsed[1]["start"] == pytest.approx(5.54)
+    assert parsed_collapsed[1]["end"] < 30.0  # bounded instead of stretching to 162.0s
+
+    stray_after_end = parse_moss_transcript("[1.44][S01]台詞[2.40][]", duration_s=30.0)
+    assert stray_after_end == [{"start": 1.44, "end": 2.4, "speaker": "S01", "text": "台詞"}]
+
+    missing_mid_end = parse_moss_transcript(
+        "[5.00][S01]おはよう[120.00][S02]こんにちは[122.00]", duration_s=150.0
+    )
+    assert len(missing_mid_end) == 2
+    assert missing_mid_end[0]["end"] <= 15.0  # bounded instead of stretching to 120.0s
+    assert missing_mid_end[1] == {"start": 120.0, "end": 122.0, "speaker": "S02", "text": "こんにちは"}
+
+    # 4. `transcribe_audio_with_bisect` recovers cleanly when initial pass hits `[]` collapse.
+    sr = 16000
+    audio_60 = np.full(sr * 60, 0.05, dtype=np.float32)
+
+    class _RecoverFromEmptyBracketEngine:
+        def transcribe(self, arr: np.ndarray, prompt: str, **_kw: object) -> SimpleNamespace:
+            return SimpleNamespace(
+                text="[1.00][S01]正常に復旧した台詞[3.50]",
+                truncated_at_cap=False,
+                loop_detected=False,
+                generated_tokens=20,
+            )
+
+    bad_initial = SimpleNamespace(
+        text=collapsed_turn,
+        truncated_at_cap=False,
+        loop_detected=False,
+        generated_tokens=60,
+    )
+    bisected_res = transcribe_audio_with_bisect(
+        _RecoverFromEmptyBracketEngine(),
+        audio_60,
+        duration_s=60.0,
+        prompt="test",
+        max_new_tokens=1320,
+        initial_out=bad_initial,
+    )
+    assert bisected_res["bisected"] is True
+    assert bisected_res["loop_detected"] is False
+    assert bisected_res["degraded_ranges"] == []
+    assert len(bisected_res["segments"]) == 2
+    assert all("[]" not in seg["text"] for seg in bisected_res["segments"])
+
+    # 5. Cache validator rejects new poisoned writes AND treats pre-existing legacy SQLite poisoned rows as misses.
+    import json
+    import sqlite3
+
+    from asr.cache import ASR_CACHE_SCHEMA_VER
+
+    ws = WorkspacePaths(tmp_path / "cache_heal_ws")
+    cache = AsrChunkCache(ws.asr_cache_dir)
+    try:
+        assert (
+            cache.put(
+                "sig1",
+                "poisoned_put_hash",
+                [{"start": 1.0, "end": 90.0, "speaker": "S01", "text": "あ[]い[]う[]"}],
+            )
+            is False
+        )
+        assert cache.put("sig1", "clean_hash", [{"start": 1.0, "end": 3.0, "speaker": "S01", "text": "正常な台詞"}]) is True
+        assert cache.put("sig1", "silent_hash", []) is True
+
+        # Insert a legacy pre-fix poisoned row directly into SQLite to verify the `get()` read path.
+        legacy_blob = json.dumps(
+            [{"start": 5.54, "end": 162.0, "speaker": "S01", "text": "あっ[]もうこんな時間だ[]録画頼んだよ[]"}],
+            ensure_ascii=False,
+        ).encode("utf-8")
+        conn = sqlite3.connect(str(cache.db_path))
+        try:
+            conn.execute(
+                "INSERT INTO asr_chunks "
+                "(signature, pcm_sha256, schema_ver, segments_json, payload_bytes, created_at, last_accessed_at) "
+                "VALUES (?, ?, ?, ?, ?, 1, 1)",
+                ("sig1", "legacy_poisoned_hash", ASR_CACHE_SCHEMA_VER, sqlite3.Binary(legacy_blob), len(legacy_blob)),
+            )
+            conn.commit()
+            assert (
+                conn.execute(
+                    "SELECT COUNT(*) FROM asr_chunks WHERE signature = ? AND pcm_sha256 = ?",
+                    ("sig1", "legacy_poisoned_hash"),
+                ).fetchone()[0]
+                == 1
+            )
+        finally:
+            conn.close()
+
+        assert cache.get("sig1", "legacy_poisoned_hash") is None
+        assert cache.get("sig1", "clean_hash") == [{"start": 1.0, "end": 3.0, "speaker": "S01", "text": "正常な台詞"}]
+        assert cache.get("sig1", "silent_hash") == []
+    finally:
+        cache.close()
+
+    # 6. Planner splits extreme-duration unpunctuated runs (~100 chars, >21s) without chopping normal/short cues.
+    unpunct_100 = (
+        "あもうこんな時間だ今日民放保存だよ録画頼んだよはいいってらっしゃいうん行ってくるわよし気をつけてねおうホームラン叩いてくるよ笑顔で夫見送った最後の日だ"
+    )
+    assert 65 < len(unpunct_100) < 128
+    split_parts = split_long_japanese_sentence(unpunct_100, 45.0, max_chars=32, max_duration_s=7.0)
+    assert len(split_parts) >= 2
+    assert all(len(p) <= 64 for p in split_parts)
+    assert "".join(split_parts) == unpunct_100
+
+    # Short slow cue and normal-duration unpunctuated cue remain intact.
+    assert split_long_japanese_sentence("静かな夜が続いているよ", 30.0, max_chars=32, max_duration_s=7.0) == [
+        "静かな夜が続いているよ"
+    ]
+    normal_unpunct_45 = "今日はわざわざ遠くまで足を運んでくれて本当に嬉しいよありがとうね"
+    assert split_long_japanese_sentence(normal_unpunct_45, 6.0, max_chars=32, max_duration_s=7.0) == [
+        normal_unpunct_45
+    ]
+
+
+def test_concurrent_batch_empty_recheck_cap_and_diagnostic_logging(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import io
+    import json
+    import logging
+    from types import SimpleNamespace
+
+    from asr import moss_ggml_engine as engine_mod
+    from asr import worker as worker_mod
+    from asr.chunking import AudioChunkSpec
+    from core.gpu import GpuDeviceInfo
+
+    fake_wav = tmp_path / "recheck_chunk.wav"
+    with wave.open(str(fake_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(np.zeros(16000 * 30, dtype=np.int16).tobytes())
+
+    # 1. Concurrent batch (n_seq_max=4): 8 empty chunks completing in scrambled order
+    #    [1,2,3,4,5,6,0,7] (1..6 are `[音楽]` event tags, 0 & 7 are direct EOG `""`) + 1 `[0.1][S01][]` chunk.
+    #    Direct EOG chunks (0, 7) must take priority over event-tag chunks regardless of callback order,
+    #    then lowest item_ids among event-tag chunks (1..4) fill the remaining 4 slots (total 6); 5..6 skip.
+    serial_recheck_calls = 0
+
+    class _FakeBatchRecheckEngine:
+        def __init__(self, **kw: object) -> None:
+            self.base_n_seq_max = int(kw.get("n_seq_max", 1))
+            self.base_n_ctx = int(kw.get("n_ctx", 8192))
+            self.base_kv_unified = bool(kw.get("kv_unified", False))
+
+        def transcribe_batch(
+            self, items: list[Any], *, on_item_done: object = None, **_kw: object
+        ) -> dict[int, object]:
+            assert on_item_done is not None
+            by_id = {int(item.item_id): item for item in items}
+            order = [1, 2, 3, 4, 5, 6, 0, 7, 8] if 8 in by_id else list(by_id)
+            out_map: dict[int, object] = {}
+            for iid in order:
+                if iid == 8:
+                    out = SimpleNamespace(
+                        text="[0.1][S01][]",
+                        truncated_at_cap=False,
+                        loop_detected=False,
+                        generated_tokens=7,
+                    )
+                elif iid in (0, 7):
+                    out = SimpleNamespace(
+                        text="",
+                        truncated_at_cap=False,
+                        loop_detected=False,
+                        generated_tokens=0,
+                    )
+                else:
+                    out = SimpleNamespace(
+                        text="[1.00][音楽][5.00]",
+                        truncated_at_cap=False,
+                        loop_detected=False,
+                        generated_tokens=9,
+                    )
+                out_map[iid] = out
+                on_item_done(iid, out)
+            return out_map
+
+        def transcribe(self, arr: np.ndarray, prompt: str, **_kw: object) -> SimpleNamespace:
+            nonlocal serial_recheck_calls
+            serial_recheck_calls += 1
+            dur = len(arr) / 16000.0
+            if dur < 20.0:
+                # Bisect sub-chunks for item 8 (`[0.1][S01][]`)
+                return SimpleNamespace(
+                    text="[1.00][S01]二分復旧[2.50]",
+                    truncated_at_cap=False,
+                    loop_detected=False,
+                    generated_tokens=11,
+                )
+            if serial_recheck_calls == 3:
+                # First empty-recheck call (after 2 bisect leaves for item 8) must be item 0 (priority 0, lowest id)!
+                return SimpleNamespace(
+                    text="[0.60][S01]単路復核で救出[2.40]",
+                    truncated_at_cap=False,
+                    loop_detected=False,
+                    generated_tokens=14,
+                )
+            return SimpleNamespace(
+                text="",
+                truncated_at_cap=False,
+                loop_detected=False,
+                generated_tokens=0,
+            )
+
+        def close(self) -> None:
+            return None
+
+    batch_items_json = [
+        {"item_id": i, "wav_path": str(fake_wav), "duration_s": 30.0, "max_new_tokens": 660}
+        for i in range(9)
+    ]
+    stdin_lines = "\n".join(
+        [
+            json.dumps(
+                {
+                    "op": "load",
+                    "runtime_dir": str(tmp_path),
+                    "model_path": str(fake_wav),
+                    "mmproj_path": str(fake_wav),
+                    "n_seq_max": 4,
+                    "n_ctx": 24576,
+                    "kv_unified": True,
+                    "auto_fallback_parallel": True,
+                }
+            ),
+            json.dumps({"op": "transcribe_batch", "prompt": "test", "items": batch_items_json}),
+            json.dumps({"op": "shutdown"}),
+        ]
+    ) + "\n"
+    out_buf = io.StringIO()
+    monkeypatch.setattr(engine_mod, "MossGgmlEngine", _FakeBatchRecheckEngine)
+    monkeypatch.setattr(worker_mod.sys, "stdin", io.StringIO(stdin_lines))
+    monkeypatch.setattr(worker_mod.sys, "stdout", out_buf)
+    assert worker_mod.run_worker_stdio_loop() == 0
+
+    events = [json.loads(ln) for ln in out_buf.getvalue().splitlines() if ln.strip()]
+    progress_ids = [ev["item_id"] for ev in events if ev.get("event") == "chunk_progress"]
+    assert progress_ids == [1, 2, 3, 4, 5, 6, 0, 7, 8]
+    done_by_id = {ev["item_id"]: ev for ev in events if ev.get("event") == "chunk_done"}
+    assert len(done_by_id) == 9
+    # Item 8 (`[0.1][S01][]`) routed to bisection (2 calls); prioritized empty items [0, 7, 1, 2, 3, 4] ran recheck (6 calls).
+    assert serial_recheck_calls == 2 + worker_mod._BATCH_EMPTY_RECHECK_MAX_CHUNKS
+    assert done_by_id[8]["bisected"] is True and len(done_by_id[8]["segments"]) == 2
+    assert done_by_id[8]["initial_generated_tokens"] == 7
+    assert done_by_id[0]["serial_empty_rechecked"] is True
+    assert done_by_id[0]["initial_generated_tokens"] == 0
+    assert done_by_id[0]["segments"] == [{"start": 0.6, "end": 2.4, "speaker": "S01", "text": "単路復核で救出"}]
+    assert done_by_id[7]["serial_empty_rechecked"] is True and done_by_id[7]["initial_generated_tokens"] == 0
+    for i in (1, 2, 3, 4):
+        assert done_by_id[i]["serial_empty_rechecked"] is True and done_by_id[i]["segments"] == []
+    for i in (5, 6):
+        assert not done_by_id[i].get("serial_empty_rechecked") and done_by_id[i]["segments"] == []
+
+    # 2. Single-slot worker (n_seq_max=1) must NOT redundantly recheck empty chunks.
+    serial_recheck_calls = 0
+    stdin_single = "\n".join(
+        [
+            json.dumps(
+                {
+                    "op": "load",
+                    "runtime_dir": str(tmp_path),
+                    "model_path": str(fake_wav),
+                    "mmproj_path": str(fake_wav),
+                    "n_seq_max": 1,
+                    "n_ctx": 8192,
+                    "kv_unified": False,
+                }
+            ),
+            json.dumps({"op": "transcribe_batch", "prompt": "test", "items": batch_items_json[:2]}),
+            json.dumps({"op": "shutdown"}),
+        ]
+    ) + "\n"
+    out_single = io.StringIO()
+    monkeypatch.setattr(worker_mod.sys, "stdin", io.StringIO(stdin_single))
+    monkeypatch.setattr(worker_mod.sys, "stdout", out_single)
+    assert worker_mod.run_worker_stdio_loop() == 0
+    assert serial_recheck_calls == 0
+
+    # 3. Fault injection: speech-bearing `[]` collapse bisects into two direct-EOG empty halves ->
+    #    must preserve degraded/empty status (never falsely marked recovered or cached), while a pure
+    #    `[音楽]` loop bisecting to empty stays clean.
+    audio_40 = np.full(16000 * 40, 0.05, dtype=np.float32)
+
+    class _AllEmptySubchunkEngine:
+        def transcribe(self, arr: np.ndarray, prompt: str, **_kw: object) -> SimpleNamespace:
+            return SimpleNamespace(text="", truncated_at_cap=False, loop_detected=False, generated_tokens=0)
+
+    speech_collapsed_initial = SimpleNamespace(
+        text="[1.44][S01]短い台詞[2.40][5.54][S01]あっ[]もうこんな時間だ[]録画頼んだよ[]",
+        truncated_at_cap=False,
+        loop_detected=False,
+        generated_tokens=50,
+    )
+    lost_res = transcribe_audio_with_bisect(
+        _AllEmptySubchunkEngine(),
+        audio_40,
+        duration_s=40.0,
+        prompt="test",
+        max_new_tokens=880,
+        initial_out=speech_collapsed_initial,
+    )
+    assert lost_res["bisected"] is True
+    assert lost_res["segments"] == []
+    assert lost_res["loop_detected"] is True
+    assert lost_res["degraded_ranges"] == [
+        {"start": 0.0, "end": 40.0, "reason": "loop_detected", "empty": True}
+    ]
+
+    speakerless_collapsed_initial = SimpleNamespace(
+        text="[0.56][]電話の会話[]",
+        truncated_at_cap=False,
+        loop_detected=False,
+        generated_tokens=16,
+    )
+    speakerless_lost_res = transcribe_audio_with_bisect(
+        _AllEmptySubchunkEngine(),
+        audio_40,
+        duration_s=40.0,
+        prompt="test",
+        max_new_tokens=880,
+        initial_out=speakerless_collapsed_initial,
+    )
+    assert speakerless_lost_res["bisected"] is True
+    assert speakerless_lost_res["segments"] == []
+    assert speakerless_lost_res["loop_detected"] is True
+    assert speakerless_lost_res["degraded_ranges"] == [
+        {"start": 0.0, "end": 40.0, "reason": "loop_detected", "empty": True}
+    ]
+
+    tag_only_collapsed_initial = SimpleNamespace(
+        text="[0.1][S01][]",
+        truncated_at_cap=False,
+        loop_detected=False,
+        generated_tokens=7,
+    )
+    tag_only_res = transcribe_audio_with_bisect(
+        _AllEmptySubchunkEngine(),
+        audio_40,
+        duration_s=40.0,
+        prompt="test",
+        max_new_tokens=880,
+        initial_out=tag_only_collapsed_initial,
+    )
+    # Empty-bracket `[]` collapse bisecting to empty must stay degraded (never exempted as silence/non-speech).
+    assert tag_only_res["bisected"] is True
+    assert tag_only_res["segments"] == []
+    assert tag_only_res["loop_detected"] is True
+    from asr.moss_spec import has_moss_speech_text
+
+    assert tag_only_res["degraded_ranges"] == [
+        {"start": 0.0, "end": 40.0, "reason": "loop_detected", "empty": True}
+    ]
+    assert has_moss_speech_text("[0.00][音楽][0.40][") is False
+
+    bgm_loop_initial = SimpleNamespace(
+        text="".join(f"[{i * 0.5:.2f}][音楽][{i * 0.5 + 0.4:.2f}]" for i in range(10)),
+        truncated_at_cap=False,
+        loop_detected=True,
+        generated_tokens=80,
+    )
+    bgm_res = transcribe_audio_with_bisect(
+        _AllEmptySubchunkEngine(),
+        audio_40,
+        duration_s=40.0,
+        prompt="test",
+        max_new_tokens=880,
+        initial_out=bgm_loop_initial,
+    )
+    assert bgm_res["bisected"] is True
+    assert bgm_res["segments"] == []
+    assert bgm_res["loop_detected"] is False
+    assert bgm_res["degraded_ranges"] == []
+
+    # Issue #42 tightened vocalisation check:
+    # - High-confidence repeated explicit moans (>=3 turns) bisecting to empty are exempted;
+    # - Questions, backchannels (`うん`), mixed dialogue+moan, or single isolated moans are NOT exempted!
+    pure_moan_loop = SimpleNamespace(
+        text="".join(f"[{i * 0.5:.2f}][S01]あっ[{i * 0.5 + 0.4:.2f}]" for i in range(10)),
+        truncated_at_cap=False,
+        loop_detected=True,
+        generated_tokens=90,
+    )
+    moan_res = transcribe_audio_with_bisect(
+        _AllEmptySubchunkEngine(),
+        audio_40,
+        duration_s=40.0,
+        prompt="test",
+        max_new_tokens=880,
+        initial_out=pure_moan_loop,
+    )
+    assert moan_res["bisected"] is True and moan_res["segments"] == [] and moan_res["degraded_ranges"] == []
+
+    for non_exempt_raw in (
+        "[0.50][S01]うん？[1.00][1.10][S01]あっ[1.50][1.60][S01]あっ[2.00]",
+        "".join(f"[{i * 0.5:.2f}][S01]うん[{i * 0.5 + 0.4:.2f}]" for i in range(6)),
+        "[0.50][S01]あっ[1.00][1.10][S01]ちょっと待って[2.00][2.10][S01]あっ[2.50]",
+        "[0.50][S01]あっ[1.00]",
+    ):
+        non_exempt_res = transcribe_audio_with_bisect(
+            _AllEmptySubchunkEngine(),
+            audio_40,
+            duration_s=40.0,
+            prompt="test",
+            max_new_tokens=880,
+            initial_out=SimpleNamespace(
+                text=non_exempt_raw,
+                truncated_at_cap=False,
+                loop_detected=True,
+                generated_tokens=60,
+            ),
+        )
+        assert non_exempt_res["degraded_ranges"] == [
+            {"start": 0.0, "end": 40.0, "reason": "loop_detected", "empty": True}
+        ], non_exempt_raw
+
+    # 4. Parent `_handle_chunk_result` logs diagnostics to both logger and job `on_status`/`.run.log`,
+    #    and skips SQLite cache write when speech-bearing bisection ends empty/degraded.
+    ws = WorkspacePaths(tmp_path / "diag_log_ws")
+    ws.ensure_runtime_dirs()
+    snap = SettingsManager(ws).current().with_overrides(ASR_PARALLEL=4, ASR_RESULT_CACHE_ENABLED=1)
+    mgr = worker_mod.AsrWorkerManager(ws, gpu=GpuCoordinator())
+    fake_pair = SimpleNamespace(
+        model_path=fake_wav,
+        mmproj_path=fake_wav,
+        model_sha256="a" * 64,
+        mmproj_sha256="b" * 64,
+    )
+    monkeypatch.setattr(worker_mod, "inspect_local_asr_pair", lambda *_a, **_kw: fake_pair)
+    monkeypatch.setattr(worker_mod, "ensure_llama_runtime", lambda *_a, **_kw: tmp_path)
+    monkeypatch.setattr(
+        worker_mod,
+        "require_cuda_gpu",
+        lambda *_a, **_kw: GpuDeviceInfo(
+            index=0, name="Test Vulkan GPU", total_mb=16384, free_mb=14000, used_mb=2384, backend="vulkan"
+        ),
+    )
+
+    def _fake_ensure_loaded(*_a: object, **_kw: object) -> object:
+        mgr._loaded_parallel = 4
+        mgr._loaded_ctx = 24576
+        return SimpleNamespace(poll=lambda: None)
+
+    def _fake_send_batch(_proc: object, _payload: dict[str, object], *, on_chunk_done: object, **_kw: object) -> dict[str, object]:
+        assert callable(on_chunk_done)
+        on_chunk_done(
+            {
+                "event": "chunk_done",
+                "ok": True,
+                "item_id": 0,
+                "raw_text": "[0.60][S01]救出[2.40]",
+                "segments": [{"start": 0.6, "end": 2.4, "speaker": "S01", "text": "救出"}],
+                "truncated_at_cap": False,
+                "loop_detected": False,
+                "generated_tokens": 14,
+                "initial_generated_tokens": 0,
+                "bisected": False,
+                "serial_empty_rechecked": True,
+                "degraded_ranges": [],
+                "used_enhanced_retry": False,
+            }
+        )
+        on_chunk_done(
+            {
+                "event": "chunk_done",
+                "ok": True,
+                "item_id": 1,
+                "raw_text": "[1.00][S01]二分[2.00]",
+                "segments": [{"start": 1.0, "end": 2.0, "speaker": "S01", "text": "二分"}],
+                "truncated_at_cap": False,
+                "loop_detected": False,
+                "generated_tokens": 22,
+                "initial_generated_tokens": 60,
+                "bisected": True,
+                "degraded_ranges": [],
+                "used_enhanced_retry": False,
+            }
+        )
+        on_chunk_done(
+            {
+                "event": "chunk_done",
+                "ok": True,
+                "item_id": 2,
+                "raw_text": "",
+                "segments": [],
+                "truncated_at_cap": False,
+                "loop_detected": True,
+                "generated_tokens": 0,
+                "initial_generated_tokens": 50,
+                "bisected": True,
+                "degraded_ranges": [{"start": 0.0, "end": 30.0, "reason": "loop_detected", "empty": True}],
+                "used_enhanced_retry": False,
+            }
+        )
+        on_chunk_done(
+            {
+                "event": "chunk_done",
+                "ok": True,
+                "item_id": 3,
+                "raw_text": "",
+                "segments": [],
+                "truncated_at_cap": False,
+                "loop_detected": False,
+                "generated_tokens": 0,
+                "initial_generated_tokens": 80,
+                "bisected": True,
+                "degraded_ranges": [],
+                "used_enhanced_retry": False,
+            }
+        )
+        return {"event": "batch_done", "ok": True}
+
+    monkeypatch.setattr(mgr, "_ensure_worker_loaded", _fake_ensure_loaded)
+    monkeypatch.setattr(mgr, "_send_batch_command", _fake_send_batch)
+    monkeypatch.setattr(mgr, "_schedule_idle_shutdown", lambda *_a, **_kw: None)
+
+    chunks = [
+        AudioChunkSpec(index=0, start_s=0.0, end_s=500.0, wav_path=fake_wav, pcm_sha256="h0", duration_s=500.0),
+        AudioChunkSpec(index=1, start_s=500.0, end_s=1000.0, wav_path=fake_wav, pcm_sha256="h1", duration_s=500.0),
+        AudioChunkSpec(index=2, start_s=1000.0, end_s=1030.0, wav_path=fake_wav, pcm_sha256="h2", duration_s=30.0),
+        AudioChunkSpec(index=3, start_s=1030.0, end_s=1060.0, wav_path=fake_wav, pcm_sha256="h3", duration_s=30.0),
+    ]
+    status_msgs: list[str] = []
+    warn_msgs: list[str] = []
+    degraded_out: list[dict[str, Any]] = []
+    with caplog.at_level(logging.WARNING, logger="asr.worker"):
+        merged = mgr.transcribe_chunks(
+            chunks,
+            snap,
+            on_status=status_msgs.append,
+            on_warning=warn_msgs.append,
+            out_degraded_ranges=degraded_out,
+        )
+    assert [s["text"] for s in merged] == ["救出", "二分"]
+    assert degraded_out == [{"start": 1000.0, "end": 1030.0, "reason": "loop_detected", "empty": True}]
+    assert any("并发空输出已单路复核救回 1 段（vulkan / 4路 / ctx=24576 / tokens=0->14）" in m for m in status_msgs)
+    assert any("已通过自动二分恢复 1 段（vulkan / 4路 / ctx=24576 / tokens=60->22）" in m for m in status_msgs)
+    assert any("未恢复区间" in m and "vulkan / 4路 / ctx=24576 / tokens=50->0" in m for m in warn_msgs)
+    warn_text = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "recovered via serial recheck (backend=vulkan, parallel=4, n_ctx=24576, initial_tokens=0, gen_tokens=14, segments=1)" in warn_text
+    assert "recovered via automatic sub-chunk bisection (backend=vulkan, parallel=4, n_ctx=24576, initial_tokens=60, gen_tokens=22, segments=1)" in warn_text
+    # Chunk 2 (degraded/empty) AND Chunk 3 (suspicious empty bisection) must NOT be written into SQLite cache.
+    sig = compute_asr_signature(snap, model_sha256="a" * 64, mmproj_sha256="b" * 64)
+    with AsrChunkCache(ws.asr_cache_dir) as verify_cache:
+        assert verify_cache.get(sig, "h0") == [{"start": 0.6, "end": 2.4, "speaker": "S01", "text": "救出"}]
+        assert verify_cache.get(sig, "h1") == [{"start": 1.0, "end": 2.0, "speaker": "S01", "text": "二分"}]
+        assert verify_cache.get(sig, "h2") is None
+        assert verify_cache.get(sig, "h3") is None
+
+    # 5. Real `_send_batch_command` refreshes activity timeout on `chunk_progress` without counting as `chunk_done`.
+    import time as _time
+
+    class _ProgressKeepaliveStdout:
+        def __init__(self) -> None:
+            self._lines = [
+                json.dumps({"event": "chunk_progress", "item_id": i}) + "\n"
+                for i in range(5)
+            ] + [
+                json.dumps({"event": "chunk_done", "ok": True, "item_id": 0, "segments": []}) + "\n",
+                json.dumps({"event": "batch_done", "ok": True}) + "\n",
+            ]
+            self._idx = 0
+
+        def readline(self) -> str:
+            if self._idx >= len(self._lines):
+                return ""
+            if self._idx < 5:
+                _time.sleep(0.25)
+            line = self._lines[self._idx]
+            self._idx += 1
+            return line
+
+    fake_proc = SimpleNamespace(
+        stdin=io.StringIO(),
+        stdout=_ProgressKeepaliveStdout(),
+        poll=lambda: None,
+    )
+    done_events: list[dict[str, Any]] = []
+    keepalive_mgr = worker_mod.AsrWorkerManager(ws, gpu=GpuCoordinator())
+    resp = keepalive_mgr._send_batch_command(
+        fake_proc,  # type: ignore[arg-type]
+        {"op": "transcribe_batch", "items": []},
+        activity_timeout_s=1.0,
+        cancel_event=None,
+        on_chunk_done=done_events.append,
+    )
+    assert resp == {"event": "batch_done", "ok": True}
+    assert len(done_events) == 1 and done_events[0]["item_id"] == 0
+
+
+def test_issue42_high_confidence_vocalisation_loop_and_speaker_corrupted_mixed_text() -> None:
+    """Issue #42 integrity guard: pure >=3 moan loops exempt; speaker-corrupted/backchannel/question mixed never exempt."""
+    from types import SimpleNamespace
+
+    from asr.worker import (
+        _initial_output_has_substantive_speech,
+        is_high_confidence_vocalisation_loop,
+        transcribe_audio_with_bisect,
+    )
+
+    # Pure >=3 explicit moan loop -> exempt.
+    pure_moans = "[0.10][S01]あん[0.40][S01]あん[0.70][S01]あん[1.00]"
+    assert is_high_confidence_vocalisation_loop(pure_moans) is True
+    assert _initial_output_has_substantive_speech(pure_moans, duration_s=30.0) is False
+
+    # 3 valid parsed moans PLUS speaker-tag-corrupted real dialogue -> MUST NOT be exempted!
+    mixed_corrupted = "[0.10][S01]あん[0.40][S01]あん[0.70][S01]あん[1.20][]助けて[]もうだめ[]"
+    assert is_high_confidence_vocalisation_loop(mixed_corrupted) is False
+    assert _initial_output_has_substantive_speech(mixed_corrupted, duration_s=30.0) is True
+
+    # Moan mixed with backchannel `うん` inside same cue -> MUST NOT promote `うん` to moan!
+    mixed_backchannel = "[0.10][S01]あ、うん、うん[0.50]"
+    assert is_high_confidence_vocalisation_loop(mixed_backchannel) is False
+    assert _initial_output_has_substantive_speech(mixed_backchannel, duration_s=30.0) is True
+
+    # Question mark or fewer than 3 explicit moans -> MUST NOT be exempted.
+    assert is_high_confidence_vocalisation_loop("[0.10][S01]あ？[0.40][S01]あ[0.70][S01]あ") is False
+    assert is_high_confidence_vocalisation_loop("[0.10][S01]あん[0.40][S01]あん") is False
+
+    # Fault injection: speaker-corrupted moan+dialogue collapse bisecting to empty MUST record degraded range.
+    audio_40 = np.full(16000 * 40, 0.05, dtype=np.float32)
+
+    class _EmptyEngine:
+        def transcribe(self, _arr: np.ndarray, _prompt: str, **_kw: object) -> SimpleNamespace:
+            return SimpleNamespace(text="", truncated_at_cap=False, loop_detected=False, generated_tokens=0)
+
+    res_mixed = transcribe_audio_with_bisect(
+        _EmptyEngine(),
+        audio_40,
+        duration_s=40.0,
+        prompt="test",
+        max_new_tokens=880,
+        initial_out=SimpleNamespace(
+            text=mixed_corrupted,
+            truncated_at_cap=False,
+            loop_detected=True,
+            generated_tokens=40,
+        ),
+    )
+    assert res_mixed["bisected"] is True and res_mixed["segments"] == []
+    assert res_mixed["degraded_ranges"] == [
+        {"start": 0.0, "end": 40.0, "reason": "loop_detected", "empty": True}
+    ]
+
+    res_pure = transcribe_audio_with_bisect(
+        _EmptyEngine(),
+        audio_40,
+        duration_s=40.0,
+        prompt="test",
+        max_new_tokens=880,
+        initial_out=SimpleNamespace(
+            text=pure_moans,
+            truncated_at_cap=False,
+            loop_detected=True,
+            generated_tokens=40,
+        ),
+    )
+    assert res_pure["bisected"] is True and res_pure["segments"] == []
+    assert res_pure["degraded_ranges"] == []
+
+
+def test_issue43_unified_non_speech_loop_and_degraded_tolerance_modes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Issue #43: unified parent+leaf non-speech loop check & `ASR_DEGRADED_TOLERANCE` (strict/auto/relaxed)."""
+    from types import SimpleNamespace
+
+    from asr import worker as worker_mod
+    from asr.chunking import AudioChunkSpec
+    from asr.worker import (
+        is_high_confidence_non_speech_loop,
+        transcribe_audio_with_bisect,
+    )
+    from core.errors import AppError
+    from core.gpu import GpuCoordinator, GpuDeviceInfo
+    from core.paths import WorkspacePaths
+    from core.settings import SettingsManager
+
+    # 1. Truth table for `is_high_confidence_non_speech_loop` across parent & leaf.
+    music_loop = "".join(f"[{i * 1.0:.2f}][音楽][{i * 1.0 + 0.5:.2f}]" for i in range(1, 10))
+    moan_loop = "[0.10][S01]あん[0.40][S01]あん[0.70][S01]あん[1.00]"
+    moan_no_spk = "[0.10]あん[0.40]あん[0.70]あん"
+    unknown_tag_loop = "".join(f"[{i * 1.0:.2f}][weird_tag][{i * 1.0 + 0.5:.2f}]" for i in range(1, 10))
+    inaudible_loop = "".join(f"[{i * 1.0:.2f}][inaudible][{i * 1.0 + 0.5:.2f}]" for i in range(1, 10))
+    empty_bracket_loop = "".join(f"[{i * 1.0:.2f}][S01][]" for i in range(1, 10))
+    mixed_dialogue = "[0.10][S01][音楽][0.50][S01]おはよう[1.20]"
+
+    assert is_high_confidence_non_speech_loop(music_loop) is True
+    assert is_high_confidence_non_speech_loop(moan_loop) is True
+    assert is_high_confidence_non_speech_loop(moan_no_spk) is True
+    assert is_high_confidence_non_speech_loop(unknown_tag_loop) is False
+    assert is_high_confidence_non_speech_loop(inaudible_loop) is False
+    assert is_high_confidence_non_speech_loop(empty_bracket_loop) is False
+    assert is_high_confidence_non_speech_loop(mixed_dialogue) is False
+    assert is_high_confidence_non_speech_loop("") is False
+
+    # Leaf sub-chunk (`duration_s=20.0 <= min_split_duration_s`): looping pure `[音楽]` or speakerless
+    # pure moans must be exempted from `degraded_ranges` while keeping `loop_detected=True` (no caching),
+    # whereas `[inaudible]`, unknown tags, `[]`, and pure `truncated_at_cap` stay degraded!
+    audio_20 = np.full(16000 * 20, 0.04, dtype=np.float32)
+
+    class _ConstantEngine:
+        def __init__(self, text: str, *, loop: bool = True, trunc: bool = False) -> None:
+            self._out = SimpleNamespace(
+                text=text, truncated_at_cap=trunc, loop_detected=loop, generated_tokens=80
+            )
+
+        def transcribe(self, *_a: object, **_kw: object) -> SimpleNamespace:
+            return self._out
+
+    for exempt_txt in (music_loop, moan_no_spk):
+        leaf_res = transcribe_audio_with_bisect(
+            _ConstantEngine(exempt_txt, loop=True, trunc=False),
+            audio_20,
+            duration_s=20.0,
+            prompt="test",
+            max_new_tokens=440,
+        )
+        assert leaf_res["segments"] == []
+        assert leaf_res["loop_detected"] is True
+        assert leaf_res["degraded_ranges"] == []
+
+    for non_exempt_txt, l_flag, t_flag in (
+        (inaudible_loop, True, False),
+        (unknown_tag_loop, True, False),
+        (empty_bracket_loop, True, False),
+        (music_loop, False, True),  # Pure token-cap truncation without loop_hit stays degraded!
+    ):
+        leaf_res = transcribe_audio_with_bisect(
+            _ConstantEngine(non_exempt_txt, loop=l_flag, trunc=t_flag),
+            audio_20,
+            duration_s=20.0,
+            prompt="test",
+            max_new_tokens=440,
+        )
+        assert len(leaf_res["degraded_ranges"]) == 1
+        assert leaf_res["degraded_ranges"][0]["empty"] is True
+
+    # Parent bisect-to-empty: `[inaudible]`, unknown tags, and `[]` must NOT be exempted!
+    audio_40 = np.full(16000 * 40, 0.04, dtype=np.float32)
+    empty_sub_eng = _ConstantEngine("", loop=False, trunc=False)
+    for bad_parent_txt in (inaudible_loop, unknown_tag_loop, empty_bracket_loop):
+        parent_res = transcribe_audio_with_bisect(
+            empty_sub_eng,
+            audio_40,
+            duration_s=40.0,
+            prompt="test",
+            max_new_tokens=880,
+            initial_out=SimpleNamespace(
+                text=bad_parent_txt, truncated_at_cap=False, loop_detected=True, generated_tokens=60
+            ),
+        )
+        assert parent_res["bisected"] is True and parent_res["segments"] == []
+        assert len(parent_res["degraded_ranges"]) == 1 and parent_res["degraded_ranges"][0]["empty"] is True
+
+    # 2. `ASR_DEGRADED_TOLERANCE` modes: strict (0%/0s), auto (5%/300s), relaxed (20%/360s).
+    ws = WorkspacePaths(tmp_path / "tol_ws")
+    ws.ensure_runtime_dirs()
+    base_snap = SettingsManager(ws).current()
+    assert base_snap.asr_degraded_tolerance == "auto"
+
+    fake_wav = tmp_path / "tol.wav"
+    fake_wav.write_bytes(b"RIFF" + b"\x00" * 64)
+    fake_gpu = GpuDeviceInfo(
+        index=0, name="RTX 4090", total_mb=24576, free_mb=22000, used_mb=2576, backend="cuda", compute_cap="8.9"
+    )
+    monkeypatch.setattr(worker_mod, "require_cuda_gpu", lambda **_kw: fake_gpu)
+    monkeypatch.setattr(worker_mod, "ensure_llama_runtime", lambda *_a, **_kw: tmp_path)
+    monkeypatch.setattr(
+        worker_mod,
+        "ensure_asr_model_pair",
+        lambda *_a, **_kw: SimpleNamespace(
+            model_path=fake_wav, mmproj_path=fake_wav, model_sha256="a" * 64, mmproj_sha256="b" * 64
+        ),
+    )
+
+    def _run_with_tolerance(tol: str, total_s: float, degraded_empty_s: float) -> list[dict[str, Any]]:
+        snap = base_snap.with_overrides(ASR_DEGRADED_TOLERANCE=tol, ASR_RESULT_CACHE_ENABLED="0", ASR_PARALLEL="1")
+        mgr = worker_mod.AsrWorkerManager(ws, gpu=GpuCoordinator())
+        monkeypatch.setattr(mgr, "_ensure_worker_loaded", lambda *_a, **_kw: SimpleNamespace(poll=lambda: None))
+        monkeypatch.setattr(mgr, "_schedule_idle_shutdown", lambda *_a, **_kw: None)
+
+        call_n = [0]
+
+        def _fake_send(_proc: Any, _payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+            idx = call_n[0]
+            call_n[0] += 1
+            if idx == 0:
+                return {
+                    "ok": True,
+                    "segments": [{"start": 1.0, "end": 3.0, "speaker": "S01", "text": "正常対話"}],
+                    "truncated_at_cap": False,
+                    "loop_detected": False,
+                    "generated_tokens": 12,
+                    "bisected": False,
+                    "degraded_ranges": [],
+                    "used_enhanced_retry": False,
+                }
+            return {
+                "ok": True,
+                "segments": [],
+                "truncated_at_cap": False,
+                "loop_detected": True,
+                "generated_tokens": 40,
+                "bisected": True,
+                "degraded_ranges": [{"start": 0.0, "end": degraded_empty_s, "reason": "loop_detected", "empty": True}],
+                "used_enhanced_retry": False,
+            }
+
+        monkeypatch.setattr(mgr, "_send_command", _fake_send)
+        ok_dur = max(10.0, total_s - degraded_empty_s)
+        chunks = [
+            AudioChunkSpec(index=0, start_s=0.0, end_s=ok_dur, wav_path=fake_wav, pcm_sha256="c0", duration_s=ok_dur),
+            AudioChunkSpec(index=1, start_s=ok_dur, end_s=ok_dur + degraded_empty_s, wav_path=fake_wav, pcm_sha256="c1", duration_s=degraded_empty_s),
+        ]
+        return mgr.transcribe_chunks(chunks, snap)
+
+    # `strict` fails even on 10s degraded empty and suggests `relaxed`.
+    with pytest.raises(AppError) as exc_strict:
+        _run_with_tolerance("strict", 3600.0, 10.0)
+    assert exc_strict.value.code == "ASR_CHUNK_FAILED"
+    assert "ASR_DEGRADED_TOLERANCE" in exc_strict.value.user_message and "relaxed" in exc_strict.value.user_message
+
+    # `auto` passes 60s on 20min, fails 90s on 20min (suggesting `relaxed`), passes 300s on 2h, fails 301s on 2h.
+    assert len(_run_with_tolerance("auto", 1200.0, 60.0)) == 1
+    with pytest.raises(AppError) as exc_auto_20m:
+        _run_with_tolerance("auto", 1200.0, 90.0)
+    assert "ASR_DEGRADED_TOLERANCE" in exc_auto_20m.value.user_message
+    assert len(_run_with_tolerance("auto", 7200.0, 300.0)) == 1
+    with pytest.raises(AppError):
+        _run_with_tolerance("auto", 7200.0, 301.0)
+
+    # `relaxed` passes 240s on 20min and 360s on 2h, fails 361s on 2h.
+    assert len(_run_with_tolerance("relaxed", 1200.0, 240.0)) == 1
+    assert len(_run_with_tolerance("relaxed", 7200.0, 360.0)) == 1
+    with pytest.raises(AppError):
+        _run_with_tolerance("relaxed", 7200.0, 361.0)
+
+    # 3. P1-1: Leaf enhanced retry returning empty EOG or pure `[音楽]` loop must NEVER erase
+    #    initial non-exempt speech/collapse evidence!
+    class _SequenceEngine:
+        def __init__(self, outs: list[SimpleNamespace]) -> None:
+            self._outs = list(outs)
+
+        def transcribe(self, *_a: object, **_kw: object) -> SimpleNamespace:
+            return self._outs.pop(0)
+
+    corrupt_initial = SimpleNamespace(
+        text="[0.56][]電話の会話[]", truncated_at_cap=False, loop_detected=True, generated_tokens=30
+    )
+    for retry_out in (
+        SimpleNamespace(text="", truncated_at_cap=False, loop_detected=False, generated_tokens=0),
+        SimpleNamespace(text=music_loop, truncated_at_cap=False, loop_detected=True, generated_tokens=50),
+    ):
+        res_leaf_loss = transcribe_audio_with_bisect(
+            _SequenceEngine([corrupt_initial, retry_out]),
+            audio_20,
+            duration_s=20.0,
+            prompt="test",
+            max_new_tokens=440,
+        )
+        assert res_leaf_loss["used_enhanced_retry"] is True
+        assert res_leaf_loss["segments"] == []
+        assert res_leaf_loss["loop_detected"] is True
+        assert len(res_leaf_loss["degraded_ranges"]) == 1
+        assert res_leaf_loss["degraded_ranges"][0]["empty"] is True
+
+    # 4. P2-3: `ASR_DEGRADED_TOLERANCE` case-insensitive normalization & CLI invalid-value rejection.
+    import cli as cli_mod
+
+    assert base_snap.with_overrides(ASR_DEGRADED_TOLERANCE="Strict").asr_degraded_tolerance == "strict"
+    assert base_snap.with_overrides(ASR_DEGRADED_TOLERANCE="Relaxed").asr_degraded_tolerance == "relaxed"
+    assert cli_mod._parse_set_pairs(["ASR_DEGRADED_TOLERANCE=Strict"]) == {"ASR_DEGRADED_TOLERANCE": "strict"}
+    assert cli_mod._parse_set_pairs(["ASR_DEGRADED_TOLERANCE=Relaxed"]) == {"ASR_DEGRADED_TOLERANCE": "relaxed"}
+    with pytest.raises(cli_mod._CliUsageError) as bad_tol:
+        cli_mod._parse_set_pairs(["ASR_DEGRADED_TOLERANCE=strcit"])
+    assert bad_tol.value.code == "INVALID_ARGS" and bad_tol.value.exit_code == 2
+
+
+def test_asr_worker_crash_diagnostics_ptx_oom_and_exit_code(tmp_path: Path) -> None:
+    import io
+
+    from asr.worker import AsrWorkerManager
+    from core.errors import AppError, FatalCudaError
+    from core.gpu import GpuCoordinator
+    from core.paths import WorkspacePaths
+
+    ws = WorkspacePaths(tmp_path / "worker_crash_diag_ws")
+    ws.ensure_runtime_dirs()
+    mgr = AsrWorkerManager(ws, GpuCoordinator())
+    log_path = ws.logs_dir / "asr-worker-test.log"
+    mgr._worker_log_path = log_path
+
+    class _FakeCrashedProc:
+        def __init__(self, final_code: int | None) -> None:
+            self.stdin = io.StringIO()
+            self.stdout = io.StringIO("")  # Immediate EOF simulating native ggml_abort()
+            self._final_code = final_code
+            self._polled = False
+
+        def poll(self) -> int | None:
+            # First poll returns None (Windows pipe-close race before process exit finishes).
+            return self._final_code if self._polled else None
+
+        def wait(self, timeout: float | None = None) -> int | None:
+            del timeout
+            self._polled = True
+            return self._final_code
+
+    # 1. CUDA PTX unsupported toolchain in worker log -> actionable NVIDIA driver update error.
+    log_path.write_text(
+        "[llama.cpp] ggml_cuda_compute_forward: IM2COL failed\n"
+        "[llama.cpp] CUDA error: the provided PTX was compiled with an unsupported toolchain.\n",
+        encoding="utf-8",
+    )
+    err_ptx = mgr._build_worker_crash_error(_FakeCrashedProc(3))  # type: ignore[arg-type]
+    assert isinstance(err_ptx, FatalCudaError)
+    assert err_ptx.code == "CUDA_FATAL"
+    assert "NVIDIA 显卡驱动版本过旧" in err_ptx.user_message
+    assert "vulkan" in err_ptx.user_message
+
+    # 2. OOM in worker log -> structured OUT_OF_MEMORY instead of generic CUDA_FATAL.
+    log_path.write_text("[llama.cpp] CUDA error: out of memory\n", encoding="utf-8")
+    err_oom = mgr._build_worker_crash_error(_FakeCrashedProc(3))  # type: ignore[arg-type]
+    assert isinstance(err_oom, AppError)
+    assert err_oom.code == "OUT_OF_MEMORY"
+
+    # 3. Generic native crash with initial poll()==None waits briefly and reports real NTSTATUS exit code.
+    log_path.write_text("[llama.cpp] unexpected native abort\n", encoding="utf-8")
+    err_gen = mgr._build_worker_crash_error(_FakeCrashedProc(-1073741819))  # type: ignore[arg-type]
+    assert isinstance(err_gen, FatalCudaError)
+    assert "STATUS_ACCESS_VIOLATION" in err_gen.user_message
+    assert "running" not in err_gen.user_message
+
+    # 4. P1: Historical recovered OOM in worker log MUST NOT mask a subsequent fatal NTSTATUS
+    #    (or any crash outside the current command's newly appended log bytes).
+    log_path.write_text("[llama.cpp] CUDA error: out of memory (recovered via fallback)\n", encoding="utf-8")
+    old_offset = mgr._current_worker_log_offset()
+    # 4a. Fatal NTSTATUS (0xC0000005) overrides even an OOM within the same log slice -> stays CUDA_FATAL.
+    err_nt_with_oom = mgr._build_worker_crash_error(_FakeCrashedProc(-1073741819), log_offset=0)  # type: ignore[arg-type]
+    assert isinstance(err_nt_with_oom, FatalCudaError)
+    assert err_nt_with_oom.code == "CUDA_FATAL"
+    assert "STATUS_ACCESS_VIOLATION" in err_nt_with_oom.user_message
+    # 4b. Non-NTSTATUS crash after old_offset ignores historical OOM before old_offset.
+    with log_path.open("a", encoding="utf-8") as fh:
+        fh.write("[llama.cpp] later non-oom abort\n")
+    err_scoped = mgr._build_worker_crash_error(_FakeCrashedProc(3), log_offset=old_offset)  # type: ignore[arg-type]
+    assert isinstance(err_scoped, FatalCudaError)
+    assert err_scoped.code == "CUDA_FATAL"
+
+    # 5. P2: When wait() still cannot retrieve an exit code (None), never show misleading `退出状态：running`.
+    err_unknown = mgr._build_worker_crash_error(_FakeCrashedProc(None), log_offset=mgr._current_worker_log_offset())  # type: ignore[arg-type]
+    assert isinstance(err_unknown, FatalCudaError)
+    assert "暂未获取退出码" in err_unknown.user_message
+    assert "running" not in err_unknown.user_message

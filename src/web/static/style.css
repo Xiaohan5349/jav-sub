@@ -1056,6 +1056,31 @@ textarea:disabled {
   gap: 12px;
 }
 
+.degraded-modal-body {
+  max-height: min(60vh, 460px);
+  overflow-y: auto;
+  gap: 10px;
+}
+
+.degraded-range-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  color: var(--fg2);
+  user-select: text;
+}
+
+.degraded-range-list li {
+  padding: 6px 10px;
+  border-radius: var(--r-ctl);
+  background: var(--fill);
+}
+
 .storage-overview {
   display: flex;
   align-items: center;
@@ -1371,16 +1396,105 @@ textarea:disabled {
 
 .release-notes {
   margin: 0;
-  padding: 10px 12px;
-  max-height: 180px;
+  padding: 14px 16px;
+  max-height: 220px;
   overflow-y: auto;
   background: var(--fill);
+  border: 1px solid var(--line);
   border-radius: var(--r-ctl);
-  font-family: var(--font-mono);
-  font-size: 12.5px;
-  white-space: pre-wrap;
+  font-family: var(--font);
+  font-size: 13.5px;
+  line-height: 1.65;
   color: var(--fg2);
   user-select: text;
+}
+
+.release-notes-whats-new {
+  max-height: min(56vh, 420px);
+}
+
+.release-notes .rn-heading {
+  margin: 12px 0 6px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.release-notes .rn-heading:first-child,
+.release-notes .rn-subheading:first-child {
+  margin-top: 0;
+}
+
+.release-notes .rn-subheading {
+  margin: 12px 0 5px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.release-notes .rn-para {
+  margin: 5px 0;
+}
+
+.release-notes .rn-list {
+  margin: 4px 0 10px;
+  padding-left: 18px;
+}
+
+.release-notes .rn-list li {
+  margin: 4px 0;
+}
+
+.release-notes .rn-code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--lift);
+  border: 1px solid var(--line);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--fg);
+}
+
+.release-notes .rn-divider {
+  margin: 12px 0;
+  border: 0;
+  border-top: 1px solid var(--line);
+}
+
+.whats-new-dialog {
+  width: 520px;
+}
+
+.whats-new-head-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.whats-new-check {
+  width: 26px;
+  height: 26px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  background: var(--file);
+  color: var(--ink);
+}
+
+.whats-new-title-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.whats-new-subtitle {
+  font-size: 12px;
+  color: var(--fg2);
+  font-family: var(--font-mono);
 }
 
 .update-auto-row {
@@ -3272,12 +3386,49 @@ textarea:disabled {
   min-width: 0;
 }
 
+.job-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
 .row .job-title {
+  flex: 0 1 auto;
+  min-width: 0;
   overflow: hidden;
   font-weight: 600;
   line-height: 19px;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.job-degraded-badge {
+  flex: none;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: var(--ja);
+  color: var(--ink);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.job-degraded-badge.info {
+  background: var(--fill);
+  border-color: var(--line);
+  color: var(--fg2);
+}
+
+.job-degraded-badge:hover {
+  border-color: currentColor;
+}
+
+[data-clear] .job-degraded-badge.warn {
+  text-shadow: none;
 }
 
 /* One line here too: beside the reason of a failure the choices show only when there is room for them. */
@@ -3409,7 +3560,7 @@ textarea:disabled {
   pointer-events: auto;
 }
 
-.job-actions .job-retry-more {
+.job-actions .job-retry-more:not(.is-always) {
   display: none;
 }
 
@@ -3859,7 +4010,7 @@ textarea:disabled {
     display: none;
   }
 
-  .job-actions .job-retry-more {
+  .job-actions .job-retry-more:not(.is-always) {
     display: inline-flex;
   }
 

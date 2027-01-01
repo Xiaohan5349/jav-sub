@@ -16,7 +16,13 @@ from llm.vram import inspect_gguf_geometry
 from subtitles.zh_style import is_chinese_target
 
 # Nothing outside these lists reaches the job record: no API key, proxy or raw API URL.
-_ALWAYS = ("ASR_SOURCE_LANG", "SUBTITLE_FILTER_VOCALISATIONS", "SUBTITLE_STRIP_PUNCTUATION")
+_ALWAYS = (
+    "ASR_SOURCE_LANG", "ASR_DEGRADED_TOLERANCE", "ASR_MODEL_REPO", "ASR_MODEL_FILE", "ASR_MMPROJ_FILE",
+    "ASR_GGUF_PATH", "ASR_MMPROJ_PATH", "ASR_PROMPT", "ASR_HOTWORDS", "ASR_MAX_NEW_TOKENS",
+    "ASR_CHUNK_MAX_S", "ASR_CHUNK_MIN_S", "ASR_CHUNK_MIN_PAUSE_S", "ASR_DECODE_TOKENS_PER_SECOND",
+    "ASR_REPETITION_PENALTY", "ASR_RECENT_REPEAT_WINDOW", "ASR_RECENT_REPEAT_MIN_COUNT",
+    "ASR_RECENT_REPEAT_PENALTY", "SUBTITLE_FILTER_VOCALISATIONS", "SUBTITLE_STRIP_PUNCTUATION",
+)
 _LOCAL_MODEL = ("LOCAL_TRANSLATION_GGUF_PATH", "LOCAL_TRANSLATION_MODEL_REPO", "LOCAL_TRANSLATION_MODEL_FILE")
 _WORDING = (
     "TRANSLATION_STYLE",
@@ -78,6 +84,29 @@ def freeze_job_options(paths: WorkspacePaths, snapshot: ConfigSnapshot, *, mode:
         if is_chinese_target(snapshot.target_lang):
             options["work"] = _selected_work(paths, snapshot.raw(work_key).strip())
     options["settings"] = {key: snapshot.raw(key) for key in keys}
+    return options
+
+
+def retry_options(
+    paths: WorkspacePaths,
+    snapshot: ConfigSnapshot,
+    previous: dict[str, Any],
+    *,
+    original_mode: str,
+    mode: str,
+    refresh: bool,
+) -> dict[str, Any]:
+    """Keep the original ASR choices on a mode switch, without carrying an unused API profile."""
+    if previous and not refresh:
+        settings = dict(previous.get("settings", {}))
+        settings.setdefault("ASR_DEGRADED_TOLERANCE", "auto")
+        if (mode == "ja_only") == (original_mode == "ja_only"):
+            return {**previous, "settings": settings}
+        snapshot = snapshot.with_overrides(**{k: settings[k] for k in _ALWAYS if k in settings})
+    options = freeze_job_options(paths, snapshot, mode=mode)
+    for key in ("document_fields", "pdf_ocr"):
+        if key in previous:
+            options[key] = previous[key]
     return options
 
 

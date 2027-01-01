@@ -96,7 +96,12 @@ class RetranslateJobBody(BaseModel):
 
 
 class RetryJobBody(BaseModel):
+    mode: str = ""
     use_current_settings: bool = False
+
+
+class BulkRetryBody(RetryJobBody):
+    runs: dict[str, str] | None = None
 
 
 class WorkBody(BaseModel):
@@ -290,6 +295,7 @@ def create_app(
             "WORKS_BUSY": 409,
             "SAKURA_UNAVAILABLE": 400,
             "LOCAL_MODEL_BUSY": 409,
+            "CUDA_FATAL": 409,
         }
         return JSONResponse(
             {"detail": exc.user_message, "code": exc.code},
@@ -777,11 +783,37 @@ def create_app(
             response.headers[k] = v
         return updated
 
+    @app.post("/api/jobs/retry-failed")
+    async def retry_failed_jobs(
+        response: Response,
+        body: BulkRetryBody | None = None,
+    ) -> dict[str, Any]:
+        req_mode = str(body.mode or "").strip() if body is not None else ""
+        if req_mode and req_mode not in VALID_SUBTITLE_MODES:
+            raise HTTPException(400, f"无效的字幕输出模式：{req_mode}")
+        r = rt()
+        res = await asyncio.to_thread(
+            r.retry_failed_jobs, mode=req_mode, runs=body.runs if body else None,
+            use_current_settings=bool(body and body.use_current_settings),
+        )
+        for k, v in _state_headers(int(res["epoch"]), int(res["revision"])).items():
+            response.headers[k] = v
+        return res
+
     @app.post("/api/jobs/{job_id}/retry")
-    async def retry_job(job_id: str, response: Response, body: RetryJobBody | None = None) -> dict[str, Any]:
+    async def retry_job(
+        job_id: str,
+        response: Response,
+        body: RetryJobBody | None = None,
+    ) -> dict[str, Any]:
+        req_mode = str(body.mode or "").strip() if body is not None else ""
+        if req_mode and req_mode not in VALID_SUBTITLE_MODES:
+            raise HTTPException(400, f"无效的字幕输出模式：{req_mode}")
         r = rt()
         try:
-            updated = r.retry_job(job_id, use_current_settings=body is not None and body.use_current_settings)
+            updated = await asyncio.to_thread(
+                r.retry_job, job_id, mode=req_mode, use_current_settings=bool(body and body.use_current_settings),
+            )
         except KeyError as exc:
             raise HTTPException(404, "找不到该任务") from exc
         except ValueError as exc:
@@ -931,7 +963,8 @@ def create_app(
         vpath = Path(job["video_path"])
         if str(job.get("job_kind") or "") == "srt" or vpath.suffix.lower() in SUBTITLE_EXTENSIONS:
             raise HTTPException(400, "纯字幕翻译任务没有关联的视频文件可播放")
-        spath = Path(job["output_path"])
+        no_exported_srt = job.get("status") == "done" and job.get("subtitle_cue_count") == 0
+        spath = None if no_exported_srt else Path(job["output_path"])
         try:
             await asyncio.to_thread(open_video_with_subtitle, vpath, spath)
         except FileNotFoundError as exc:
@@ -943,11 +976,12 @@ def create_app(
         job, _, _, _ = rt().store.get_job(body.job_id)
         if job is None:
             raise HTTPException(404, "找不到对应任务")
-        spath = Path(job["output_path"])
+        no_exported_srt = job.get("status") == "done" and job.get("subtitle_cue_count") == 0
+        spath = None if no_exported_srt else Path(job["output_path"])
         vpath = Path(job["video_path"])
 
         def _resolve_and_reveal() -> None:
-            target = spath if spath.exists() else vpath
+            target = spath if (spath is not None and spath.exists()) else vpath
             reveal_in_folder(target)
 
         try:
@@ -985,6 +1019,10 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         return r.updater.status()
+
+    @app.post("/api/update/acknowledge-notes")
+    async def api_update_acknowledge_notes() -> dict[str, Any]:
+        return await asyncio.to_thread(rt().updater.acknowledge_whats_new)
 
     # --- Opt-in ASR Model Update Routes --------------------------------------
 

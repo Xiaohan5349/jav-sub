@@ -6,12 +6,12 @@ import struct
 from dataclasses import dataclass
 from pathlib import Path
 
-from core.errors import FatalCudaError
+from core.errors import AppError
 from core.gpu import (
     GpuDeviceInfo,
+    GpuTarget,
     probe_gpus,
-    resolve_gpu_backend_preference,
-    supports_cuda13,
+    require_cuda_gpu,
 )
 from core.settings import ConfigSnapshot
 
@@ -53,6 +53,7 @@ class LlamaVramPlan:
     estimated_vram_mib: float
     gpu_index: int = 0
     auto_fit: bool = False
+    runtime_name: str = ""
 
 
 _SCALAR_SIZES: dict[int, str] = {
@@ -153,6 +154,8 @@ def plan_llama_vram(
     snapshot: ConfigSnapshot,
     *,
     device: GpuDeviceInfo | None = None,
+    gpu_index: int = 0,
+    gpu_target: GpuTarget | None = None,
 ) -> LlamaVramPlan:
     geom = inspect_gguf_geometry(gguf_path)
     cfg_ctx = snapshot.get("LOCAL_TRANSLATION_CTX_SIZE", "auto")
@@ -164,22 +167,20 @@ def plan_llama_vram(
     if device is not None:
         gpu = device
     else:
-        gpus = probe_gpus(snapshot)
-        if not gpus:
-            raise FatalCudaError(
-                "未检测到可用的 NVIDIA (CUDA) 或 AMD / Intel (Vulkan) 独立显卡，无法启动本地翻译服务。"
-            )
-        gpu = gpus[0]
-        if (
-            resolve_gpu_backend_preference(snapshot) == "cuda"
-            and gpu.backend == "cuda"
-            and not supports_cuda13(gpu)
-        ):
-            cap_label = gpu.compute_cap or "未知"
-            raise FatalCudaError(
-                f"显卡 {gpu.name}（计算能力 {cap_label}）不支持 CUDA 13；"
-                "请将 GPU_BACKEND 设为 auto 或 vulkan 以自动使用 Vulkan 后端。"
-            )
+        gpu = require_cuda_gpu(
+            gpu_index=int(gpu_index),
+            gpu_target=gpu_target,
+            min_physical_vram_mb=0,
+            snapshot=snapshot,
+            gpus=probe_gpus(snapshot),
+        )
+
+    if gpu.backend == "cuda":
+        eff_runtime_name = str(gpu.runtime_name).strip() or f"CUDA{int(gpu.index)}"
+    else:
+        eff_runtime_name = str(gpu.runtime_name).strip() or (
+            str(gpu_target.runtime_name).strip() if gpu_target is not None else ""
+        )
 
     if isinstance(cfg_ctx, int) and isinstance(cfg_par, int):
         est = estimate_vram_mib(geom, cfg_par, cfg_ctx)
@@ -189,6 +190,7 @@ def plan_llama_vram(
             total_ctx=cfg_ctx * cfg_par,
             estimated_vram_mib=est,
             gpu_index=int(gpu.index),
+            runtime_name=eff_runtime_name,
         )
 
     ctx_s = (
@@ -224,7 +226,8 @@ def plan_llama_vram(
         and admissible_free >= 0.8 * needed
     )
     if not auto_fit and admissible_free < needed - 128.0:
-        raise FatalCudaError(
+        raise AppError(
+            "OUT_OF_MEMORY",
             f"显卡当前可用显存不足以运行本地模型 {gguf_path.name}（可用 {gpu.free_mb} MiB，最低需约 {needed:.0f} MiB），"
             "请关闭其他占用显存的程序，或改用 API 翻译 / 仅日文模式。"
         )
@@ -236,4 +239,5 @@ def plan_llama_vram(
         estimated_vram_mib=needed,
         auto_fit=auto_fit,
         gpu_index=int(gpu.index),
+        runtime_name=eff_runtime_name,
     )

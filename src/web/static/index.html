@@ -513,8 +513,8 @@
         <div class="progress-track" id="update-progress-wrap" hidden>
           <div class="progress-bar" id="update-progress-bar"></div>
         </div>
-        <pre class="release-notes" id="update-notes" hidden></pre>
         </div>
+        <div class="release-notes" id="update-notes" hidden></div>
         <div class="switch-row update-auto-row">
           <span>启动时自动检测模型更新</span>
           <label class="switch">
@@ -543,7 +543,7 @@
           </div>
         </div>
         <p class="hint-text">奔跑的鲸鱼娘来自 TreapGoGo/deepseek-whale-girl，MIT 许可，女仆装为本项目重绘。</p>
-        <div class="update-blocked-hint" id="update-blocked-hint" hidden>队列中仍有未结束的任务，请完成或取消后再更新。</div>
+        <div class="update-blocked-hint" id="update-blocked-hint" hidden>队列中仍有运行中或排队中的任务，请等待完成或先点击「全部暂停」后再更新。</div>
       </div>
       <div class="modal-footer" hidden>
         <button class="btn btn-secondary btn-sm" id="btn-update-check" type="button">检查更新</button>
@@ -551,6 +551,39 @@
         <span class="flex-spacer"></span>
         <button class="btn btn-ghost btn-sm" id="btn-update-cancel" type="button" hidden>取消</button>
         <button class="btn btn-primary btn-sm" id="btn-update-start" type="button" hidden>立即升级</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- What's New Post-Update Modal -->
+  <div class="modal-backdrop" id="whats-new-modal" hidden>
+    <div class="modal-dialog whats-new-dialog" role="dialog" aria-modal="true" aria-labelledby="whats-new-title">
+      <div class="modal-header whats-new-header">
+        <div class="whats-new-head-main">
+          <span class="whats-new-check" aria-hidden="true">
+            <svg class="icon-sm" viewBox="0 0 24 24">
+              <polyline points="20 6 9 17 4 12"></polyline>
+            </svg>
+          </span>
+          <div class="whats-new-title-group">
+            <span class="modal-title" id="whats-new-title">已成功更新</span>
+            <span class="whats-new-subtitle" id="whats-new-subtitle" hidden></span>
+          </div>
+        </div>
+        <button class="icon-btn modal-close-btn" id="btn-whats-new-close" type="button" aria-label="关闭">
+          <svg class="icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="release-notes release-notes-whats-new" id="whats-new-notes"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost btn-sm" id="btn-whats-new-release" type="button" hidden>查看完整发布说明 ↗</button>
+        <span class="flex-spacer"></span>
+        <button class="btn btn-primary btn-sm" id="btn-whats-new-ok" type="button">知道了</button>
       </div>
     </div>
   </div>
@@ -962,6 +995,31 @@
         <button class="btn btn-ghost" id="btn-ending-now" type="button">立即关机</button>
         <span class="flex-spacer"></span>
         <button class="btn btn-primary" id="btn-ending-cancel" type="button">取消关机</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Degraded ASR & Review Ranges Modal -->
+  <div class="modal-backdrop" id="degraded-modal" hidden>
+    <div class="modal-dialog modal-dialog-wide" role="dialog" aria-modal="true" aria-labelledby="degraded-modal-title">
+      <div class="modal-header">
+        <span class="modal-title" id="degraded-modal-title">降级与复核区间</span>
+        <button class="icon-btn modal-close-btn" id="btn-degraded-close" type="button" aria-label="关闭">
+          <svg class="icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body degraded-modal-body">
+        <div class="reexport-job-title" id="degraded-job-title"></div>
+        <div class="hint-text">以下时间段在语音识别或复核检查中出现异常（如重复循环、触顶或长空档疑似人声），可能存在漏识或截断；可结合对应时间点播放核对。</div>
+        <ul class="degraded-range-list" id="degraded-range-list"></ul>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost btn-sm" id="btn-degraded-close-footer" type="button">关闭</button>
+        <span class="flex-spacer"></span>
+        <button class="btn btn-primary btn-sm" id="btn-degraded-copy" type="button">复制清单</button>
       </div>
     </div>
   </div>
